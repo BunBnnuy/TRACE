@@ -78,6 +78,17 @@ pub(crate) fn finalize_attempt(attempt: UiaAttempt) -> FinalizedUiaAttempt {
     }
 }
 
+/// Estado final de un intento sin conservar ni exponer el control bruto.
+pub(crate) fn attempt_status(attempt: &UiaAttempt) -> UiaCaptureStatus {
+    match &attempt.outcome {
+        UiaAttemptOutcome::Captured(raw) => match sanitize_control(raw, attempt.target_geometry) {
+            Ok(_) => UiaCaptureStatus::Captured,
+            Err(status) => degraded_status(status),
+        },
+        UiaAttemptOutcome::Degraded(status) => degraded_status(*status),
+    }
+}
+
 fn degraded_status(status: UiaCaptureStatus) -> UiaCaptureStatus {
     if status == UiaCaptureStatus::Captured {
         UiaCaptureStatus::ProviderError

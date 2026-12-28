@@ -1,4 +1,5 @@
 use std::fs;
+use std::sync::mpsc;
 
 use trace_evidence::interaction::{
     AfterCaptureStatus as Status, ClickHit, InteractionEventKind, PointerButton,
@@ -821,4 +822,322 @@ fn uia_timeout_is_preserved_and_late_capture_is_discarded() {
         .expect("observación UIA");
     assert_eq!(observation.status, UiaCaptureStatus::Timeout);
     assert!(observation.control.is_none());
+}
+
+struct BlockingFeedbackProvider {
+    started: mpsc::Sender<()>,
+    finished: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+}
+
+impl super::uia::UiaProvider for BlockingFeedbackProvider {
+    fn query(&mut self, _request: &super::uia::UiaRequest) -> super::uia::UiaAttemptOutcome {
+        let _ = self.started.send(());
+        let _ = self.release.recv();
+        let _ = self.finished.send(());
+        super::uia::UiaAttemptOutcome::Captured(raw_button("Tardío"))
+    }
+}
+
+#[test]
+fn uia_feedback_is_observable_while_post_capture_is_blocked() {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use trace_evidence::uia::{UiaCaptureStatus, UiaEventKind};
+
+    let base = Instant::now();
+    let timeout_ms = super::uia::UIA_QUERY_TIMEOUT_MS;
+    assert_eq!(timeout_ms, 500);
+
+    let (uia_started_tx, uia_started_rx) = mpsc::channel();
+    let (uia_finished_tx, uia_finished_rx) = mpsc::channel();
+    let (release_uia_tx, release_uia_rx) = mpsc::channel();
+    let (runtime, notice) =
+        super::uia::UiaRuntime::start_with_provider(base, timeout_ms, 4, move || {
+            Ok(Box::new(BlockingFeedbackProvider {
+                started: uia_started_tx,
+                finished: uia_finished_tx,
+                release: release_uia_rx,
+            }) as Box<dyn super::uia::UiaProvider>)
+        });
+    assert!(notice.is_none(), "runtime sintético sin aviso: {notice:?}");
+
+    let recorder = InteractionRecorder::new_with_uia(meta(), Some(frame([255, 0, 0])), true)
+        .expect("recorder UIA sintético");
+    let shared = Arc::new(super::SharedSession::new(
+        0x1234, 42, base, true, true, None,
+    ));
+    super::attach_uia_feedback(&runtime, &shared);
+    let observable = Arc::clone(&shared);
+
+    let (control_tx, control_rx) = mpsc::channel();
+    let (click_tx, click_rx) = mpsc::sync_channel(4);
+    let (capture_started_tx, capture_started_rx) = mpsc::channel();
+    let (capture_finished_tx, capture_finished_rx) = mpsc::channel();
+    let (release_capture_tx, release_capture_rx) = mpsc::channel::<()>();
+    let platform = super::WorkerPlatform {
+        open_process: |_| -> Option<super::ProcessWatch> { None },
+        target_liveness: |_hwnd: usize, _pid: u32, _process: &mut Option<super::ProcessWatch>| {
+            super::TargetLiveness::Alive
+        },
+        capture_after_target: move |_hwnd: usize, _pid: u32, _geometry: ScreenRect| {
+            let _ = capture_started_tx.send(());
+            let _ = release_capture_rx.recv();
+            let _ = capture_finished_tx.send(());
+            Attempt::CaptureFailed
+        },
+        indicator_set: |_state: super::IndicatorState| {},
+        stop_hook_thread: |_shared: &super::SharedSession| {},
+    };
+    let (worker_done_tx, worker_done_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        super::run_worker_with(
+            recorder,
+            shared,
+            control_rx,
+            click_rx,
+            Some(runtime),
+            platform,
+        );
+        let _ = worker_done_tx.send(());
+    });
+
+    let submitted_at = Instant::now();
+    observable.latest_click_seq.store(1, Ordering::Release);
+    click_tx.send(click(1, 0, 1, 1)).expect("clic sintético");
+    assert!(
+        uia_started_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "el proveedor UIA debe iniciar la consulta bloqueada"
+    );
+    assert!(
+        capture_started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .is_ok(),
+        "la captura posterior debe quedar bloqueada"
+    );
+    assert!(
+        capture_finished_rx.try_recv().is_err(),
+        "la captura debe seguir retenida durante la comprobación"
+    );
+
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while observable.uia_degraded.load(Ordering::Acquire) != 1 {
+        assert!(
+            Instant::now() < wait_deadline,
+            "el aviso y el contador UIA no se actualizaron con la captura bloqueada"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let feedback_elapsed = submitted_at.elapsed();
+    assert!(
+        feedback_elapsed >= Duration::from_millis(timeout_ms.saturating_sub(50)),
+        "el aviso UIA no debe adelantarse al plazo: {feedback_elapsed:?}"
+    );
+    assert!(
+        feedback_elapsed < Duration::from_millis(1500),
+        "el aviso UIA debe ser puntual aunque la captura siga bloqueada: {feedback_elapsed:?}"
+    );
+    assert_eq!(observable.uia_captured.load(Ordering::Acquire), 0);
+    assert_eq!(observable.clicks.load(Ordering::Acquire), 1);
+    let visible_notice = observable
+        .notice
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert!(
+        visible_notice
+            .as_deref()
+            .is_some_and(|text| text.contains("observación UIA")),
+        "aviso visible ausente o tardío: {visible_notice:?}"
+    );
+    assert!(
+        capture_finished_rx.try_recv().is_err(),
+        "la captura debe seguir bloqueada cuando el estado UIA ya es observable"
+    );
+
+    release_capture_tx.send(()).expect("liberar captura");
+    release_uia_tx.send(()).expect("liberar proveedor UIA");
+    assert!(
+        capture_finished_rx
+            .recv_timeout(Duration::from_secs(1))
+            .is_ok(),
+        "la captura debe liberarse tras la comprobación"
+    );
+    assert!(
+        uia_finished_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "la consulta UIA tardía debe terminar y descartarse"
+    );
+
+    let stop_at_ms = observable.elapsed_ms();
+    control_tx
+        .send(super::ControlCommand::Stop {
+            at_ms: stop_at_ms,
+            reason: StopReason::User,
+        })
+        .expect("detener sesión sintética");
+    worker_done_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("el worker debe detenerse sin esperar al proveedor bloqueado");
+    worker.join().expect("worker sintético");
+
+    assert_eq!(
+        observable.state.load(Ordering::Acquire),
+        super::STATE_STOPPED
+    );
+    assert_eq!(observable.uia_degraded.load(Ordering::Acquire), 1);
+    assert_eq!(observable.uia_captured.load(Ordering::Acquire), 0);
+    let finished_guard = observable
+        .finished
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let finished = finished_guard.as_ref().expect("evidencia sintética final");
+    assert_eq!(finished.built.click_count, 1);
+    assert_eq!(finished.built.screenshot_count, 1);
+    assert_eq!(finished.built.uia_captured_count, 0);
+    assert_eq!(finished.built.uia_degraded_count, 1);
+    let uia = finished
+        .built
+        .uia_session
+        .as_ref()
+        .expect("sesión UIA v0.3");
+    let observation = uia
+        .events
+        .iter()
+        .find_map(|event| match &event.event {
+            UiaEventKind::UiaObservation(observation) => Some(observation),
+            _ => None,
+        })
+        .expect("observación UIA asociada");
+    assert_eq!(observation.status, UiaCaptureStatus::Timeout);
+    assert!(observation.control.is_none());
+    let json = uia.to_json().expect("JSON UIA sintético");
+    assert!(
+        !json.contains("Tardío"),
+        "la captura tardía debe descartarse"
+    );
+    assert!(json.contains("\"status\": \"timeout\""));
+}
+
+#[test]
+fn uia_stop_marks_pending_as_stopped_within_bounded_grace() {
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use trace_evidence::uia::{UiaCaptureStatus, UiaEventKind};
+
+    let base = Instant::now();
+    let timeout_ms = 2_000;
+    let (uia_started_tx, uia_started_rx) = mpsc::channel();
+    let (uia_finished_tx, uia_finished_rx) = mpsc::channel();
+    let (release_uia_tx, release_uia_rx) = mpsc::channel();
+    let (runtime, notice) =
+        super::uia::UiaRuntime::start_with_provider(base, timeout_ms, 4, move || {
+            Ok(Box::new(BlockingFeedbackProvider {
+                started: uia_started_tx,
+                finished: uia_finished_tx,
+                release: release_uia_rx,
+            }) as Box<dyn super::uia::UiaProvider>)
+        });
+    assert!(notice.is_none(), "runtime sintético sin aviso: {notice:?}");
+
+    let recorder = InteractionRecorder::new_with_uia(meta(), Some(frame([0, 255, 0])), true)
+        .expect("recorder UIA sintético");
+    let shared = Arc::new(super::SharedSession::new(
+        0x1234, 42, base, true, true, None,
+    ));
+    super::attach_uia_feedback(&runtime, &shared);
+    let observable = Arc::clone(&shared);
+
+    let (control_tx, control_rx) = mpsc::channel();
+    let (click_tx, click_rx) = mpsc::sync_channel(4);
+    let platform = super::WorkerPlatform {
+        open_process: |_| -> Option<super::ProcessWatch> { None },
+        target_liveness: |_hwnd: usize, _pid: u32, _process: &mut Option<super::ProcessWatch>| {
+            super::TargetLiveness::Alive
+        },
+        capture_after_target: |_hwnd: usize, _pid: u32, _geometry: ScreenRect| {
+            Attempt::CaptureFailed
+        },
+        indicator_set: |_state: super::IndicatorState| {},
+        stop_hook_thread: |_shared: &super::SharedSession| {},
+    };
+    let (worker_done_tx, worker_done_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        super::run_worker_with(
+            recorder,
+            shared,
+            control_rx,
+            click_rx,
+            Some(runtime),
+            platform,
+        );
+        let _ = worker_done_tx.send(());
+    });
+
+    observable.latest_click_seq.store(1, Ordering::Release);
+    click_tx.send(click(1, 0, 1, 1)).expect("clic sintético");
+    assert!(
+        uia_started_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "el proveedor UIA debe iniciar la consulta bloqueada"
+    );
+    let stop_sent_at = Instant::now();
+    control_tx
+        .send(super::ControlCommand::Stop {
+            at_ms: observable.elapsed_ms(),
+            reason: StopReason::User,
+        })
+        .expect("detener sesión sintética");
+    worker_done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("el worker debe cerrar con una gracia acotada");
+    assert!(
+        stop_sent_at.elapsed() < Duration::from_millis(1_200),
+        "la parada no debe esperar al proveedor bloqueado: {:?}",
+        stop_sent_at.elapsed()
+    );
+    worker.join().expect("worker sintético");
+
+    release_uia_tx.send(()).expect("liberar proveedor UIA");
+    assert!(
+        uia_finished_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "la consulta UIA tardía debe terminar y descartarse"
+    );
+
+    assert_eq!(
+        observable.state.load(Ordering::Acquire),
+        super::STATE_STOPPED
+    );
+    assert_eq!(observable.uia_degraded.load(Ordering::Acquire), 1);
+    assert_eq!(observable.uia_captured.load(Ordering::Acquire), 0);
+    let finished_guard = observable
+        .finished
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let finished = finished_guard.as_ref().expect("evidencia sintética final");
+    assert_eq!(finished.built.uia_captured_count, 0);
+    assert_eq!(finished.built.uia_degraded_count, 1);
+    let uia = finished
+        .built
+        .uia_session
+        .as_ref()
+        .expect("sesión UIA v0.3");
+    let observation = uia
+        .events
+        .iter()
+        .find_map(|event| match &event.event {
+            UiaEventKind::UiaObservation(observation) => Some(observation),
+            _ => None,
+        })
+        .expect("observación UIA asociada");
+    assert_eq!(observation.status, UiaCaptureStatus::Stopped);
+    assert!(observation.control.is_none());
+    let json = uia.to_json().expect("JSON UIA sintético");
+    assert!(
+        !json.contains("Tardío"),
+        "la respuesta tardía no debe entrar en la evidencia"
+    );
+    assert!(json.contains("\"status\": \"stopped\""));
 }

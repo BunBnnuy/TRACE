@@ -1,0 +1,3 @@
+# Fixtures de referencia comparados byte a byte: conservar LF exacto en checkout.
+crates/trace-evidence/examples/synthetic/session.json text eol=lf
+crates/trace-evidence/examples/synthetic/session.md text eol=lf

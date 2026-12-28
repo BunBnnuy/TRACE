@@ -328,6 +328,7 @@ impl InteractionRecorder {
         self.clicks_recorded
     }
 
+    #[cfg(test)]
     pub fn uia_captured_recorded(&self) -> u32 {
         self.uia_attempts
             .values()
@@ -337,6 +338,7 @@ impl InteractionRecorder {
             .count() as u32
     }
 
+    #[cfg(test)]
     pub fn uia_degraded_recorded(&self) -> u32 {
         self.uia_attempts
             .values()

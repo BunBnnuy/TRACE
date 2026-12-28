@@ -1,0 +1,13 @@
+[package]
+name = "trace-privacy"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "TRACE: ocultación determinista de regiones sensibles en capturas PNG antes de compartirlas"
+
+[dependencies]
+sha2 = "=0.11.3"
+png = "=0.18.1"
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -5,7 +5,9 @@
 //! `seq` de un clic aceptado y tiene un plazo propio desde su encolado; si
 //! COM/UIA falla, la cola se llena o el plazo vence, se registra una
 //! observación degradada explícita. Las respuestas que llegan tarde se
-//! descartan sin esperar al proveedor bloqueado.
+//! descartan sin esperar al proveedor bloqueado. Cada intento se notifica al
+//! estado observable en cuanto se resuelve, aunque la interacción siga
+//! esperando una captura lenta.
 
 pub(crate) mod logic;
 #[cfg(test)]
@@ -24,20 +26,22 @@ mod platform {
     }
 }
 
-use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use trace_evidence::uia::UiaCaptureStatus;
 
 use crate::interactions::logic::ScreenRect;
-pub(crate) use logic::{finalize_attempt, UiaAttempt, UiaAttemptOutcome, UiaRequest};
+pub(crate) use logic::{
+    attempt_status, finalize_attempt, UiaAttempt, UiaAttemptOutcome, UiaRequest,
+};
 
 /// Plazo máximo para completar una consulta UIA desde su encolado.
 pub(crate) const UIA_QUERY_TIMEOUT_MS: u64 = 500;
-/// Capacidad de la cola acotada de consultas UIA pendientes.
+/// Capacidad acotada compartida por consultas UIA pendientes y resultados listos.
 pub(crate) const UIA_QUEUE_CAPACITY: usize = 64;
 /// Espera máxima al detener para recoger resultados UIA ya en curso.
 pub(crate) const UIA_STOP_GRACE_MS: u64 = 200;
@@ -60,8 +64,11 @@ struct PendingUia {
 
 struct RuntimeState {
     pending: HashMap<u64, PendingUia>,
+    completed: VecDeque<UiaAttempt>,
     closed: bool,
 }
+
+type Feedback = Arc<dyn Fn(&UiaAttempt) + Send + Sync>;
 
 struct RuntimeShared {
     base: Instant,
@@ -69,7 +76,8 @@ struct RuntimeShared {
     max_pending: usize,
     state: Mutex<RuntimeState>,
     wake: Condvar,
-    result_tx: Mutex<Sender<UiaAttempt>>,
+    results_ready: Condvar,
+    feedback: OnceLock<Feedback>,
 }
 
 impl RuntimeShared {
@@ -77,12 +85,12 @@ impl RuntimeShared {
         elapsed_ms(self.base)
     }
 
-    fn emit(&self, attempt: UiaAttempt) {
-        let sender = self
-            .result_tx
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = sender.send(attempt);
+    fn emit_locked(&self, state: &mut RuntimeState, attempt: UiaAttempt) {
+        if let Some(feedback) = self.feedback.get() {
+            feedback(&attempt);
+        }
+        debug_assert!(state.completed.len() < self.max_pending);
+        state.completed.push_back(attempt);
     }
 
     fn can_query(&self, click_seq: u64) -> bool {
@@ -100,7 +108,7 @@ impl RuntimeShared {
     }
 
     fn complete_provider(&self, click_seq: u64, outcome: UiaAttemptOutcome) {
-        let attempt = {
+        {
             let mut state = self
                 .state
                 .lock()
@@ -120,14 +128,48 @@ impl RuntimeShared {
             } else {
                 (now, outcome)
             };
-            UiaAttempt {
+            let attempt = UiaAttempt {
                 click_seq,
                 observed_at_ms,
                 target_geometry: pending.target_geometry,
                 outcome,
+            };
+            self.emit_locked(&mut state, attempt);
+        }
+        self.results_ready.notify_all();
+    }
+
+    fn try_recv(&self) -> Option<UiaAttempt> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.completed.pop_front()
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> Option<UiaAttempt> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(attempt) = state.completed.pop_front() {
+                return Some(attempt);
             }
-        };
-        self.emit(attempt);
+            if state.closed {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (guard, _) = self
+                .results_ready
+                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = guard;
+        }
     }
 
     fn close(&self) {
@@ -139,6 +181,7 @@ impl RuntimeShared {
         state.pending.clear();
         drop(state);
         self.wake.notify_all();
+        self.results_ready.notify_all();
     }
 }
 
@@ -199,10 +242,11 @@ fn timeout_loop(shared: Arc<RuntimeShared>) {
                     });
                 }
             }
-            drop(state);
             for attempt in attempts {
-                shared.emit(attempt);
+                shared.emit_locked(&mut state, attempt);
             }
+            drop(state);
+            shared.results_ready.notify_all();
             state = shared
                 .state
                 .lock()
@@ -221,7 +265,6 @@ fn timeout_loop(shared: Arc<RuntimeShared>) {
 /// Hilo y canales de la captura UIA de una sesión.
 pub(crate) struct UiaRuntime {
     request_tx: Option<SyncSender<UiaRequest>>,
-    result_rx: Receiver<UiaAttempt>,
     provider_thread: Option<JoinHandle<()>>,
     timeout_thread: Option<JoinHandle<()>>,
     shared: Arc<RuntimeShared>,
@@ -250,17 +293,18 @@ impl UiaRuntime {
     {
         let capacity = capacity.max(1);
         let (request_tx, request_rx) = mpsc::sync_channel::<UiaRequest>(capacity);
-        let (result_tx, result_rx) = mpsc::channel::<UiaAttempt>();
         let shared = Arc::new(RuntimeShared {
             base,
             timeout_ms,
             max_pending: capacity,
             state: Mutex::new(RuntimeState {
                 pending: HashMap::new(),
+                completed: VecDeque::with_capacity(capacity),
                 closed: false,
             }),
             wake: Condvar::new(),
-            result_tx: Mutex::new(result_tx),
+            results_ready: Condvar::new(),
+            feedback: OnceLock::new(),
         });
 
         let timeout_shared = Arc::clone(&shared);
@@ -272,7 +316,7 @@ impl UiaRuntime {
             Err(_) => {
                 shared.close();
                 return (
-                    Self::unavailable(result_rx, shared),
+                    Self::unavailable(shared),
                     Some(UIA_UNAVAILABLE_NOTICE.to_owned()),
                 );
             }
@@ -289,7 +333,7 @@ impl UiaRuntime {
                 shared.close();
                 let _ = timeout_thread.join();
                 return (
-                    Self::unavailable(result_rx, shared),
+                    Self::unavailable(shared),
                     Some(UIA_UNAVAILABLE_NOTICE.to_owned()),
                 );
             }
@@ -298,7 +342,6 @@ impl UiaRuntime {
         (
             Self {
                 request_tx: Some(request_tx),
-                result_rx,
                 provider_thread: Some(provider_thread),
                 timeout_thread: Some(timeout_thread),
                 shared,
@@ -307,14 +350,22 @@ impl UiaRuntime {
         )
     }
 
-    fn unavailable(result_rx: Receiver<UiaAttempt>, shared: Arc<RuntimeShared>) -> Self {
+    fn unavailable(shared: Arc<RuntimeShared>) -> Self {
         Self {
             request_tx: None,
-            result_rx,
             provider_thread: None,
             timeout_thread: None,
             shared,
         }
+    }
+
+    /// Registra el observador que recibe cada intento en cuanto se resuelve,
+    /// sin esperar a que el hilo de interacción consuma la cola acotada.
+    pub(crate) fn set_feedback<F>(&self, feedback: F)
+    where
+        F: Fn(&UiaAttempt) + Send + Sync + 'static,
+    {
+        let _ = self.shared.feedback.set(Arc::new(feedback));
     }
 
     /// Encola una petición sin bloquear; devuelve el estado degradado si no cabe.
@@ -332,7 +383,7 @@ impl UiaRuntime {
         if state.closed {
             return Err(UiaCaptureStatus::Unsupported);
         }
-        if state.pending.len() >= self.shared.max_pending {
+        if state.pending.len().saturating_add(state.completed.len()) >= self.shared.max_pending {
             return Err(UiaCaptureStatus::QueueFull);
         }
         debug_assert!(!state.pending.contains_key(&click_seq));
@@ -363,15 +414,12 @@ impl UiaRuntime {
 
     /// Recoge un resultado UIA ya disponible sin bloquear.
     pub(crate) fn try_recv(&self) -> Option<UiaAttempt> {
-        self.result_rx.try_recv().ok()
+        self.shared.try_recv()
     }
 
     /// Espera acotada por un resultado UIA.
     pub(crate) fn recv_timeout(&self, timeout: Duration) -> Option<UiaAttempt> {
-        match self.result_rx.recv_timeout(timeout) {
-            Ok(attempt) => Some(attempt),
-            Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => None,
-        }
+        self.shared.recv_timeout(timeout)
     }
 
     /// Cierra la entrada de peticiones para que el hilo termine tras lo pendiente.
