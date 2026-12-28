@@ -83,6 +83,15 @@ export async function invoke(command, args) {
         return await config.openSavedLogs(args);
       }
       return config.savedLogs ? clone(config.savedLogs) : null;
+    case "discover_cli_tools":
+      if (config.discoverError !== undefined) throw config.discoverError;
+      return config.discoverReport ? clone(config.discoverReport) : null;
+    case "choose_cli_locations":
+      if (config.chooseLocationsError !== undefined) throw config.chooseLocationsError;
+      return config.chooseLocationsResult ? clone(config.chooseLocationsResult) : null;
+    case "clear_cli_locations":
+      if (config.clearLocationsError !== undefined) throw config.clearLocationsError;
+      return clone(config.clearLocationsResult ?? { count: 0 });
     default:
       throw `Comando nativo no simulado en la prueba de UI: ${command}`;
   }

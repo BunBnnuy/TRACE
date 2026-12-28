@@ -12,6 +12,7 @@ import {
 import { InteractionPanel } from "./components/InteractionPanel";
 import { ReviewPage } from "./components/ReviewPage";
 import { SelectionPanel } from "./components/SelectionPanel";
+import { SettingsPage } from "./components/SettingsPage";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { WindowPanel } from "./components/WindowPanel";
@@ -667,6 +668,15 @@ function App() {
             >
               Revisión de sesión
             </button>
+            <IconChevronRight size={14} />
+            <button
+              type="button"
+              className={`topbar__crumb${view === "settings" ? " topbar__crumb--active" : ""}`}
+              aria-current={view === "settings" ? "page" : undefined}
+              onClick={() => handleSelectView("settings")}
+            >
+              Configuración
+            </button>
           </nav>
 
           <div
@@ -690,6 +700,8 @@ function App() {
             loadScreenshot={loadReviewImage}
             onPersistReview={handlePersistReview}
           />
+        ) : view === "settings" ? (
+          <SettingsPage />
         ) : (
           <main className="content">
             <section className="hero" aria-labelledby="page-title">

@@ -3155,9 +3155,19 @@ dependencies = [
  "sha2",
  "tauri",
  "tauri-build",
+ "trace-cli",
  "trace-evidence",
  "trace-logs",
  "windows",
+]
+
+[[package]]
+name = "trace-cli"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
