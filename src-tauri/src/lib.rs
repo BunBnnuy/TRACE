@@ -1,4 +1,5 @@
 mod capture;
+mod cli_discovery;
 mod incident;
 mod interactions;
 mod logs;
@@ -118,6 +119,7 @@ pub fn run() {
         .manage(review::ReviewManager::default())
         .manage(logs::LogsManager::default())
         .manage(incident::IncidentManager::default())
+        .manage(cli_discovery::CliDiscoveryManager::default())
         .invoke_handler(tauri::generate_handler![
             list_windows,
             choose_capture_destination,
@@ -141,7 +143,10 @@ pub fn run() {
             logs::save_application_log_entries,
             logs::open_saved_application_logs,
             incident::choose_incident_destination,
-            incident::export_incident
+            incident::export_incident,
+            cli_discovery::choose_cli_locations,
+            cli_discovery::discover_cli_tools,
+            cli_discovery::clear_cli_locations
         ])
         .run(tauri::generate_context!())
         .expect("no se pudo iniciar la aplicación TRACE");

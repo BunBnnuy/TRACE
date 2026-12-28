@@ -6,6 +6,7 @@ import {
   createV02BundlePayload,
   createV03BundlePayload,
 } from "./fixtures";
+import { createExactPreview } from "../log-preview/fixtures";
 
 type AnyFunction = (...args: any[]) => any;
 const w = window as any;
@@ -537,12 +538,211 @@ async function testV02ExportFlowAndErrors(rootElement: HTMLElement): Promise<voi
   }
 }
 
+async function testSettingsNavigationRespectsPendingEdits(
+  rootElement: HTMLElement,
+): Promise<void> {
+  const originalConfirm = window.confirm;
+  const confirmMessages: string[] = [];
+  let confirmResult = false;
+  try {
+    w.__TRACE_CALLS__ = [];
+    w.__TRACE_MOCK__ = baseConfig({
+      chooseBundle: createV03BundlePayload(),
+      logSourceSelection: { selectionId: "selection-nav-1", count: 2 },
+      previewLogs: (args: any) => {
+        const preview = createExactPreview();
+        preview.session_id = args.request.sessionId;
+        return { previewId: "preview-nav-1", preview };
+      },
+    });
+    const root = await mountApp(rootElement);
+    try {
+      await clickNav("Revisar evidencia");
+      await waitFor(() => document.querySelector(".review-page"), "vista de revisión");
+      await clickButton("Abrir paquete local", document.querySelector(".review-page")!);
+      await waitFor(
+        () =>
+          reviewTextareas().length === 2 &&
+          buttonByText("Elegir archivos de log", document.querySelector(".review-page")!),
+        "revisión y panel de logs listos",
+      );
+      window.confirm = (message?: string) => {
+        confirmMessages.push(String(message ?? ""));
+        return confirmResult;
+      };
+
+      setNativeValue(reviewTextareas()[1], "observación pendiente sin guardar");
+      await waitFor(
+        () => document.querySelector(".app-nav__dirty"),
+        "indicador de revisión pendiente",
+      );
+      confirmResult = false;
+      confirmMessages.length = 0;
+      const crumb = await waitFor(
+        () => buttonByText("Configuración", document.querySelector(".topbar")!),
+        "miga Configuración",
+      );
+      crumb.click();
+      await tick(30);
+      assert(document.querySelector(".review-page"), "cancelar desde miga conserva la revisión");
+      assert(
+        !document.querySelector("#settings-page-title"),
+        "no debe abrir Configuración al cancelar la edición de notas",
+      );
+      assert(
+        confirmMessages.length === 1 &&
+          confirmMessages[0].includes("cambios sin guardar en la revisión"),
+        "confirmación de descarte de notas",
+      );
+      assert(
+        reviewTextareas()[1].value === "observación pendiente sin guardar",
+        "la nota pendiente permanece intacta al cancelar",
+      );
+      assert(
+        document.querySelector(".app-nav__dirty"),
+        "el indicador sucio permanece al cancelar",
+      );
+
+      confirmResult = true;
+      await clickNav("Configuración");
+      await waitFor(
+        () => document.querySelector("#settings-page-title"),
+        "Configuración tras confirmar notas",
+      );
+      assert(confirmMessages.length === 2, "segunda confirmación al salir con notas");
+      assert(!document.querySelector(".trace-review"), "revisión desmontada tras confirmar notas");
+      assert(!document.querySelector(".app-nav__dirty"), "sin cambios pendientes tras descartar");
+      assert(
+        !w.__TRACE_CALLS__.some((call: any) => call.command === "clear_cli_locations"),
+        "la limpieza CLI se realiza al salir de Configuración, no al entrar",
+      );
+
+      await clickNav("Nueva sesión");
+      await waitFor(() => document.querySelector("#page-title"), "salida de Configuración");
+      await waitFor(
+        () => w.__TRACE_CALLS__.some((call: any) => call.command === "clear_cli_locations"),
+        "limpieza CLI al salir de Configuración",
+      );
+
+      await clickNav("Revisar evidencia");
+      await waitFor(
+        () =>
+          document.querySelector(".trace-review") &&
+          buttonByText("Elegir archivos de log", document.querySelector(".review-page")!),
+        "revisión remontada",
+      );
+      await clickButton("Elegir archivos de log", document.querySelector(".review-page")!);
+      await waitFor(
+        () =>
+          (document.querySelector(".review-page")?.textContent ?? "").includes(
+            "2 archivos seleccionados",
+          ),
+        "selección de fuentes de logs",
+      );
+      await clickButton("Generar vista previa", document.querySelector(".review-page")!);
+      await waitFor(
+        () =>
+          (document.querySelector(".review-page")?.textContent ?? "").includes(
+            "Mostrando 2 de 2 entradas",
+          ),
+        "vista previa de logs",
+      );
+      const logCheckbox = await waitFor(
+        () =>
+          document.querySelector<HTMLInputElement>(
+            'input[aria-label="Adjuntar entrada log-000001"]',
+          ),
+        "casilla de entrada de log",
+      );
+      logCheckbox.click();
+      await waitFor(
+        () =>
+          (document.querySelector(".review-page")?.textContent ?? "").includes(
+            "1 entrada seleccionada",
+          ) && document.querySelector(".app-nav__dirty"),
+        "selección de log pendiente",
+      );
+      assert(reviewTextareas()[1].value === "", "las notas parten limpias tras el descarte");
+
+      confirmResult = false;
+      confirmMessages.length = 0;
+      await clickNav("Configuración");
+      await tick(30);
+      assert(
+        document.querySelector(".review-page"),
+        "cancelar desde lateral conserva la revisión con logs pendientes",
+      );
+      assert(
+        !document.querySelector("#settings-page-title"),
+        "no debe abrir Configuración al cancelar logs pendientes",
+      );
+      assert(
+        confirmMessages.length === 1 &&
+          confirmMessages[0].includes("cambios sin guardar en la revisión"),
+        "confirmación de descarte de logs",
+      );
+      assert(logCheckbox.checked, "la selección de log permanece intacta al cancelar");
+      assert(
+        (document.querySelector(".review-page")?.textContent ?? "").includes(
+          "1 entrada seleccionada",
+        ),
+        "el contador de logs permanece intacto al cancelar",
+      );
+
+      confirmResult = true;
+      const confirmCrumb = await waitFor(
+        () => buttonByText("Configuración", document.querySelector(".topbar")!),
+        "miga Configuración con logs pendientes",
+      );
+      confirmCrumb.click();
+      await waitFor(
+        () => document.querySelector("#settings-page-title"),
+        "Configuración tras confirmar logs",
+      );
+      assert(confirmMessages.length === 2, "segunda confirmación al salir con logs");
+      assert(!document.querySelector(".trace-review"), "revisión desmontada tras confirmar logs");
+      assert(!document.querySelector(".app-nav__dirty"), "estado sucio limpio tras confirmar logs");
+      await waitFor(
+        () =>
+          w.__TRACE_CALLS__.some(
+            (call: any) => call.command === "discard_application_log_preview",
+          ),
+        "limpieza de vista previa de logs al desmontar",
+      );
+      await waitFor(
+        () =>
+          w.__TRACE_CALLS__.some(
+            (call: any) => call.command === "discard_log_source_selection",
+          ),
+        "limpieza de selección de logs al desmontar",
+      );
+      const previewCall = w.__TRACE_CALLS__.find(
+        (call: any) => call.command === "preview_application_logs",
+      );
+      assert(
+        previewCall &&
+          previewCall.args.token === "token-v03-sintetico" &&
+          previewCall.args.request.sessionId === "TRACE-20261224-101530",
+        "vista previa de logs con argumentos opacos",
+      );
+    } finally {
+      await unmount(root, rootElement);
+    }
+  } finally {
+    window.confirm = originalConfirm;
+  }
+}
+
 async function run(): Promise<void> {
   const rootElement = document.getElementById("root");
   assert(rootElement, "contenedor raíz de la prueba");
   const tests: Array<[string, (rootElement: HTMLElement) => Promise<void>]> = [
     ["v0.3 por selector local, UIA, fotos, edición y guardado", testV03LocalFlow],
     ["v0.2 tras exportar, errores de captura/guardado y protección sin guardar", testV02ExportFlowAndErrors],
+    [
+      "navegar a Configuración respeta edición pendiente de notas y logs",
+      testSettingsNavigationRespectsPendingEdits,
+    ],
   ];
   for (const [name, test] of tests) {
     try {

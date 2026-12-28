@@ -1,6 +1,6 @@
 import { APP_VERSION } from "../config";
 import type { AppView } from "../types";
-import { IconLock, IconShield, IconTarget, TraceMark } from "./Icons";
+import { IconLock, IconSearch, IconShield, IconTarget, TraceMark } from "./Icons";
 
 interface SidebarProps {
   activeView: AppView;
@@ -50,6 +50,20 @@ export function Sidebar({ activeView, reviewDirty, onSelectView }: SidebarProps)
             <span className="app-nav__desc">Abrir paquete local v0.2 / v0.3</span>
           </span>
           {reviewDirty ? <span className="app-nav__dirty">Sin guardar</span> : null}
+        </button>
+        <button
+          type="button"
+          className={`app-nav__item${activeView === "settings" ? " app-nav__item--active" : ""}`}
+          aria-current={activeView === "settings" ? "page" : undefined}
+          onClick={() => onSelectView("settings")}
+        >
+          <span className="app-nav__icon" aria-hidden="true">
+            <IconSearch size={15} />
+          </span>
+          <span className="app-nav__body">
+            <span className="app-nav__title">Configuración</span>
+            <span className="app-nav__desc">Detección local de CLIs</span>
+          </span>
         </button>
       </nav>
 
