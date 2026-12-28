@@ -1,16 +1,22 @@
 import { useId } from "react";
 import type {
   AfterCaptureInfo,
-  InteractionTimelineEvent,
+  ReviewableTimelineEvent,
   ScreenshotReference,
+  UiaControl,
+  UiaObservationEvent,
 } from "./contract";
 import {
   afterCaptureShortLabel,
   clickHitLabel,
+  describeUiaCaptureStatus,
   describeUnlinkedAfterCapture,
   formatOffset,
   markerKindLabel,
   pointerButtonLabel,
+  uiaCaptureStatusLabel,
+  uiaNameOmissionLabel,
+  uiaStateLabels,
 } from "./format";
 import {
   IconAlert,
@@ -24,7 +30,7 @@ import { countReviewChars, REVIEW_BUG_NOTE_MAX_CHARS, type ReviewBugMarker } fro
 import { ReviewScreenshot } from "./ReviewScreenshot";
 
 export interface EventDetailProps {
-  timelineEvent: InteractionTimelineEvent;
+  timelineEvent: ReviewableTimelineEvent;
   eventIndex: number;
   totalEvents: number;
   screenshotsById: ReadonlyMap<string, ScreenshotReference>;
@@ -32,6 +38,89 @@ export interface EventDetailProps {
   bugMarker?: ReviewBugMarker;
   onToggleBug: () => void;
   onChangeBugNote: (note: string) => void;
+}
+
+function UiaControlBody({ control }: { control: UiaControl }) {
+  const stateLabels = uiaStateLabels(control.state);
+  return (
+    <>
+      <div className="trace-review__uia-control-head">
+        <span className="trace-review__kind-badge trace-review__kind-badge--uia">
+          {control.control_type}
+        </span>
+        <span className="trace-review__uia-control-caption">
+          Control UIA identificado · solo metadatos seguros, sin valores ni texto introducido
+        </span>
+      </div>
+      <dl className="trace-review__facts">
+        <div className="trace-review__fact">
+          <dt>Tipo de control</dt>
+          <dd className="trace-review__mono">{control.control_type}</dd>
+        </div>
+        <div className="trace-review__fact">
+          <dt>AutomationId</dt>
+          <dd className="trace-review__mono">
+            {control.automation_id ?? "No disponible"}
+          </dd>
+        </div>
+        <div className="trace-review__fact">
+          <dt>Nombre seguro</dt>
+          <dd>
+            {control.name
+              ? `«${control.name}»`
+              : control.name_omitted
+                ? uiaNameOmissionLabel(control.name_omitted)
+                : "No disponible"}
+          </dd>
+        </div>
+        <div className="trace-review__fact">
+          <dt>Rectángulo relativo</dt>
+          <dd className="trace-review__mono">
+            x={control.rect.x}, y={control.rect.y} · {control.rect.width}×{control.rect.height} px
+          </dd>
+        </div>
+      </dl>
+      <div className="trace-review__uia-state-block">
+        <p className="trace-review__uia-state-title">Estado del control</p>
+        <ul className="trace-review__uia-state-list" aria-label="Estado del control UIA">
+          {stateLabels.map((label) => (
+            <li key={label} className="trace-review__uia-state-chip">
+              {label}
+            </li>
+          ))}
+        </ul>
+      </div>
+    </>
+  );
+}
+
+function UiaObservationBody({ event }: { event: UiaObservationEvent }) {
+  if (event.status === "captured" && event.control) {
+    return <UiaControlBody control={event.control} />;
+  }
+  if (event.status === "captured") {
+    return (
+      <div className="trace-review__notice trace-review__notice--danger" role="alert">
+        <IconAlert size={15} />
+        <span>La observación consta como capturada pero no incluye un control asociado.</span>
+      </div>
+    );
+  }
+  const copy = describeUiaCaptureStatus(event.status);
+  return (
+    <div className={`trace-review__uia-degraded trace-review__uia-degraded--${copy.tone}`}>
+      {copy.tone === "danger" ? <IconAlert size={22} /> : <IconInfo size={22} />}
+      <div className="trace-review__uia-degraded-body">
+        <strong>{copy.title}</strong>
+        <span>{copy.description}</span>
+        <span className="trace-review__uia-degraded-note">
+          Sin control asociado: la observación se degradó explícitamente y no se inventa un
+          control ni se reutiliza el de otro clic.
+        </span>
+        <code className="trace-review__status-code">{event.status}</code>
+      </div>
+    </div>
+  );
 }
 
 function afterFactText(after: AfterCaptureInfo): string {
@@ -75,6 +164,10 @@ export function EventDetail({
       heading = pointerButtonLabel(event.button);
       subtitle = `x=${event.x}, y=${event.y} · Zona: ${clickHitLabel(event.hit).toLowerCase()} · Objetivo ${event.target_width}×${event.target_height} px`;
       break;
+    case "uia_observation":
+      heading = `Observación UIA · ${uiaCaptureStatusLabel(event.status)}`;
+      subtitle = `Asociada al clic ${event.click_event_id}`;
+      break;
   }
 
   return (
@@ -90,7 +183,16 @@ export function EventDetail({
               {heading}
             </h3>
           </div>
-          {subtitle ? <p className="trace-review__detail-subtitle">{subtitle}</p> : null}
+          {timelineEvent.event_id ? (
+            <p className="trace-review__detail-subtitle">
+              <span className="trace-review__mono-chip" title="Identificador estable del evento">
+                {timelineEvent.event_id}
+              </span>
+              {subtitle ? ` · ${subtitle}` : ""}
+            </p>
+          ) : subtitle ? (
+            <p className="trace-review__detail-subtitle">{subtitle}</p>
+          ) : null}
         </div>
         <div className="trace-review__detail-side">
           {marked ? (
@@ -138,6 +240,8 @@ export function EventDetail({
             );
           })()
         : null}
+
+      {event.type === "uia_observation" ? <UiaObservationBody event={event} /> : null}
 
       {event.type === "click"
         ? (() => {
@@ -277,6 +381,12 @@ export function EventDetail({
                   <div className="trace-review__fact">
                     <dt>Captura posterior</dt>
                     <dd className="trace-review__mono">{afterFactText(after)}</dd>
+                  </div>
+                  <div className="trace-review__fact">
+                    <dt>Observación UIA</dt>
+                    <dd className="trace-review__mono">
+                      {event.uia_observation_id ?? "No aplica (v0.2)"}
+                    </dd>
                   </div>
                 </dl>
               </>

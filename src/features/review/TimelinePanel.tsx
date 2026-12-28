@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef } from "react";
 import type { KeyboardEvent } from "react";
-import type { InteractionTimelineEvent, ScreenshotReference } from "./contract";
+import type { ReviewableTimelineEvent, ScreenshotReference } from "./contract";
 import { formatOffset, summarizeEvent } from "./format";
 import {
   IconBug,
@@ -10,6 +10,7 @@ import {
   IconCursor,
   IconFirst,
   IconFlag,
+  IconInfo,
   IconLast,
 } from "./icons";
 import type { ReviewBugMarker } from "./reviewDraft";
@@ -18,7 +19,7 @@ import type { ReviewBugMarker } from "./reviewDraft";
 export const TIMELINE_WINDOW_SIZE = 80;
 
 export interface TimelinePanelProps {
-  events: readonly InteractionTimelineEvent[];
+  events: readonly ReviewableTimelineEvent[];
   screenshotsById: ReadonlyMap<string, ScreenshotReference>;
   selectedIndex: number;
   onSelect: (index: number) => void;
@@ -185,7 +186,7 @@ export function TimelinePanel({
           const eventType = timelineEvent.event.type;
           const time = formatOffset(timelineEvent.at_ms);
           return (
-            <li key={`${index}:${timelineEvent.at_ms}`}>
+            <li key={`${index}:${timelineEvent.at_ms}:${timelineEvent.event_id ?? ""}`}>
               <button
                 type="button"
                 data-event-index={index}
@@ -204,6 +205,8 @@ export function TimelinePanel({
                     <IconFlag size={13} />
                   ) : eventType === "screenshot" ? (
                     <IconCamera size={13} />
+                  ) : eventType === "uia_observation" ? (
+                    <IconInfo size={13} />
                   ) : (
                     <IconCursor size={13} />
                   )}

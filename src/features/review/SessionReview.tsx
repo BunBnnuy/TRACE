@@ -2,8 +2,8 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import "./review.css";
 import {
   ReviewContractError,
-  validateInteractionSessionV02,
-  type InteractionSessionV02,
+  validateInteractionSession,
+  type ReviewableSession,
 } from "./contract";
 import { EventDetail } from "./EventDetail";
 import { IconAlert, IconCheck, IconShield } from "./icons";
@@ -30,7 +30,7 @@ function clampInitialEventIndex(value: number | undefined, totalEvents: number):
   return Math.min(Math.max(Math.trunc(value), 0), totalEvents - 1);
 }
 
-function sessionIdentity(session: InteractionSessionV02): string {
+function sessionIdentity(session: ReviewableSession): string {
   const firstEvent = session.events[0]?.at_ms ?? "";
   const lastEvent = session.events[session.events.length - 1]?.at_ms ?? "";
   return [
@@ -62,7 +62,7 @@ function SessionReviewFatal({
   const reason =
     error instanceof ReviewContractError
       ? error.reason
-      : "La sesión no cumple el contrato local v0.2.";
+      : "La sesión no cumple el contrato local v0.2/v0.3.";
 
   return (
     <section className={mergeClassNames("trace-review", className)} aria-labelledby={headingId}>
@@ -72,14 +72,14 @@ function SessionReviewFatal({
         </span>
         <div className="trace-review__fatal-body">
           <p className="trace-review__eyebrow trace-review__eyebrow--small">
-            TRACE · Revisión v0.2
+            TRACE · Revisión de sesión
           </p>
           <h2 id={headingId} className="trace-review__heading">
             {heading}
           </h2>
           <p className="trace-review__fatal-title">No se puede mostrar la revisión</p>
           <p className="trace-review__fatal-text">
-            La sesión no cumple el contrato local v0.2 y no se solicitan capturas al
+            La sesión no cumple el contrato local v0.2/v0.3 y no se solicitan capturas al
             anfitrión.
           </p>
           <p className="trace-review__fatal-detail">
@@ -102,7 +102,7 @@ function SessionReviewWorkspace({
   className,
   initialEventIndex,
   onDirtyChange,
-}: SessionReviewProps & { session: InteractionSessionV02 }) {
+}: SessionReviewProps & { session: ReviewableSession }) {
   const headingId = useId();
   const outcomeTitleId = useId();
   const expectedId = useId();
@@ -122,6 +122,19 @@ function SessionReviewWorkspace({
       ),
     [session],
   );
+  const uiaStats = useMemo(() => {
+    let captured = 0;
+    let degraded = 0;
+    for (const timelineEvent of session.events) {
+      if (timelineEvent.event.type !== "uia_observation") continue;
+      if (timelineEvent.event.status === "captured" && timelineEvent.event.control) {
+        captured += 1;
+      } else {
+        degraded += 1;
+      }
+    }
+    return { captured, degraded };
+  }, [session]);
 
   const incomingReview = useMemo(
     () => normalizeReviewDraft(initialReview, session),
@@ -283,7 +296,9 @@ function SessionReviewWorkspace({
       <header className="trace-review__card trace-review__header-card">
         <div className="trace-review__header-main">
           <div className="trace-review__heading-block">
-            <p className="trace-review__eyebrow">TRACE · Revisión v0.2</p>
+            <p className="trace-review__eyebrow">
+              TRACE · Revisión v{session.contract_version}
+            </p>
             <h2 id={headingId} className="trace-review__heading">
               {heading}
             </h2>
@@ -339,6 +354,13 @@ function SessionReviewWorkspace({
             <dd className="trace-review__mono">{session.session_id}</dd>
           </div>
           <div className="trace-review__meta-item">
+            <dt>Contrato</dt>
+            <dd>
+              v{session.contract_version}
+              {session.contract_version === "0.3" ? " · UIA opt-in" : ""}
+            </dd>
+          </div>
+          <div className="trace-review__meta-item">
             <dt>Aplicación</dt>
             <dd>{applicationText}</dd>
           </div>
@@ -357,6 +379,14 @@ function SessionReviewWorkspace({
               capturas
             </dd>
           </div>
+          {session.contract_version === "0.3" ? (
+            <div className="trace-review__meta-item">
+              <dt>Observaciones UIA</dt>
+              <dd>
+                {uiaStats.captured} capturadas · {uiaStats.degraded} degradadas
+              </dd>
+            </div>
+          ) : null}
           <div className="trace-review__meta-item">
             <dt>Bugs marcados</dt>
             <dd>{draft.bugMarkers.length}</dd>
@@ -409,7 +439,7 @@ function SessionReviewWorkspace({
             </div>
             <p className="trace-review__card-lead">
               Edita lo que se esperaba y lo que se observó. Se guarda con la revisión, sin
-              modificar la sesión v0.2 exportada.
+              modificar la sesión exportada.
             </p>
             <div className="trace-review__outcome-grid">
               <div className="trace-review__field">
@@ -470,7 +500,8 @@ function SessionReviewWorkspace({
         <IconShield size={14} />
         <span>
           Las capturas se solicitan al anfitrión solo por ID validado del catálogo; esta vista
-          no lee rutas ni archivos. La revisión se persiste mediante el callback del anfitrión.
+          no lee rutas ni archivos. La revisión se persiste mediante el callback del anfitrión,
+          separada de la sesión exportada.
         </span>
       </p>
     </section>
@@ -478,14 +509,14 @@ function SessionReviewWorkspace({
 }
 
 /**
- * Componente reutilizable de revisión de una sesión TRACE v0.2 en español.
- * Valida la sesión, muestra la línea temporal, capturas antes/después por ID y
+ * Componente reutilizable de revisión de una sesión TRACE v0.2/v0.3 en español.
+ * Valida la sesión, muestra la línea temporal, datos UIA, capturas por ID y
  * edición de revisión; toda persistencia e imagen pasa por props del anfitrión.
  */
 export function SessionReview(props: SessionReviewProps) {
   const validation = useMemo(() => {
     try {
-      return { ok: true as const, session: validateInteractionSessionV02(props.session) };
+      return { ok: true as const, session: validateInteractionSession(props.session) };
     } catch (error) {
       return { ok: false as const, error };
     }

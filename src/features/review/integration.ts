@@ -9,7 +9,7 @@
  * 4. Persistir el borrador recibido en `onPersistReview`, fuera de `session.json`.
  */
 
-import type { InteractionSessionV02 } from "./contract";
+import type { ReviewableSession } from "./contract";
 import type { SessionReviewDraft } from "./reviewDraft";
 
 /** Recurso de imagen ya autorizado por el anfitrión para un ID del catálogo. */
@@ -38,10 +38,10 @@ export type PersistReviewHandler = (review: SessionReviewDraft) => void | Promis
 
 export interface SessionReviewProps {
   /**
-   * Sesión v0.2. Se recomienda obtenerla con `parseInteractionSessionV02`;
+   * Sesión v0.2 o v0.3. Se recomienda obtenerla con `parseInteractionSession`;
    * el componente vuelve a validarla defensivamente antes de montar la UI.
    */
-  session: InteractionSessionV02;
+  session: ReviewableSession;
   /** Revisión persistida previamente para esta sesión; si falta, borrador vacío. */
   initialReview?: SessionReviewDraft | null;
   /**

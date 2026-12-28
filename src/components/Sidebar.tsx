@@ -1,7 +1,14 @@
 import { APP_VERSION } from "../config";
-import { IconLock, IconShield, TraceMark } from "./Icons";
+import type { AppView } from "../types";
+import { IconLock, IconShield, IconTarget, TraceMark } from "./Icons";
 
-export function Sidebar() {
+interface SidebarProps {
+  activeView: AppView;
+  reviewDirty: boolean;
+  onSelectView: (view: AppView) => void;
+}
+
+export function Sidebar({ activeView, reviewDirty, onSelectView }: SidebarProps) {
   return (
     <aside className="sidebar" aria-label="Contexto de la sesión">
       <div className="brand">
@@ -13,6 +20,38 @@ export function Sidebar() {
       </div>
 
       <div className="sidebar__rule" aria-hidden="true" />
+
+      <nav className="app-nav" aria-label="Navegación principal">
+        <button
+          type="button"
+          className={`app-nav__item${activeView === "workspace" ? " app-nav__item--active" : ""}`}
+          aria-current={activeView === "workspace" ? "page" : undefined}
+          onClick={() => onSelectView("workspace")}
+        >
+          <span className="app-nav__icon" aria-hidden="true">
+            <IconTarget size={15} />
+          </span>
+          <span className="app-nav__body">
+            <span className="app-nav__title">Nueva sesión</span>
+            <span className="app-nav__desc">Captura puntual y sesión manual</span>
+          </span>
+        </button>
+        <button
+          type="button"
+          className={`app-nav__item${activeView === "review" ? " app-nav__item--active" : ""}`}
+          aria-current={activeView === "review" ? "page" : undefined}
+          onClick={() => onSelectView("review")}
+        >
+          <span className="app-nav__icon" aria-hidden="true">
+            <IconShield size={15} />
+          </span>
+          <span className="app-nav__body">
+            <span className="app-nav__title">Revisar evidencia</span>
+            <span className="app-nav__desc">Abrir paquete local v0.2 / v0.3</span>
+          </span>
+          {reviewDirty ? <span className="app-nav__dirty">Sin guardar</span> : null}
+        </button>
+      </nav>
 
       <section className="journey" aria-labelledby="journey-title">
         <div className="sidebar__label-row">
@@ -56,9 +95,20 @@ export function Sidebar() {
             </div>
           </li>
 
-          <li className="journey__item journey__item--future">
+          <li className="journey__item journey__item--available">
             <span className="journey__index" aria-hidden="true">
               04
+            </span>
+            <div className="journey__body">
+              <p className="journey__title">Revisión de sesión</p>
+              <p className="journey__desc">Paquete local v0.2/v0.3 y review.json.</p>
+              <p className="journey__ready">Disponible</p>
+            </div>
+          </li>
+
+          <li className="journey__item journey__item--future">
+            <span className="journey__index" aria-hidden="true">
+              05
             </span>
             <div className="journey__body">
               <p className="journey__title">Captura retroactiva</p>
@@ -79,8 +129,8 @@ export function Sidebar() {
           <h2 className="scope-card__title">Alcance actual</h2>
         </div>
         <p className="scope-card__text">
-          La sesión manual y la captura puntual ya guardan evidencia local. La grabación continua
-          y la captura retroactiva siguen planificadas.
+          La sesión manual, la captura puntual y la revisión local de paquetes v0.2/v0.3 ya
+          están disponibles. La grabación continua y la captura retroactiva siguen planificadas.
         </p>
       </section>
 

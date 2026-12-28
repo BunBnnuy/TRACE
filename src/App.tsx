@@ -10,10 +10,18 @@ import {
   IconRefresh,
 } from "./components/Icons";
 import { InteractionPanel } from "./components/InteractionPanel";
+import { ReviewPage } from "./components/ReviewPage";
 import { SelectionPanel } from "./components/SelectionPanel";
 import { Sidebar } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
 import { WindowPanel } from "./components/WindowPanel";
+import {
+  normalizeReviewDraft,
+  type PersistReviewHandler,
+  type ReviewImageResource,
+  type ScreenshotImageLoader,
+  type SessionReviewDraft,
+} from "./features/review";
 import {
   captureWindowOnce,
   chooseCaptureDestination,
@@ -30,8 +38,18 @@ import {
   startInteractionSession,
   stopInteractionSession,
 } from "./lib/interactions";
+import {
+  chooseReviewBundle,
+  closeReviewBundle,
+  loadReviewScreenshot,
+  openReviewExportedBundle,
+  ReviewBridgeError,
+  saveReview,
+  type OpenedReviewBundle,
+} from "./lib/review";
 import { filterWindows } from "./lib/windows";
 import type {
+  AppView,
   CompletedCapture,
   InteractionState,
   LoadPhase,
@@ -92,6 +110,13 @@ function App() {
   const [interactionError, setInteractionError] = useState<string | null>(null);
   const [uiaEnabled, setUiaEnabled] = useState(false);
 
+  const [view, setView] = useState<AppView>("workspace");
+  const [reviewBundle, setReviewBundle] = useState<OpenedReviewBundle | null>(null);
+  const [savedReview, setSavedReview] = useState<SessionReviewDraft | null>(null);
+  const [reviewDirty, setReviewDirty] = useState(false);
+  const [reviewOpening, setReviewOpening] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+
   const requestIdRef = useRef(0);
   const selectedHandleRef = useRef<string | null>(null);
   const destinationPickerOpenRef = useRef(false);
@@ -99,6 +124,9 @@ function App() {
   const interactionBusyRef = useRef(false);
   const interactionPhaseRef = useRef<InteractionState["phase"]>("idle");
   interactionPhaseRef.current = interaction.phase;
+  const reviewOpeningRef = useRef(false);
+  const activeReviewTokenRef = useRef<string | null>(null);
+  const screenshotCacheRef = useRef(new Map<string, Promise<ReviewImageResource>>());
 
   const refreshWindows = useCallback(async () => {
     const requestId = ++requestIdRef.current;
@@ -412,6 +440,154 @@ function App() {
     );
   }, [runInteractionAction]);
 
+  const confirmDiscardReview = useCallback(() => {
+    if (!reviewDirty) return true;
+    return window.confirm(
+      "Hay cambios sin guardar en la revisión. Si continúas se descartarán. ¿Quieres continuar?",
+    );
+  }, [reviewDirty]);
+
+  const handleSelectView = useCallback(
+    (nextView: AppView) => {
+      if (nextView === view) return;
+      if (view === "review") {
+        if (!confirmDiscardReview()) return;
+        setReviewDirty(false);
+      }
+      setView(nextView);
+    },
+    [confirmDiscardReview, view],
+  );
+
+  const openReviewPackage = useCallback(
+    async (source: "local" | "exported") => {
+      if (reviewOpeningRef.current) return;
+      if (view === "review" && !confirmDiscardReview()) return;
+      reviewOpeningRef.current = true;
+      setReviewOpening(true);
+      setReviewError(null);
+      try {
+        const opened =
+          source === "local" ? await chooseReviewBundle() : await openReviewExportedBundle();
+        if (!opened) return;
+        const previousToken = activeReviewTokenRef.current;
+        if (previousToken && previousToken !== opened.token) {
+          void closeReviewBundle(previousToken);
+        }
+        activeReviewTokenRef.current = opened.token;
+        screenshotCacheRef.current.clear();
+        setReviewBundle(opened);
+        setSavedReview(opened.review);
+        setReviewDirty(false);
+        setView("review");
+      } catch (error) {
+        setReviewError(
+          error instanceof ReviewBridgeError
+            ? error.message
+            : source === "local"
+              ? "No se pudo abrir el paquete local."
+              : "No se pudo abrir el paquete exportado para revisar.",
+        );
+        setView("review");
+      } finally {
+        reviewOpeningRef.current = false;
+        setReviewOpening(false);
+      }
+    },
+    [confirmDiscardReview, view],
+  );
+
+  const handleOpenLocalReview = useCallback(() => {
+    void openReviewPackage("local");
+  }, [openReviewPackage]);
+
+  const handleReviewExported = useCallback(() => {
+    void openReviewPackage("exported");
+  }, [openReviewPackage]);
+
+  const handleReviewDirtyChange = useCallback((isDirty: boolean) => {
+    setReviewDirty(isDirty);
+  }, []);
+
+  const handlePersistReview = useCallback<PersistReviewHandler>(
+    async (draft) => {
+      if (!reviewBundle) {
+        throw new Error("No hay un paquete abierto para guardar la revisión.");
+      }
+      const saved = await saveReview(reviewBundle.token, draft);
+      setSavedReview(normalizeReviewDraft(saved, reviewBundle.session));
+    },
+    [reviewBundle],
+  );
+
+  const loadReviewImage = useCallback<ScreenshotImageLoader>(
+    (screenshotId) => {
+      const bundle = reviewBundle;
+      if (!bundle) {
+        return Promise.reject(new Error("No hay un paquete abierto."));
+      }
+      const key = `${bundle.token}:${screenshotId}`;
+      const cache = screenshotCacheRef.current;
+      const existing = cache.get(key);
+      if (existing) return existing;
+      const pending = loadReviewScreenshot(bundle.token, screenshotId).then((url) => ({
+        url,
+      }));
+      cache.set(key, pending);
+      void pending.catch(() => {
+        if (cache.get(key) === pending) cache.delete(key);
+      });
+      return pending;
+    },
+    [reviewBundle],
+  );
+
+  useEffect(() => {
+    if (!reviewDirty) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [reviewDirty]);
+
+  useEffect(() => {
+    if (!reviewDirty || !isTauri()) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void import("@tauri-apps/api/window")
+      .then(({ getCurrentWindow }) =>
+        getCurrentWindow().onCloseRequested((event) => {
+          if (
+            !window.confirm(
+              "Hay cambios sin guardar en la revisión. Si cierras TRACE se descartarán. ¿Quieres cerrar igualmente?",
+            )
+          ) {
+            event.preventDefault();
+          }
+        }),
+      )
+      .then((cleanup) => {
+        if (disposed) cleanup();
+        else unlisten = cleanup;
+      })
+      .catch(() => {
+        // La protección beforeunload sigue activa aunque el API de ventana no esté disponible.
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [reviewDirty]);
+
+  useEffect(() => {
+    return () => {
+      const token = activeReviewTokenRef.current;
+      if (token) void closeReviewBundle(token);
+    };
+  }, []);
+
   const filteredWindows = useMemo(() => filterWindows(windows, query), [windows, query]);
 
   const isSessionLocked = interaction.phase !== "idle";
@@ -463,15 +639,35 @@ function App() {
 
   return (
     <div className="app-shell">
-      <Sidebar />
+      <Sidebar
+        activeView={view}
+        reviewDirty={reviewDirty}
+        onSelectView={handleSelectView}
+      />
 
       <div className="main-column">
         <header className="topbar">
-          <div className="topbar__crumbs" aria-label="Ubicación">
+          <nav className="topbar__crumbs" aria-label="Ubicación y navegación">
             <span>Espacio de trabajo</span>
             <IconChevronRight size={14} />
-            <strong>Nueva sesión</strong>
-          </div>
+            <button
+              type="button"
+              className={`topbar__crumb${view === "workspace" ? " topbar__crumb--active" : ""}`}
+              aria-current={view === "workspace" ? "page" : undefined}
+              onClick={() => handleSelectView("workspace")}
+            >
+              Nueva sesión
+            </button>
+            <IconChevronRight size={14} />
+            <button
+              type="button"
+              className={`topbar__crumb${view === "review" ? " topbar__crumb--active" : ""}`}
+              aria-current={view === "review" ? "page" : undefined}
+              onClick={() => handleSelectView("review")}
+            >
+              Revisión de sesión
+            </button>
+          </nav>
 
           <div
             className={`topbar__mode topbar__mode--${topbarTone}`}
@@ -483,78 +679,95 @@ function App() {
           </div>
         </header>
 
-        <main className="content">
-          <section className="hero" aria-labelledby="page-title">
-            <p className="eyebrow">Preparación de sesión</p>
-            <h1 id="page-title">Elige la ventana que quieres reproducir</h1>
-            <p className="hero__lead">
-              Selecciona una ventana y usa <strong>Sesión manual</strong> para registrar clics
-              izquierdo y derecho sobre ese objetivo con capturas vinculadas, o{" "}
-              <strong>Captura puntual</strong> para guardar un PNG con session.json y session.md en
-              una carpeta local. La grabación continua y la captura retroactiva siguen planificadas.
-            </p>
-          </section>
+        {view === "review" ? (
+          <ReviewPage
+            bundle={reviewBundle}
+            savedReview={savedReview}
+            isOpening={reviewOpening}
+            errorMessage={reviewError}
+            onOpenLocal={handleOpenLocalReview}
+            onDirtyChange={handleReviewDirtyChange}
+            loadScreenshot={loadReviewImage}
+            onPersistReview={handlePersistReview}
+          />
+        ) : (
+          <main className="content">
+            <section className="hero" aria-labelledby="page-title">
+              <p className="eyebrow">Preparación de sesión</p>
+              <h1 id="page-title">Elige la ventana que quieres reproducir</h1>
+              <p className="hero__lead">
+                Selecciona una ventana y usa <strong>Sesión manual</strong> para registrar clics
+                izquierdo y derecho sobre ese objetivo con capturas vinculadas, o{" "}
+                <strong>Captura puntual</strong> para guardar un PNG con session.json y session.md
+                en una carpeta local. También puedes abrir un paquete local en{" "}
+                <strong>Revisión de sesión</strong>. La grabación continua y la captura
+                retroactiva siguen planificadas.
+              </p>
+            </section>
 
-          <div className="workspace-grid">
-            <WindowPanel
-              windows={windows}
-              filteredWindows={filteredWindows}
-              phase={phase}
-              isRefreshing={isRefreshing}
-              errorMessage={errorMessage}
-              lastUpdated={lastUpdated}
-              query={query}
-              selectedHandle={selectedHandle}
-              selectionLocked={isSessionLocked}
-              onQueryChange={handleQueryChange}
-              onSelect={handleSelect}
-              onRefresh={handleRefresh}
-            />
+            <div className="workspace-grid">
+              <WindowPanel
+                windows={windows}
+                filteredWindows={filteredWindows}
+                phase={phase}
+                isRefreshing={isRefreshing}
+                errorMessage={errorMessage}
+                lastUpdated={lastUpdated}
+                query={query}
+                selectedHandle={selectedHandle}
+                selectionLocked={isSessionLocked}
+                onQueryChange={handleQueryChange}
+                onSelect={handleSelect}
+                onRefresh={handleRefresh}
+              />
 
-            <div className="detail-column">
-              <SelectionPanel
-                selectedWindow={selectedWindow}
-                notice={selectionNotice}
-                locked={isSessionLocked}
-                onClear={handleClearSelection}
-              />
-              <InteractionPanel
-                selectedWindow={selectedWindow}
-                destination={destination}
-                state={interaction}
-                isChoosingDestination={isChoosingDestination}
-                isBusy={interactionBusy}
-                errorMessage={interactionError}
-                uiaEnabled={uiaEnabled}
-                onToggleUia={setUiaEnabled}
-                onChooseDestination={() => {
-                  void handleChooseDestination();
-                }}
-                onStart={handleStartInteraction}
-                onPause={handlePauseInteraction}
-                onResume={handleResumeInteraction}
-                onStop={handleStopInteraction}
-                onExport={handleExportInteraction}
-                onDiscard={handleDiscardInteraction}
-              />
-              <CapturePanel
-                selectedWindow={selectedWindow}
-                destination={destination}
-                isChoosingDestination={isChoosingDestination}
-                isCapturing={isCapturing}
-                sessionLocked={isSessionLocked}
-                errorMessage={captureError}
-                lastCapture={lastCapture}
-                onChooseDestination={() => {
-                  void handleChooseDestination();
-                }}
-                onCapture={() => {
-                  void handleCapture();
-                }}
-              />
+              <div className="detail-column">
+                <SelectionPanel
+                  selectedWindow={selectedWindow}
+                  notice={selectionNotice}
+                  locked={isSessionLocked}
+                  onClear={handleClearSelection}
+                />
+                <InteractionPanel
+                  selectedWindow={selectedWindow}
+                  destination={destination}
+                  state={interaction}
+                  isChoosingDestination={isChoosingDestination}
+                  isBusy={interactionBusy}
+                  isReviewOpening={reviewOpening}
+                  errorMessage={interactionError}
+                  uiaEnabled={uiaEnabled}
+                  onToggleUia={setUiaEnabled}
+                  onChooseDestination={() => {
+                    void handleChooseDestination();
+                  }}
+                  onStart={handleStartInteraction}
+                  onPause={handlePauseInteraction}
+                  onResume={handleResumeInteraction}
+                  onStop={handleStopInteraction}
+                  onExport={handleExportInteraction}
+                  onDiscard={handleDiscardInteraction}
+                  onReviewExported={handleReviewExported}
+                />
+                <CapturePanel
+                  selectedWindow={selectedWindow}
+                  destination={destination}
+                  isChoosingDestination={isChoosingDestination}
+                  isCapturing={isCapturing}
+                  sessionLocked={isSessionLocked}
+                  errorMessage={captureError}
+                  lastCapture={lastCapture}
+                  onChooseDestination={() => {
+                    void handleChooseDestination();
+                  }}
+                  onCapture={() => {
+                    void handleCapture();
+                  }}
+                />
+              </div>
             </div>
-          </div>
-        </main>
+          </main>
+        )}
 
         <StatusBar
           phase={phase}

@@ -1,13 +1,13 @@
 /**
- * Borrador de revisión de una sesión v0.2.
+ * Borrador de revisión de una sesión v0.2 o v0.3.
  *
- * El contrato v0.2 (`InteractionSession`) rechaza campos desconocidos y no
- * tiene un campo `outcome`. Por eso esperado/observado y las marcas de bug
- * viven en este modelo aparte, que el anfitrión persiste mediante callback sin
- * modificar `session.json`.
+ * Los contratos de sesión rechazan campos desconocidos y no tienen un campo
+ * `outcome`. Por eso esperado/observado y las marcas de bug viven en este
+ * modelo aparte, que el anfitrión persiste mediante callback sin modificar
+ * `session.json`.
  */
 
-import type { InteractionSessionV02 } from "./contract";
+import type { ReviewableSession } from "./contract";
 import { CONTRACT_LONG_TEXT_MAX_CHARS } from "./contract";
 
 /** Máximo de caracteres (puntos de código) para esperado y observado. */
@@ -108,7 +108,7 @@ export function copyReviewDraft(review: SessionReviewDraft): SessionReviewDraft 
  */
 export function normalizeReviewDraft(
   review: SessionReviewDraft | null | undefined,
-  session: InteractionSessionV02,
+  session: ReviewableSession,
 ): SessionReviewDraft {
   const empty = createEmptyReviewDraft(session.session_id);
   if (!review || typeof review !== "object") return empty;

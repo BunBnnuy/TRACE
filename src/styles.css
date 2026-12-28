@@ -219,6 +219,88 @@ button:disabled {
   background: linear-gradient(90deg, rgba(255, 255, 255, 0.13), rgba(255, 255, 255, 0.02));
 }
 
+.app-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-bottom: 18px;
+}
+
+.app-nav__item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 11px;
+  color: rgba(225, 241, 243, 0.82);
+  text-align: left;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 12px;
+  transition:
+    background 140ms ease,
+    border-color 140ms ease;
+}
+
+.app-nav__item:hover {
+  background: rgba(255, 255, 255, 0.075);
+  border-color: rgba(255, 255, 255, 0.17);
+}
+
+.app-nav__item--active {
+  color: #f4fbfb;
+  background: linear-gradient(140deg, rgba(89, 214, 191, 0.18), rgba(255, 255, 255, 0.06));
+  border-color: rgba(89, 214, 191, 0.42);
+  box-shadow: inset 2px 0 0 var(--mint);
+}
+
+.app-nav__icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  color: var(--mint);
+  background: rgba(89, 214, 191, 0.1);
+  border: 1px solid rgba(89, 214, 191, 0.2);
+  border-radius: 8px;
+}
+
+.app-nav__body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.app-nav__title {
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.35;
+}
+
+.app-nav__desc {
+  color: rgba(208, 230, 234, 0.62);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.app-nav__dirty {
+  flex: 0 0 auto;
+  padding: 2px 7px;
+  margin-top: 1px;
+  color: #ffd7a1;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  background: rgba(255, 173, 73, 0.15);
+  border: 1px solid rgba(255, 173, 73, 0.35);
+  border-radius: 999px;
+}
+
 .sidebar__label-row {
   display: flex;
   align-items: center;
@@ -513,6 +595,28 @@ button:disabled {
 .topbar__crumbs strong {
   color: var(--ink);
   font-weight: 650;
+}
+
+.topbar__crumb {
+  padding: 3px 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 550;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 7px;
+}
+
+.topbar__crumb:hover {
+  color: var(--ink);
+  background: var(--surface-soft);
+}
+
+.topbar__crumb--active {
+  color: var(--ink);
+  font-weight: 650;
+  background: var(--surface);
+  border-color: var(--line);
 }
 
 .topbar__mode {
@@ -2015,6 +2119,113 @@ button:disabled {
   }
   50% {
     opacity: 0.42;
+  }
+}
+
+/* ==========================================================================
+   Revisión local de paquetes
+   ========================================================================== */
+
+.capture-success__review {
+  margin-top: 10px;
+}
+
+.review-page {
+  gap: 14px;
+}
+
+.review-page__hero {
+  margin-bottom: 0;
+}
+
+.review-page__alert {
+  flex: 0 0 auto;
+}
+
+.review-open-card {
+  flex: 0 0 auto;
+  padding: 18px 20px;
+}
+
+.review-bundle-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px 16px;
+  margin: 9px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.review-bundle-meta strong {
+  color: var(--ink);
+}
+
+.review-bundle-meta code {
+  color: var(--ink-soft);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.review-open-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.review-open-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.review-open-note svg {
+  flex: 0 0 auto;
+  color: var(--success);
+}
+
+.review-feature-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.review-feature {
+  padding: 17px 18px;
+}
+
+.review-feature__icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  color: var(--brand-strong);
+  background: var(--brand-soft);
+  border: 1px solid var(--brand-line);
+  border-radius: 9px;
+}
+
+.review-feature h3 {
+  margin: 10px 0 0;
+  color: var(--ink);
+  font-size: 13.5px;
+  font-weight: 670;
+}
+
+.review-feature p {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+@media (max-width: 900px) {
+  .review-feature-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 

@@ -1,5 +1,6 @@
 mod capture;
 mod interactions;
+mod review;
 mod windows;
 
 use windows::WindowInfo;
@@ -112,6 +113,7 @@ fn get_interaction_session_state() -> interactions::InteractionStateView {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(review::ReviewManager::default())
         .invoke_handler(tauri::generate_handler![
             list_windows,
             choose_capture_destination,
@@ -122,7 +124,12 @@ pub fn run() {
             stop_interaction_session,
             export_interaction_session,
             discard_interaction_session,
-            get_interaction_session_state
+            get_interaction_session_state,
+            review::choose_review_bundle,
+            review::open_review_exported,
+            review::load_review_screenshot,
+            review::save_review,
+            review::close_review_bundle
         ])
         .run(tauri::generate_context!())
         .expect("no se pudo iniciar la aplicación TRACE");

@@ -21,6 +21,7 @@ interface InteractionPanelProps {
   state: InteractionState;
   isChoosingDestination: boolean;
   isBusy: boolean;
+  isReviewOpening: boolean;
   errorMessage: string | null;
   uiaEnabled: boolean;
   onToggleUia: (enabled: boolean) => void;
@@ -31,6 +32,7 @@ interface InteractionPanelProps {
   onStop: () => void;
   onExport: () => void;
   onDiscard: () => void;
+  onReviewExported: () => void;
 }
 
 function formatElapsed(ms: number): string {
@@ -65,6 +67,7 @@ export function InteractionPanel({
   state,
   isChoosingDestination,
   isBusy,
+  isReviewOpening,
   errorMessage,
   uiaEnabled,
   onToggleUia,
@@ -75,6 +78,7 @@ export function InteractionPanel({
   onStop,
   onExport,
   onDiscard,
+  onReviewExported,
 }: InteractionPanelProps) {
   const isIdle = state.phase === "idle";
   const isActive = state.phase === "active";
@@ -303,6 +307,20 @@ export function InteractionPanel({
               <span>session.md</span>
               <span>screenshots/ ({state.exported.screenshotCount})</span>
             </p>
+            <button
+              type="button"
+              className="button button--primary button--compact capture-success__review"
+              onClick={onReviewExported}
+              disabled={isBusy || isReviewOpening}
+              aria-busy={isReviewOpening}
+            >
+              {isReviewOpening ? (
+                <IconRefresh size={13} className="icon-spin" />
+              ) : (
+                <IconShield size={13} />
+              )}
+              {isReviewOpening ? "Abriendo revisión…" : "Revisar evidencia exportada"}
+            </button>
           </div>
         )}
 

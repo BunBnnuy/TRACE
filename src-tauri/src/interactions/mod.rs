@@ -79,6 +79,7 @@ mod platform {
 }
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -263,12 +264,23 @@ struct InteractionManager {
 }
 
 static MANAGER: OnceLock<Mutex<InteractionManager>> = OnceLock::new();
+static LAST_EXPORTED_BUNDLE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 
 fn manager() -> MutexGuard<'static, InteractionManager> {
     MANAGER
         .get_or_init(|| Mutex::new(InteractionManager { current: None }))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Devuelve la carpeta del último bundle exportado por este proceso.
+/// Solo la usa el backend para abrir la revisión sin aceptar rutas del frontend.
+pub(crate) fn last_exported_bundle() -> Option<PathBuf> {
+    LAST_EXPORTED_BUNDLE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 fn begin_stopping(shared: &SharedSession) {
@@ -1079,6 +1091,10 @@ pub(crate) fn export_session() -> Result<InteractionStateView, String> {
         };
         logic::export_bundle(&destination, finished)?
     };
+    let exported_path = PathBuf::from(&result.bundle_directory);
+    if let Ok(mut last) = LAST_EXPORTED_BUNDLE.get_or_init(|| Mutex::new(None)).lock() {
+        *last = Some(exported_path);
+    }
     current.exported = Some(result);
     Ok(state_view(current))
 }
