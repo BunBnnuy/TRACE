@@ -1,0 +1,18 @@
+[package]
+name = "trace-replay-catalog-qa"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+png = "=0.18.1"
+rusqlite = { version = "=0.37.0", features = ["bundled"] }
+serde_json = "1.0"
+sha2 = "=0.11.3"
+trace-catalog = { path = "../../../crates/trace-catalog" }
+trace-evidence = { path = "../../../crates/trace-evidence" }
+trace-incident = { path = "../../../crates/trace-incident" }
+trace-replay-buffer = { path = "../../../crates/trace-replay-buffer" }
+
+[lints.rust]
+unsafe_code = "forbid"
