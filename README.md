@@ -8,7 +8,7 @@ TRACE is a Windows desktop app in development for QA teams. Its goal is to turn 
 
 **Early prototype** · Windows · Rust · Tauri 2 · React · TypeScript
 
-The desktop prototype can list, filter, refresh, and select open windows. **Recording and incident export are not available in the app yet.**
+The desktop prototype can list, filter, refresh, and select open windows. It supports an explicit manual session (start, pause, resume, stop, and export) that records only left/right clicks on the selected window or its children with relative coordinates, monotonic time, and linked pre/post captures, plus an explicit one-off capture of the selected window. Both write a local bundle with PNG evidence, `session.json`, and `session.md` into a user-chosen folder. Continuous recording and retroactive capture are not available yet.
 
 <br clear="right">
 
@@ -52,7 +52,7 @@ npm ci
 npm run tauri dev
 ```
 
-Open a second application, refresh the window list in TRACE, and select its window. The current interface is in Spanish. Running `npm run dev` alone starts the web interface without the native Windows connection.
+Open a second application, refresh the window list in TRACE, and select its window. Choose a local destination folder and either use **Sesión manual** (iniciar, pausar, reanudar, detener y exportar) to record left/right clicks on that target or **Captura puntual** to save a single screenshot. Both export a new `TRACE-…` subfolder with `session.json`, `session.md`, and the referenced PNGs. The current interface is in Spanish. Running `npm run dev` alone starts the web interface without the native Windows connection.
 
 ## Project status
 

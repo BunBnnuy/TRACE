@@ -1,0 +1,337 @@
+{
+  "contract_version": "0.1",
+  "session_id": "qa-win-0001",
+  "title": "La nota no refleja el total actualizado tras añadir un ítem",
+  "captured_at": "2026-12-24T09:00:00Z",
+  "environment": {
+    "os_version": "Windows 11 Pro 23H2",
+    "os_build": "22631.4460",
+    "locale": "es-ES",
+    "display_scale_percent": 150
+  },
+  "application": {
+    "name": "Contoso Notas",
+    "version": "4.2.0",
+    "executable": "contoso-notes.exe"
+  },
+  "capture_policy": {
+    "minimum_log_level": "info",
+    "max_uia_nodes": 25,
+    "redact_secrets": true
+  },
+  "outcome": {
+    "verdict": "fail",
+    "expected": "Al pulsar «Añadir ítem», la nota muestra «Total: 3 artículos» y el botón «Añadir ítem» permanece habilitado.",
+    "observed": "La nota conserva «Total: 2 artículos»; el botón vuelve a estar habilitado tras 2 s y el registro muestra un aviso de sincronización diferida.",
+    "notes": "Escenario sintético para el contrato v0.1; la aplicación, la nota y las capturas referenciadas son ficticias."
+  },
+  "screenshots": [
+    {
+      "id": "shot-001",
+      "path": "screenshots/01-nota-inicial.png",
+      "caption": "Nota sintética con dos artículos antes de la acción",
+      "width": 1920,
+      "height": 1080
+    },
+    {
+      "id": "shot-002",
+      "path": "screenshots/02-tras-anadir.png",
+      "caption": "La nota sigue mostrando «Total: 2 artículos»",
+      "width": 1920,
+      "height": 1080
+    }
+  ],
+  "events": [
+    {
+      "at_ms": 0,
+      "event": {
+        "type": "marker",
+        "kind": "start",
+        "label": "Inicio de la reproducción sintética"
+      }
+    },
+    {
+      "at_ms": 250,
+      "event": {
+        "type": "action",
+        "kind": "launch",
+        "summary": "Abrir Contoso Notas con una nota de prueba local"
+      }
+    },
+    {
+      "at_ms": 600,
+      "event": {
+        "type": "screenshot",
+        "screenshot_id": "shot-001"
+      }
+    },
+    {
+      "at_ms": 900,
+      "event": {
+        "type": "uia",
+        "window_title": "Contoso Notas — Nota de prueba",
+        "focused_node_id": "n3",
+        "nodes": [
+          {
+            "id": "n1",
+            "control_type": "Window",
+            "name": "Contoso Notas — Nota de prueba",
+            "automation_id": "MainWindow",
+            "bounds": {
+              "left": 120,
+              "top": 90,
+              "width": 1440,
+              "height": 900
+            },
+            "state": {
+              "enabled": true,
+              "focused": false,
+              "selected": false,
+              "offscreen": false,
+              "read_only": false
+            }
+          },
+          {
+            "id": "n2",
+            "parent_id": "n1",
+            "control_type": "Text",
+            "name": "Lista de artículos",
+            "automation_id": "ItemsSummary",
+            "bounds": {
+              "left": 180,
+              "top": 260,
+              "width": 620,
+              "height": 120
+            },
+            "state": {
+              "enabled": true,
+              "focused": false,
+              "selected": false,
+              "offscreen": false,
+              "read_only": false
+            }
+          },
+          {
+            "id": "n3",
+            "parent_id": "n1",
+            "control_type": "Button",
+            "name": "Añadir ítem",
+            "automation_id": "AddItemButton",
+            "bounds": {
+              "left": 860,
+              "top": 250,
+              "width": 180,
+              "height": 48
+            },
+            "state": {
+              "enabled": true,
+              "focused": true,
+              "selected": false,
+              "offscreen": false,
+              "read_only": false
+            },
+            "patterns": [
+              "Invoke"
+            ]
+          },
+          {
+            "id": "n4",
+            "parent_id": "n1",
+            "control_type": "Text",
+            "name": "Total: 2 artículos",
+            "automation_id": "TotalLabel",
+            "bounds": {
+              "left": 860,
+              "top": 330,
+              "width": 240,
+              "height": 36
+            },
+            "state": {
+              "enabled": true,
+              "focused": false,
+              "selected": false,
+              "offscreen": false,
+              "read_only": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "at_ms": 1050,
+      "event": {
+        "type": "marker",
+        "kind": "step",
+        "label": "Paso 1: pulsar «Añadir ítem»"
+      }
+    },
+    {
+      "at_ms": 1150,
+      "event": {
+        "type": "action",
+        "kind": "click",
+        "summary": "Pulsar el botón «Añadir ítem»"
+      }
+    },
+    {
+      "at_ms": 1200,
+      "event": {
+        "type": "action",
+        "kind": "wait",
+        "summary": "Esperar a que termine la sincronización (máximo 2 s)"
+      }
+    },
+    {
+      "at_ms": 1300,
+      "event": {
+        "type": "log",
+        "level": "info",
+        "source": "contoso.notes",
+        "message": "Evento local: añadir_ítem iniciado (ítem de prueba 3)."
+      }
+    },
+    {
+      "at_ms": 1450,
+      "event": {
+        "type": "log",
+        "level": "warning",
+        "source": "contoso.sync",
+        "message": "Sincronización diferida: respuesta simulada 503 para el ítem 3; se reintentará. Cabecera de autenticación: [REDACTADO]."
+      }
+    },
+    {
+      "at_ms": 3150,
+      "event": {
+        "type": "screenshot",
+        "screenshot_id": "shot-002"
+      }
+    },
+    {
+      "at_ms": 3250,
+      "event": {
+        "type": "uia",
+        "window_title": "Contoso Notas — Nota de prueba",
+        "nodes": [
+          {
+            "id": "n1",
+            "control_type": "Window",
+            "name": "Contoso Notas — Nota de prueba",
+            "automation_id": "MainWindow",
+            "bounds": {
+              "left": 120,
+              "top": 90,
+              "width": 1440,
+              "height": 900
+            },
+            "state": {
+              "enabled": true,
+              "focused": false,
+              "selected": false,
+              "offscreen": false,
+              "read_only": false
+            }
+          },
+          {
+            "id": "n2",
+            "parent_id": "n1",
+            "control_type": "Text",
+            "name": "Lista de artículos",
+            "automation_id": "ItemsSummary",
+            "bounds": {
+              "left": 180,
+              "top": 260,
+              "width": 620,
+              "height": 120
+            },
+            "state": {
+              "enabled": true,
+              "focused": false,
+              "selected": false,
+              "offscreen": false,
+              "read_only": false
+            }
+          },
+          {
+            "id": "n3",
+            "parent_id": "n1",
+            "control_type": "Button",
+            "name": "Añadir ítem",
+            "automation_id": "AddItemButton",
+            "bounds": {
+              "left": 860,
+              "top": 250,
+              "width": 180,
+              "height": 48
+            },
+            "state": {
+              "enabled": true,
+              "focused": false,
+              "selected": false,
+              "offscreen": false,
+              "read_only": false
+            },
+            "patterns": [
+              "Invoke"
+            ]
+          },
+          {
+            "id": "n4",
+            "parent_id": "n1",
+            "control_type": "Text",
+            "name": "Total: 2 artículos",
+            "automation_id": "TotalLabel",
+            "bounds": {
+              "left": 860,
+              "top": 330,
+              "width": 240,
+              "height": 36
+            },
+            "state": {
+              "enabled": true,
+              "focused": false,
+              "selected": false,
+              "offscreen": false,
+              "read_only": false
+            }
+          },
+          {
+            "id": "n5",
+            "parent_id": "n1",
+            "control_type": "Text",
+            "name": "Sincronización pendiente",
+            "automation_id": "SyncStatus",
+            "bounds": {
+              "left": 860,
+              "top": 390,
+              "width": 240,
+              "height": 32
+            },
+            "state": {
+              "enabled": true,
+              "focused": false,
+              "selected": false,
+              "offscreen": false,
+              "read_only": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "at_ms": 3400,
+      "event": {
+        "type": "marker",
+        "kind": "anomaly",
+        "label": "El total visible no cambia después de la sincronización"
+      }
+    },
+    {
+      "at_ms": 3600,
+      "event": {
+        "type": "marker",
+        "kind": "end",
+        "label": "Fin de la reproducción sintética"
+      }
+    }
+  ]
+}

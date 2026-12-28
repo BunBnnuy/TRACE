@@ -1,0 +1,560 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { CapturePanel } from "./components/CapturePanel";
+import {
+  IconCheck,
+  IconChevronRight,
+  IconInfo,
+  IconPause,
+  IconRecord,
+  IconRefresh,
+} from "./components/Icons";
+import { InteractionPanel } from "./components/InteractionPanel";
+import { SelectionPanel } from "./components/SelectionPanel";
+import { Sidebar } from "./components/Sidebar";
+import { StatusBar } from "./components/StatusBar";
+import { WindowPanel } from "./components/WindowPanel";
+import {
+  captureWindowOnce,
+  chooseCaptureDestination,
+  NativeCaptureError,
+} from "./lib/capture";
+import {
+  discardInteractionSession,
+  exportInteractionSession,
+  getInteractionState,
+  idleInteractionState,
+  NativeInteractionError,
+  pauseInteractionSession,
+  resumeInteractionSession,
+  startInteractionSession,
+  stopInteractionSession,
+} from "./lib/interactions";
+import { filterWindows } from "./lib/windows";
+import type {
+  CompletedCapture,
+  InteractionState,
+  LoadPhase,
+  WindowInfo,
+} from "./types";
+
+class NativeBridgeError extends Error {}
+
+const BRIDGE_UNAVAILABLE_MESSAGE =
+  "No hay conexión con el motor nativo. Abre TRACE como aplicación de escritorio para detectar ventanas de Windows.";
+
+async function fetchNativeWindows(): Promise<WindowInfo[]> {
+  if (!isTauri()) {
+    throw new NativeBridgeError(BRIDGE_UNAVAILABLE_MESSAGE);
+  }
+
+  let payload: unknown;
+  try {
+    payload = await invoke<WindowInfo[]>("list_windows");
+  } catch (error) {
+    // Los errores controlados del comando Rust ya llegan en español.
+    if (
+      typeof error === "string" &&
+      /^(No se pudo|La detección de ventanas)/.test(error.trim())
+    ) {
+      throw new NativeBridgeError(error.trim());
+    }
+    throw new NativeBridgeError(
+      "No se pudo conectar con el motor nativo de TRACE. Vuelve a intentarlo desde la aplicación de escritorio.",
+    );
+  }
+
+  if (!Array.isArray(payload)) {
+    throw new NativeBridgeError("El motor nativo devolvió una respuesta inesperada.");
+  }
+
+  return payload;
+}
+
+function App() {
+  const [windows, setWindows] = useState<WindowInfo[]>([]);
+  const [phase, setPhase] = useState<LoadPhase>("loading");
+  const [isRefreshing, setIsRefreshing] = useState(true);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
+  const [selectedHandle, setSelectedHandle] = useState<string | null>(null);
+  const [selectionNotice, setSelectionNotice] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+
+  const [destination, setDestination] = useState<string | null>(null);
+  const [isChoosingDestination, setIsChoosingDestination] = useState(false);
+  const [isCapturing, setIsCapturing] = useState(false);
+  const [captureError, setCaptureError] = useState<string | null>(null);
+  const [lastCapture, setLastCapture] = useState<CompletedCapture | null>(null);
+
+  const [interaction, setInteraction] = useState<InteractionState>(() => idleInteractionState());
+  const [interactionBusy, setInteractionBusy] = useState(false);
+  const [interactionError, setInteractionError] = useState<string | null>(null);
+
+  const requestIdRef = useRef(0);
+  const selectedHandleRef = useRef<string | null>(null);
+  const destinationPickerOpenRef = useRef(false);
+  const captureInFlightRef = useRef(false);
+  const interactionBusyRef = useRef(false);
+  const interactionPhaseRef = useRef<InteractionState["phase"]>("idle");
+  interactionPhaseRef.current = interaction.phase;
+
+  const refreshWindows = useCallback(async () => {
+    const requestId = ++requestIdRef.current;
+
+    setIsRefreshing(true);
+    setErrorMessage(null);
+    setPhase((currentPhase) => (currentPhase === "error" ? "loading" : currentPhase));
+
+    try {
+      const nextWindows = await fetchNativeWindows();
+      if (requestId !== requestIdRef.current) {
+        return;
+      }
+
+      const previousSelection = selectedHandleRef.current;
+      if (previousSelection !== null) {
+        const selectionStillExists = nextWindows.some((item) => item.handle === previousSelection);
+        if (!selectionStillExists) {
+          selectedHandleRef.current = null;
+          setSelectedHandle(null);
+          setSelectionNotice(
+            "La ventana seleccionada ya no está disponible. Puede que se haya cerrado o dejado de estar visible.",
+          );
+          setCaptureError(null);
+        }
+      } else {
+        setSelectionNotice(null);
+      }
+
+      setWindows(nextWindows);
+      setPhase("ready");
+      setLastUpdated(new Date());
+    } catch (error) {
+      if (requestId !== requestIdRef.current) {
+        return;
+      }
+
+      selectedHandleRef.current = null;
+      setSelectedHandle(null);
+      setSelectionNotice(null);
+      setCaptureError(null);
+      setWindows([]);
+      setPhase("error");
+      setErrorMessage(
+        error instanceof NativeBridgeError
+          ? error.message
+          : "No se pudo cargar la lista de ventanas. Vuelve a intentarlo.",
+      );
+      setLastUpdated(null);
+    } finally {
+      if (requestId === requestIdRef.current) {
+        setIsRefreshing(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshWindows();
+    return () => {
+      // Invalida cualquier respuesta pendiente si la vista se desmonta.
+      requestIdRef.current += 1;
+    };
+  }, [refreshWindows]);
+
+  useEffect(() => {
+    if (!isTauri()) {
+      return;
+    }
+    let cancelled = false;
+    void getInteractionState()
+      .then((next) => {
+        if (!cancelled) {
+          setInteraction(next);
+        }
+      })
+      .catch(() => {
+        // Si el motor nativo aún no está disponible se mantiene el estado inactivo.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isTauri()) {
+      return;
+    }
+    const currentPhase = interaction.phase;
+    if (currentPhase !== "active" && currentPhase !== "paused" && currentPhase !== "stopping") {
+      return;
+    }
+
+    let cancelled = false;
+    const interval = window.setInterval(() => {
+      if (interactionBusyRef.current) {
+        return;
+      }
+      void getInteractionState()
+        .then((next) => {
+          if (!cancelled && !interactionBusyRef.current) {
+            setInteraction(next);
+          }
+        })
+        .catch(() => {
+          // Un fallo transitorio de sondeo no debe tapar el estado visible.
+        });
+    }, 450);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [interaction.phase]);
+
+  const handleRefresh = useCallback(() => {
+    void refreshWindows();
+  }, [refreshWindows]);
+
+  const handleQueryChange = useCallback((value: string) => {
+    setQuery(value);
+  }, []);
+
+  const handleSelect = useCallback((handle: string) => {
+    if (interactionPhaseRef.current !== "idle") {
+      return;
+    }
+    selectedHandleRef.current = handle;
+    setSelectedHandle(handle);
+    setSelectionNotice(null);
+    setCaptureError(null);
+    setLastCapture(null);
+  }, []);
+
+  const handleClearSelection = useCallback(() => {
+    if (interactionPhaseRef.current !== "idle") {
+      return;
+    }
+    selectedHandleRef.current = null;
+    setSelectedHandle(null);
+    setSelectionNotice(null);
+    setCaptureError(null);
+    setLastCapture(null);
+  }, []);
+
+  const handleChooseDestination = useCallback(async () => {
+    if (
+      destinationPickerOpenRef.current ||
+      captureInFlightRef.current ||
+      interactionBusyRef.current ||
+      interactionPhaseRef.current !== "idle"
+    ) {
+      return;
+    }
+
+    destinationPickerOpenRef.current = true;
+    setIsChoosingDestination(true);
+    setCaptureError(null);
+
+    try {
+      const chosen = await chooseCaptureDestination();
+      if (chosen !== null) {
+        setDestination(chosen);
+        setLastCapture(null);
+        setInteractionError(null);
+      }
+    } catch (error) {
+      const message =
+        error instanceof NativeCaptureError
+          ? error.message
+          : "No se pudo abrir el selector de carpeta nativo. Vuelve a intentarlo.";
+      setCaptureError(message);
+      setInteractionError(message);
+    } finally {
+      destinationPickerOpenRef.current = false;
+      setIsChoosingDestination(false);
+    }
+  }, []);
+
+  const selectedWindow = useMemo(
+    () => windows.find((item) => item.handle === selectedHandle) ?? null,
+    [windows, selectedHandle],
+  );
+
+  const handleCapture = useCallback(async () => {
+    if (
+      !selectedWindow ||
+      !destination ||
+      captureInFlightRef.current ||
+      interactionPhaseRef.current !== "idle" ||
+      interactionBusyRef.current
+    ) {
+      return;
+    }
+
+    captureInFlightRef.current = true;
+    setIsCapturing(true);
+    setCaptureError(null);
+    setLastCapture(null);
+
+    const targetTitle = selectedWindow.title;
+    const targetProcessId = selectedWindow.processId;
+
+    try {
+      const result = await captureWindowOnce({
+        handle: selectedWindow.handle,
+        processId: selectedWindow.processId,
+        destination,
+      });
+      setLastCapture({
+        ...result,
+        targetTitle,
+        targetProcessId,
+      });
+    } catch (error) {
+      setCaptureError(
+        error instanceof NativeCaptureError
+          ? error.message
+          : "No se pudo completar la captura. No se guardó ningún archivo.",
+      );
+    } finally {
+      captureInFlightRef.current = false;
+      setIsCapturing(false);
+    }
+  }, [selectedWindow, destination]);
+
+  const runInteractionAction = useCallback(
+    async (
+      action: () => Promise<InteractionState>,
+      fallbackMessage: string,
+    ): Promise<void> => {
+      if (interactionBusyRef.current) {
+        return;
+      }
+      interactionBusyRef.current = true;
+      setInteractionBusy(true);
+      setInteractionError(null);
+      try {
+        const next = await action();
+        setInteraction(next);
+      } catch (error) {
+        setInteractionError(
+          error instanceof NativeInteractionError ? error.message : fallbackMessage,
+        );
+      } finally {
+        interactionBusyRef.current = false;
+        setInteractionBusy(false);
+      }
+    },
+    [],
+  );
+
+  const handleStartInteraction = useCallback(() => {
+    if (
+      !selectedWindow ||
+      !destination ||
+      selectedWindow.isMinimized ||
+      interactionPhaseRef.current !== "idle"
+    ) {
+      return;
+    }
+    void runInteractionAction(
+      () =>
+        startInteractionSession({
+          handle: selectedWindow.handle,
+          processId: selectedWindow.processId,
+          destination,
+        }),
+      "No se pudo iniciar la sesión manual. No se inició la observación.",
+    );
+  }, [selectedWindow, destination, runInteractionAction]);
+
+  const handlePauseInteraction = useCallback(() => {
+    void runInteractionAction(
+      pauseInteractionSession,
+      "No se pudo pausar la sesión manual.",
+    );
+  }, [runInteractionAction]);
+
+  const handleResumeInteraction = useCallback(() => {
+    void runInteractionAction(
+      resumeInteractionSession,
+      "No se pudo reanudar la sesión manual.",
+    );
+  }, [runInteractionAction]);
+
+  const handleStopInteraction = useCallback(() => {
+    void runInteractionAction(
+      stopInteractionSession,
+      "No se pudo detener la sesión manual.",
+    );
+  }, [runInteractionAction]);
+
+  const handleExportInteraction = useCallback(() => {
+    void runInteractionAction(
+      exportInteractionSession,
+      "No se pudo exportar la sesión manual. No se guardó ningún archivo.",
+    );
+  }, [runInteractionAction]);
+
+  const handleDiscardInteraction = useCallback(() => {
+    void runInteractionAction(
+      discardInteractionSession,
+      "No se pudo descartar la sesión manual.",
+    );
+  }, [runInteractionAction]);
+
+  const filteredWindows = useMemo(() => filterWindows(windows, query), [windows, query]);
+
+  const isSessionLocked = interaction.phase !== "idle";
+  const captureModeTone = isCapturing || isChoosingDestination ? "busy" : lastCapture ? "ok" : "info";
+  const captureModeLabel = isCapturing
+    ? "Capturando ventana…"
+    : isChoosingDestination
+      ? "Eligiendo carpeta local…"
+      : lastCapture
+        ? "Evidencia guardada en local"
+        : "Captura puntual disponible";
+
+  let topbarTone = captureModeTone;
+  let topbarLabel = captureModeLabel;
+  let topbarIcon =
+    isCapturing || isChoosingDestination ? (
+      <IconRefresh size={13} className="icon-spin" />
+    ) : lastCapture ? (
+      <IconCheck size={13} />
+    ) : (
+      <IconInfo size={13} />
+    );
+
+  if (interaction.phase === "active") {
+    topbarTone = "recording";
+    topbarLabel = "Sesión manual grabando";
+    topbarIcon = <IconRecord size={11} />;
+  } else if (interaction.phase === "paused") {
+    topbarTone = "paused";
+    topbarLabel = "Sesión manual en pausa";
+    topbarIcon = <IconPause size={13} />;
+  } else if (interaction.phase === "stopping") {
+    topbarTone = "busy";
+    topbarLabel = "Deteniendo sesión manual…";
+    topbarIcon = <IconRefresh size={13} className="icon-spin" />;
+  } else if (interaction.phase === "stopped") {
+    topbarTone = "paused";
+    topbarLabel = "Sesión detenida · pendiente de exportar";
+    topbarIcon = <IconInfo size={13} />;
+  } else if (interaction.phase === "exported") {
+    topbarTone = "ok";
+    topbarLabel = "Sesión manual exportada";
+    topbarIcon = <IconCheck size={13} />;
+  } else if (interactionBusy) {
+    topbarTone = "busy";
+    topbarLabel = "Preparando sesión manual…";
+    topbarIcon = <IconRefresh size={13} className="icon-spin" />;
+  }
+
+  return (
+    <div className="app-shell">
+      <Sidebar />
+
+      <div className="main-column">
+        <header className="topbar">
+          <div className="topbar__crumbs" aria-label="Ubicación">
+            <span>Espacio de trabajo</span>
+            <IconChevronRight size={14} />
+            <strong>Nueva sesión</strong>
+          </div>
+
+          <div
+            className={`topbar__mode topbar__mode--${topbarTone}`}
+            role="status"
+            aria-live="polite"
+          >
+            {topbarIcon}
+            <span>{topbarLabel}</span>
+          </div>
+        </header>
+
+        <main className="content">
+          <section className="hero" aria-labelledby="page-title">
+            <p className="eyebrow">Preparación de sesión</p>
+            <h1 id="page-title">Elige la ventana que quieres reproducir</h1>
+            <p className="hero__lead">
+              Selecciona una ventana y usa <strong>Sesión manual</strong> para registrar clics
+              izquierdo y derecho sobre ese objetivo con capturas vinculadas, o{" "}
+              <strong>Captura puntual</strong> para guardar un PNG con session.json y session.md en
+              una carpeta local. La grabación continua y la captura retroactiva siguen planificadas.
+            </p>
+          </section>
+
+          <div className="workspace-grid">
+            <WindowPanel
+              windows={windows}
+              filteredWindows={filteredWindows}
+              phase={phase}
+              isRefreshing={isRefreshing}
+              errorMessage={errorMessage}
+              lastUpdated={lastUpdated}
+              query={query}
+              selectedHandle={selectedHandle}
+              selectionLocked={isSessionLocked}
+              onQueryChange={handleQueryChange}
+              onSelect={handleSelect}
+              onRefresh={handleRefresh}
+            />
+
+            <div className="detail-column">
+              <SelectionPanel
+                selectedWindow={selectedWindow}
+                notice={selectionNotice}
+                locked={isSessionLocked}
+                onClear={handleClearSelection}
+              />
+              <InteractionPanel
+                selectedWindow={selectedWindow}
+                destination={destination}
+                state={interaction}
+                isChoosingDestination={isChoosingDestination}
+                isBusy={interactionBusy}
+                errorMessage={interactionError}
+                onChooseDestination={() => {
+                  void handleChooseDestination();
+                }}
+                onStart={handleStartInteraction}
+                onPause={handlePauseInteraction}
+                onResume={handleResumeInteraction}
+                onStop={handleStopInteraction}
+                onExport={handleExportInteraction}
+                onDiscard={handleDiscardInteraction}
+              />
+              <CapturePanel
+                selectedWindow={selectedWindow}
+                destination={destination}
+                isChoosingDestination={isChoosingDestination}
+                isCapturing={isCapturing}
+                sessionLocked={isSessionLocked}
+                errorMessage={captureError}
+                lastCapture={lastCapture}
+                onChooseDestination={() => {
+                  void handleChooseDestination();
+                }}
+                onCapture={() => {
+                  void handleCapture();
+                }}
+              />
+            </div>
+          </div>
+        </main>
+
+        <StatusBar
+          phase={phase}
+          windowCount={windows.length}
+          lastUpdated={lastUpdated}
+          isRefreshing={isRefreshing}
+        />
+      </div>
+    </div>
+  );
+}
+
+export default App;
