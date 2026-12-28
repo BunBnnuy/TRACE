@@ -9,6 +9,8 @@
     "./mock-core.ts",
     "./mock-window.ts",
     "../review/fixtures.ts",
+    "../incident-integration-ui/fixtures.ts",
+    "../repro-integration-ui/fixtures.ts",
     "../../src/vite-env.d.ts"
   ]
 }

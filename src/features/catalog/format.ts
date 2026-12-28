@@ -107,6 +107,8 @@ const CATALOG_ERROR_MESSAGES: Record<string, string> = {
     "No se pudo actualizar el esquema de la base de datos del catálogo. Los cambios se revirtieron.",
   interaction_active:
     "Hay una sesión manual grabando o en pausa. Detén la sesión antes de abrir otra sesión en revisión.",
+  replay_active:
+    "Hay una captura retroactiva en curso. Detenla antes de abrir otra sesión en revisión.",
   reference_not_verified:
     "La referencia no supera la verificación de integridad y no se puede abrir en revisión. Se actualizó su estado en el catálogo.",
   reference_not_reviewable:

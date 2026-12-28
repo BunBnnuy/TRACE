@@ -977,9 +977,14 @@ fn verified_sessions_open_in_review_with_integrity_and_recording_guards() {
     .expect("registrar exportado");
 
     let review = ReviewManager::default();
-    let opened =
-        logic::open_verified_session_in_review(&manager, &review, session.reference.id, "idle")
-            .expect("abrir sesión verificada");
+    let opened = logic::open_verified_session_in_review(
+        &manager,
+        &review,
+        session.reference.id,
+        "idle",
+        "idle",
+    )
+    .expect("abrir sesión verificada");
     assert_eq!(opened.contract_version, "0.3");
     assert_eq!(opened.session_id, "TRACE-REVISION-03");
     assert!(!opened.token.is_empty());
@@ -1001,15 +1006,33 @@ fn verified_sessions_open_in_review_with_integrity_and_recording_guards() {
         &review,
         exported_ref.reference.id,
         "idle",
+        "idle",
     )
     .expect_err("un exportado no se abre como sesión");
     assert_eq!(error.code, "reference_not_reviewable");
 
     for phase in ["active", "paused", "stopping"] {
-        let error =
-            logic::open_verified_session_in_review(&manager, &review, session.reference.id, phase)
-                .expect_err("grabación en curso");
+        let error = logic::open_verified_session_in_review(
+            &manager,
+            &review,
+            session.reference.id,
+            phase,
+            "idle",
+        )
+        .expect_err("grabación manual en curso");
         assert_eq!(error.code, "interaction_active");
+
+        let error = logic::open_verified_session_in_review(
+            &manager,
+            &review,
+            session.reference.id,
+            "idle",
+            phase,
+        )
+        .expect_err("captura retroactiva en curso");
+        assert_eq!(error.code, "replay_active");
+        assert!(error.message.contains("captura retroactiva"));
+        assert!(!error.message.contains("privada"));
     }
     assert!(logic::interaction_blocks_review("active"));
     assert!(logic::interaction_blocks_review("paused"));
@@ -1017,29 +1040,59 @@ fn verified_sessions_open_in_review_with_integrity_and_recording_guards() {
     assert!(!logic::interaction_blocks_review("idle"));
     assert!(!logic::interaction_blocks_review("stopped"));
     assert!(!logic::interaction_blocks_review("exported"));
+    assert!(logic::replay_blocks_review("active"));
+    assert!(logic::replay_blocks_review("paused"));
+    assert!(logic::replay_blocks_review("stopping"));
+    assert!(!logic::replay_blocks_review("idle"));
+    assert!(!logic::replay_blocks_review("stopped"));
+
+    let with_replay_stopped = logic::open_verified_session_in_review(
+        &manager,
+        &review,
+        session.reference.id,
+        "idle",
+        "stopped",
+    )
+    .expect("una captura retroactiva detenida no bloquea la apertura");
+    assert_ne!(with_replay_stopped.token, opened.token);
 
     let session_path = session_root.join("session.json");
     let original = fs::read(&session_path).expect("leer sesión");
     let mut tampered = original.clone();
     tampered.push(b'\n');
     fs::write(&session_path, &tampered).expect("alterar sesión");
-    let error =
-        logic::open_verified_session_in_review(&manager, &review, session.reference.id, "idle")
-            .expect_err("la sesión alterada no se abre");
+    let error = logic::open_verified_session_in_review(
+        &manager,
+        &review,
+        session.reference.id,
+        "idle",
+        "idle",
+    )
+    .expect_err("la sesión alterada no se abre");
     assert_eq!(error.code, "reference_not_verified");
     let checked = logic::get_reference(&manager, session.reference.id).expect("referencia");
     assert_eq!(checked.state, ReferenceState::Modified);
 
     fs::write(&session_path, &original).expect("restaurar sesión");
-    let reopened =
-        logic::open_verified_session_in_review(&manager, &review, session.reference.id, "idle")
-            .expect("reabrir tras restaurar");
+    let reopened = logic::open_verified_session_in_review(
+        &manager,
+        &review,
+        session.reference.id,
+        "idle",
+        "idle",
+    )
+    .expect("reabrir tras restaurar");
     assert_ne!(reopened.token, opened.token);
 
     logic::unlink_reference(&manager, session.reference.id).expect("desvincular");
-    let error =
-        logic::open_verified_session_in_review(&manager, &review, session.reference.id, "idle")
-            .expect_err("referencia desvinculada");
+    let error = logic::open_verified_session_in_review(
+        &manager,
+        &review,
+        session.reference.id,
+        "idle",
+        "idle",
+    )
+    .expect_err("referencia desvinculada");
     assert_eq!(error.code, "reference_not_found");
 }
 

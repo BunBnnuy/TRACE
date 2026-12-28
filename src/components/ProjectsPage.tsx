@@ -1,4 +1,9 @@
-import { CatalogPage, type CatalogInteractionPhase, type OpenVerifiedSessionHandler } from "../features/catalog";
+import {
+  CatalogPage,
+  type CatalogInteractionPhase,
+  type CatalogReplayPhase,
+  type OpenVerifiedSessionHandler,
+} from "../features/catalog";
 import {
   archiveCatalogProject,
   chooseAndRegisterCatalogIncident,
@@ -16,13 +21,19 @@ import {
 
 interface ProjectsPageProps {
   interactionPhase: CatalogInteractionPhase;
+  replayPhase: CatalogReplayPhase;
   onOpenVerifiedSession: OpenVerifiedSessionHandler;
 }
 
-export function ProjectsPage({ interactionPhase, onOpenVerifiedSession }: ProjectsPageProps) {
+export function ProjectsPage({
+  interactionPhase,
+  replayPhase,
+  onOpenVerifiedSession,
+}: ProjectsPageProps) {
   return (
     <CatalogPage
       interactionPhase={interactionPhase}
+      replayPhase={replayPhase}
       onSearchProjects={searchCatalogProjects}
       onCreateProject={createCatalogProject}
       onUpdateProject={updateCatalogProject}

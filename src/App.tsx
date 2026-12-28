@@ -936,6 +936,17 @@ function App() {
           "Hay una sesión manual grabando o en pausa. Detenla antes de abrir otra sesión en revisión.",
         );
       }
+      const currentReplayPhase = replayPhaseRef.current;
+      if (
+        currentReplayPhase === "active" ||
+        currentReplayPhase === "paused" ||
+        currentReplayPhase === "stopping"
+      ) {
+        throw new CatalogHostError(
+          "replay_active",
+          "Hay una captura retroactiva en curso. Detenla antes de abrir otra sesión en revisión.",
+        );
+      }
       if (reviewDirty && !confirmDiscardReview()) {
         return;
       }
@@ -1196,6 +1207,7 @@ function App() {
         {view === "projects" ? (
           <ProjectsPage
             interactionPhase={interaction.phase}
+            replayPhase={replay.phase}
             onOpenVerifiedSession={handleOpenCatalogSession}
           />
         ) : view === "review" ? (

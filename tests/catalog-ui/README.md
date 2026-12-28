@@ -34,8 +34,12 @@ estándar, definir `CHROME_PATH`.
 - Desvinculación con aviso explícito de que solo se quita la referencia del catálogo y
   de que los originales no se borran ni modifican; cancelación y confirmación.
 - Apertura de sesiones verificadas en revisión con `referenceId` como único argumento,
-  guardia de cambios pendientes de revisión, bloqueo durante grabación manual
-  activa/en pausa, rechazo de referencias obsoletas y DTO de error hostil sin rutas.
+  guardia de cambios pendientes de revisión, bloqueo durante grabación manual o captura
+  retroactiva (activa, en pausa o deteniéndose), rechazo de referencias obsoletas y DTO
+  de error hostil sin rutas.
+- Cambio de sesión desde el catálogo: cierre de la revisión anterior, cancelación del
+  análisis asociado, sin reutilizar secciones, análisis ni planes de la sesión previa;
+  una exportación nueva consulta análisis y plan con tokens y sesión nuevos.
 - Validadores estrictos del contrato TypeScript, rechazo de campos privados extra y
   comprobaciones estáticas de fronteras: feature sin Tauri/red, CSS acotado, backend
   sin logs/escaneo y registro de comandos.

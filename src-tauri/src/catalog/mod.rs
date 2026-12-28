@@ -237,8 +237,15 @@ pub(crate) async fn open_catalog_reference_in_review(
     let manager = state.inner().clone();
     let review = review_state.inner().clone();
     let interaction_phase = crate::interactions::get_state().phase;
+    let replay_phase = crate::replay::get_state().phase;
     run_blocking(move || {
-        logic::open_verified_session_in_review(&manager, &review, reference_id, &interaction_phase)
+        logic::open_verified_session_in_review(
+            &manager,
+            &review,
+            reference_id,
+            &interaction_phase,
+            &replay_phase,
+        )
     })
     .await
 }

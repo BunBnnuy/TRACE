@@ -211,6 +211,7 @@ export interface RegistrationSpec {
 export interface CatalogMockBackend {
   handle(command: string, args: unknown): Promise<unknown>;
   queue(kind: "session" | "incident", spec?: RegistrationSpec): void;
+  queueReviewSession(sessionId: string): void;
   setReferenceState(id: number, state: ReferenceState, reason?: string | null): void;
   setOpenReviewError(error: unknown): void;
   setUnlinkError(error: unknown): void;
@@ -232,6 +233,7 @@ export function createCatalogBackend(seed: CatalogMockSeed = {}): CatalogMockBac
   let unlinkError: unknown = null;
   let searchError: unknown = null;
   let openReviewTokens = 0;
+  const reviewSessionQueue: string[] = [];
   const registrationQueues: Record<"session" | "incident", RegistrationSpec[]> = {
     session: [],
     incident: [],
@@ -525,6 +527,12 @@ export function createCatalogBackend(seed: CatalogMockSeed = {}): CatalogMockBac
         }
         const payload = createV03BundlePayload();
         openReviewTokens += 1;
+        const sessionId = reviewSessionQueue.shift();
+        if (sessionId) {
+          payload.sessionId = sessionId;
+          payload.bundleName = sessionId;
+          payload.session.session_id = sessionId;
+        }
         return { ...payload, token: `token-catalogo-v03-${openReviewTokens}` };
       }
       default:
@@ -536,6 +544,9 @@ export function createCatalogBackend(seed: CatalogMockSeed = {}): CatalogMockBac
     handle,
     queue(kind, spec = {}) {
       registrationQueues[kind].push(spec);
+    },
+    queueReviewSession(sessionId) {
+      reviewSessionQueue.push(sessionId);
     },
     setReferenceState(id, state, reason = null) {
       references = references.map((reference) =>

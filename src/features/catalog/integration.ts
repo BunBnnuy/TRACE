@@ -25,6 +25,8 @@ export type CatalogInteractionPhase =
   | "stopped"
   | "exported";
 
+export type CatalogReplayPhase = "idle" | "active" | "paused" | "stopping" | "stopped";
+
 export type SearchProjectsHandler = (search: ProjectSearch) => Promise<Page<Project>>;
 export type CreateProjectHandler = (input: ProjectInput) => Promise<Project>;
 export type UpdateProjectHandler = (projectId: number, input: ProjectInput) => Promise<Project>;
@@ -41,6 +43,7 @@ export type OpenVerifiedSessionHandler = (referenceId: number) => Promise<void>;
 
 export interface CatalogPageProps {
   interactionPhase: CatalogInteractionPhase;
+  replayPhase: CatalogReplayPhase;
   onSearchProjects: SearchProjectsHandler;
   onCreateProject: CreateProjectHandler;
   onUpdateProject: UpdateProjectHandler;
@@ -58,5 +61,9 @@ export interface CatalogPageProps {
 }
 
 export function interactionBlocksReview(phase: CatalogInteractionPhase): boolean {
+  return phase === "active" || phase === "paused" || phase === "stopping";
+}
+
+export function replayBlocksReview(phase: CatalogReplayPhase): boolean {
   return phase === "active" || phase === "paused" || phase === "stopping";
 }

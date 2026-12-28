@@ -1,6 +1,6 @@
 import { APP_VERSION } from "../config";
 import type { AppView } from "../types";
-import { IconFolder, IconLock, IconSearch, IconShield, IconTarget, TraceMark } from "./Icons";
+import { IconFolder, IconSearch, IconShield, IconTarget, TraceMark } from "./Icons";
 
 interface SidebarProps {
   activeView: AppView;

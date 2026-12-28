@@ -43,7 +43,7 @@ import {
   toCatalogUiError,
   type CatalogUiError,
 } from "./format";
-import { interactionBlocksReview, type CatalogPageProps } from "./integration";
+import { interactionBlocksReview, replayBlocksReview, type CatalogPageProps } from "./integration";
 import "./catalog.css";
 
 const PAGE_SIZE_OPTIONS = [5, 10, 20] as const;
@@ -107,6 +107,7 @@ function projectMatchesFilter(project: Project, filter: ProjectStatusFilter): bo
 
 export function CatalogPage({
   interactionPhase,
+  replayPhase,
   onSearchProjects,
   onCreateProject,
   onUpdateProject,
@@ -275,7 +276,16 @@ export function CatalogPage({
   }, [selectedProjectId, referenceQuery, referenceReloadKey, onListReferences]);
 
   const anyBusy = pending !== null || projectsLoading || referencesLoading;
-  const recordingBlocked = interactionBlocksReview(interactionPhase);
+  const manualCaptureBlocked = interactionBlocksReview(interactionPhase);
+  const replayCaptureBlocked = replayBlocksReview(replayPhase);
+  const recordingBlocked = manualCaptureBlocked || replayCaptureBlocked;
+  const captureBlockKind = manualCaptureBlocked
+    ? replayCaptureBlocked
+      ? "both"
+      : "manual"
+    : replayCaptureBlocked
+      ? "replay"
+      : null;
   const formBusy = pending === PENDING_CREATE || pending === PENDING_UPDATE;
   const registerDisabled =
     anyBusy || selectedProject === null || selectedProject.status === "archived";
@@ -1205,12 +1215,18 @@ export function CatalogPage({
                 ) : null}
 
                 {recordingBlocked ? (
-                  <p className="trace-catalog__recording-note" role="note">
+                  <p
+                    className="trace-catalog__recording-note"
+                    role="note"
+                    data-capture-block={captureBlockKind ?? undefined}
+                  >
                     <IconRecord size={12} />
                     <span>
-                      Hay una sesión manual grabando o en pausa. Detén la sesión antes de abrir
-                      otra sesión verificada en revisión; las altas y comprobaciones del catálogo
-                      siguen disponibles.
+                      {captureBlockKind === "both"
+                        ? "Hay una sesión manual y una captura retroactiva en curso. Detenlas antes de abrir otra sesión verificada en revisión; las altas y comprobaciones del catálogo siguen disponibles."
+                        : captureBlockKind === "replay"
+                          ? "Hay una captura retroactiva en curso. Detenla antes de abrir una sesión verificada en revisión; las altas y comprobaciones del catálogo siguen disponibles."
+                          : "Hay una sesión manual grabando o en pausa. Detén la sesión antes de abrir otra sesión verificada en revisión; las altas y comprobaciones del catálogo siguen disponibles."}
                     </span>
                   </p>
                 ) : null}
@@ -1361,9 +1377,11 @@ export function CatalogPage({
                         ? "Los paquetes exportados solo se consultan en el catálogo"
                         : reference.state !== "verified"
                           ? "Solo se pueden abrir en revisión las sesiones en estado verificado"
-                          : recordingBlocked
-                            ? "Detén la sesión manual en curso antes de abrir otra sesión en revisión"
-                            : "Abrir esta sesión verificada en la pantalla de revisión";
+                          : captureBlockKind === "replay"
+                            ? "Detén la captura retroactiva en curso antes de abrir otra sesión en revisión"
+                            : recordingBlocked
+                              ? "Detén la sesión manual en curso antes de abrir otra sesión en revisión"
+                              : "Abrir esta sesión verificada en la pantalla de revisión";
                       return (
                         <li key={reference.id}>
                           <article
@@ -1489,8 +1507,8 @@ export function CatalogPage({
                             ) : null}
                             {isSession && reference.state === "verified" && recordingBlocked ? (
                               <p className="trace-catalog__inline-note">
-                                Apertura bloqueada mientras haya una sesión manual grabando o en
-                                pausa.
+                                Apertura bloqueada mientras haya una sesión manual o una captura
+                                retroactiva en curso.
                               </p>
                             ) : null}
                           </article>

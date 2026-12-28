@@ -5,6 +5,7 @@ import {
   CatalogHostError,
   interactionBlocksReview,
   parseCatalogError,
+  replayBlocksReview,
   validateCatalogReference,
   validateCatalogReferences,
   validateProject,
@@ -13,7 +14,10 @@ import {
   validateRegistration,
   validateUnlinkReceipt,
 } from "../../src/features/catalog";
+import { idleReplayState } from "../../src/lib/replay";
 import "../../src/styles.css";
+import { createExportResult, createV03Session } from "../incident-integration-ui/fixtures";
+import { makePlanPayload } from "../repro-integration-ui/fixtures";
 import {
   PRIVATE_SENTINELS,
   createCatalogBackend,
@@ -62,6 +66,24 @@ function normalize(text: string | null | undefined): string {
 
 function tick(ms = 0): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function clone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function interactionReplayState(phase: "active" | "paused" | "stopping" | "stopped") {
+  return { ...idleReplayState(), phase };
 }
 
 function calls(command?: string): InvokeCall[] {
@@ -259,6 +281,44 @@ async function waitForReferences(page: HTMLElement, count: number): Promise<void
       page.querySelectorAll(".trace-catalog__reference").length === count &&
       page.getAttribute("aria-busy") === "false",
     `referencias visibles (${count})`,
+  );
+}
+
+function incidentRoot(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(".trace-incident-export");
+  assert(root, "sección de exportación de incidente visible");
+  return root;
+}
+
+async function exportCatalogIncident(captureId: string): Promise<void> {
+  const row = incidentRoot().querySelector<HTMLElement>(
+    `li[data-screenshot-id="${captureId}"]`,
+  );
+  assert(row, `fila de captura ${captureId} para exportar`);
+  const checkbox = row.querySelector<HTMLInputElement>('input[type="checkbox"]');
+  assert(checkbox && !checkbox.disabled, `checkbox de captura ${captureId}`);
+  if (!checkbox.checked) checkbox.click();
+  await tick(20);
+  const chooser = incidentRoot().querySelector<HTMLButtonElement>(
+    ".trace-incident-export__destination-row .trace-incident-export__btn",
+  );
+  assert(chooser, "botón de destino de exportación");
+  chooser.click();
+  await waitFor(
+    () =>
+      incidentRoot()
+        .querySelector(".trace-incident-export__destination-status")
+        ?.getAttribute("data-destination-selected") === "true",
+    "destino de exportación seleccionado",
+  );
+  const exportButton = incidentRoot().querySelector<HTMLButtonElement>(
+    ".trace-incident-export__export-actions .trace-incident-export__btn--primary",
+  );
+  assert(exportButton && !exportButton.disabled, "botón Exportar incidente habilitado");
+  exportButton.click();
+  await waitFor(
+    () => incidentRoot().querySelector('[data-export-status="success"]'),
+    "exportación de incidente exitosa",
   );
 }
 
@@ -990,23 +1050,29 @@ async function testOpenVerifiedSessionRespectsPendingChanges(): Promise<void> {
 }
 
 async function testRecordingGuardAndStaleIntegrityErrors(): Promise<void> {
-  for (const phase of ["active", "paused"]) {
+  for (const phase of ["active", "paused", "stopping"] as const) {
     const backend = createCatalogBackend();
     const { root, rootElement } = await mountApp({
       backend,
       interactionState: interactionState(phase),
+      replayState: idleReplayState(),
     });
     try {
       const page = await openProjects();
       await waitForReferences(page, 3);
-      const note = normalize(page.querySelector(".trace-catalog__recording-note")?.textContent);
+      const noteElement = must(
+        page.querySelector<HTMLElement>(".trace-catalog__recording-note"),
+        `nota de bloqueo manual en fase ${phase}`,
+      );
+      assertEqual(noteElement.dataset.captureBlock, "manual", `origen manual en fase ${phase}`);
+      const note = normalize(noteElement.textContent);
       assert(note.includes("Hay una sesión manual grabando o en pausa"), `nota de bloqueo en fase ${phase}`);
       assert(note.includes("Detén la sesión antes de abrir otra sesión verificada en revisión"), `guía en fase ${phase}`);
       const open101 = buttonByText("Abrir en revisión", must(referenceCard(page, 101), "referencia 101"));
       assert(open101 && open101.disabled, `Abrir en revisión deshabilitado en fase ${phase}`);
       assert(
         normalize(referenceCard(page, 101)?.textContent).includes(
-          "Apertura bloqueada mientras haya una sesión manual grabando o en pausa",
+          "Apertura bloqueada mientras haya una sesión manual o una captura retroactiva en curso",
         ),
         `nota en tarjeta durante fase ${phase}`,
       );
@@ -1019,6 +1085,58 @@ async function testRecordingGuardAndStaleIntegrityErrors(): Promise<void> {
         !buttonByText("Comprobar", must(referenceCard(page, 101), "referencia 101"))?.disabled,
         "la comprobación manual sigue disponible durante la grabación",
       );
+    } finally {
+      await unmountApp(root, rootElement);
+    }
+  }
+
+  for (const phase of ["active", "paused", "stopping"] as const) {
+    const backend = createCatalogBackend();
+    const { root, rootElement } = await mountApp({
+      backend,
+      interactionState: interactionState("idle"),
+      replayState: interactionReplayState(phase),
+    });
+    try {
+      const page = await openProjects();
+      await waitForReferences(page, 3);
+      const noteElement = must(
+        page.querySelector<HTMLElement>(".trace-catalog__recording-note"),
+        `nota de bloqueo retroactivo en fase ${phase}`,
+      );
+      assertEqual(noteElement.dataset.captureBlock, "replay", `origen retroactivo en fase ${phase}`);
+      const note = normalize(noteElement.textContent);
+      assert(
+        note.includes("Hay una captura retroactiva en curso"),
+        `nota de captura retroactiva en fase ${phase}`,
+      );
+      assert(
+        note.includes("Detenla antes de abrir una sesión verificada en revisión"),
+        `guía retroactiva en fase ${phase}`,
+      );
+      const open101 = buttonByText("Abrir en revisión", must(referenceCard(page, 101), "referencia 101"));
+      assert(open101 && open101.disabled, `Abrir en revisión deshabilitado durante replay ${phase}`);
+      assertEqual(
+        open101.getAttribute("title"),
+        "Detén la captura retroactiva en curso antes de abrir otra sesión en revisión",
+        `título de bloqueo retroactivo en fase ${phase}`,
+      );
+      assert(
+        normalize(referenceCard(page, 101)?.textContent).includes(
+          "Apertura bloqueada mientras haya una sesión manual o una captura retroactiva en curso",
+        ),
+        `nota de tarjeta durante replay ${phase}`,
+      );
+      assertEqual(
+        calls("open_catalog_reference_in_review").length,
+        0,
+        `no intenta abrir sesión de catálogo durante replay ${phase}`,
+      );
+      assert(
+        !buttonByText("Registrar sesión v0.2/v0.3", page)?.disabled,
+        "el registro explícito sigue disponible durante la captura retroactiva",
+      );
+      assertNoPrivateSentinels(document.body.textContent ?? "", `bloqueo retroactivo ${phase}`);
     } finally {
       await unmountApp(root, rootElement);
     }
@@ -1200,6 +1318,215 @@ function testContractValidatorsAndFormatting(): void {
   assert(!interactionBlocksReview("idle"), "idle no bloquea revisión");
   assert(!interactionBlocksReview("stopped"), "stopped no bloquea revisión");
   assert(!interactionBlocksReview("exported"), "exported no bloquea revisión");
+  assert(replayBlocksReview("active"), "replay active bloquea revisión");
+  assert(replayBlocksReview("paused"), "replay paused bloquea revisión");
+  assert(replayBlocksReview("stopping"), "replay stopping bloquea revisión");
+  assert(!replayBlocksReview("idle"), "replay idle no bloquea revisión");
+  assert(!replayBlocksReview("stopped"), "replay stopped no bloquea revisión");
+}
+
+async function testChangingCatalogSessionDoesNotReuseAnalysisOrPlans(): Promise<void> {
+  const sessionA = "TRACE-CATALOG-SESION-A";
+  const sessionB = "TRACE-CATALOG-SESION-B";
+  const tokenA = `analysis-package-test-${sessionA}`;
+  const tokenB = `analysis-package-test-${sessionB}`;
+  const backend = createCatalogBackend({
+    references: [
+      ...defaultReferences(),
+      createReference({
+        id: 106,
+        project_id: 1,
+        kind: "validated_session_package",
+        contract_version: "0.3",
+        session_id: sessionB,
+        state: "verified",
+        package_sha256: "1".repeat(64),
+      }),
+    ],
+  });
+  backend.queueReviewSession(sessionA);
+  backend.queueReviewSession(sessionB);
+
+  const analysisOpens: any[] = [];
+  const planOpens: any[] = [];
+  const pendingAnalysis = new Map<string, ReturnType<typeof deferred<any>>>();
+  const pendingPlan = new Map<string, ReturnType<typeof deferred<any>>>();
+
+  const { root, rootElement } = await mountApp({
+    backend,
+    interactionState: interactionState("idle"),
+    replayState: idleReplayState(),
+    chooseIncidentDestination: {
+      destinationId: "destino-catalogo-sintetico",
+      displayName: "Salida sintética del catálogo",
+    },
+    exportIncident: async (args: any) =>
+      createExportResult(
+        createV03Session(args.submission.sessionId),
+        args.submission.request.selected_screenshots,
+        [],
+      ),
+    openAnalysisPackage: (args: any) => {
+      analysisOpens.push(clone(args));
+      const sessionId = String(args.token).replace(/^analysis-package-test-/, "");
+      const pending = deferred<any>();
+      pendingAnalysis.set(sessionId, pending);
+      return pending.promise;
+    },
+    get_analysis_providers: async () => [],
+    openReproductionPlan: (args: any) => {
+      planOpens.push(clone(args));
+      const pending = deferred<any>();
+      pendingPlan.set(args.submission.sessionId, pending);
+      return pending.promise;
+    },
+  });
+
+  try {
+    const pageA = await openProjects();
+    await waitForReferences(pageA, 4);
+    await clickButton("Abrir en revisión", must(referenceCard(pageA, 101), "referencia de sesión A"));
+    await waitFor(
+      () => normalize(document.querySelector(".review-bundle-meta")?.textContent).includes(sessionA),
+      "sesión A abierta en revisión desde el catálogo",
+    );
+    await waitFor(
+      () =>
+        document.querySelector(".trace-incident-export") &&
+        document.querySelector(".trace-review") &&
+        document.querySelector(".trace-logs-review"),
+      "revisión A con exportación, notas y logs",
+    );
+
+    await exportCatalogIncident("captura-01");
+    await waitFor(
+      () => pendingAnalysis.has(sessionA) && pendingPlan.has(sessionA),
+      "análisis y plan de la sesión A solicitados",
+    );
+    assertEqual(analysisOpens.length, 1, "una consulta de análisis para A");
+    assertEqual(planOpens.length, 1, "una consulta de plan para A");
+    assertEqual(analysisOpens[0], { token: tokenA }, "análisis A solo por token opaco");
+    assertEqual(planOpens[0].token, tokenA, "plan A con token de A");
+    assertEqual(planOpens[0].submission.sessionId, sessionA, "plan A con sesión A");
+    assertEqual(
+      Object.keys(planOpens[0]).sort(),
+      ["submission", "token"],
+      "consulta de plan A sin rutas ni campos extra",
+    );
+
+    pendingAnalysis.get(sessionA)!.resolve({
+      session_id: sessionA,
+      contract_version: "0.3",
+      screenshots: [],
+      log_entries: [],
+    });
+    pendingPlan.get(sessionA)!.resolve(clone(makePlanPayload(sessionA)));
+    await waitFor(
+      () =>
+        document.querySelector(".analysis-section") &&
+        !document.querySelector('.analysis-section [data-role="analysis-loading"]') &&
+        !document.querySelector('.analysis-section [data-role="analysis-load-error"]'),
+      "análisis de A cargado",
+    );
+    const planA = await waitFor(
+      () => document.querySelector<HTMLElement>('[data-role="reproduction-plan"]'),
+      "plan de reproducción de A visible",
+    );
+    assertEqual(planA.getAttribute("data-session-id"), sessionA, "plan visible vinculado a A");
+    assert(normalize(planA.textContent).includes(sessionA), "sesión A visible en su plan");
+
+    await clickNav("Proyectos");
+    const pageB = await openProjects();
+    await waitForReferences(pageB, 4);
+    assertEqual(calls("close_review_bundle").length, 0, "A sigue abierta hasta abrir otra sesión");
+
+    await clickButton("Abrir en revisión", must(referenceCard(pageB, 106), "referencia de sesión B"));
+    await waitFor(
+      () => calls("open_catalog_reference_in_review").length === 2,
+      "segunda apertura desde el catálogo",
+    );
+    await waitFor(
+      () => normalize(document.querySelector(".review-bundle-meta")?.textContent).includes(sessionB),
+      "sesión B abierta en revisión desde el catálogo",
+    );
+    await waitFor(
+      () => calls("close_review_bundle").some((call) => call.args?.token === "token-catalogo-v03-1"),
+      "cierre de la sesión A al abrir B",
+    );
+    assert(
+      calls("cancel_analysis").some((call) => call.args?.token === tokenA),
+      "se cancela el análisis de la exportación de A",
+    );
+    assert(
+      calls("cancel_analysis").some((call) => call.args?.token === "token-catalogo-v03-1"),
+      "se cancela el trabajo asociado a la revisión A",
+    );
+    await waitFor(
+      () =>
+        document.querySelector(`.trace-incident-export[data-session-id="${sessionB}"]`) &&
+        !document.querySelector(".analysis-section") &&
+        !document.querySelector('[data-role="reproduction-section"]') &&
+        !document.querySelector('[data-role="reproduction-plan"]') &&
+        !document.querySelector('[data-role="reproduction-stale-selection"]'),
+      "B sin análisis, plan ni avisos heredados de A",
+    );
+    assertEqual(analysisOpens.length, 1, "B no reutiliza la consulta de análisis de A");
+    assertEqual(planOpens.length, 1, "B no reutiliza la consulta de plan de A");
+    assert(
+      !document.body.textContent?.includes("Plan de reproducción del incidente"),
+      "no queda el plan de A antes de exportar B",
+    );
+
+    await exportCatalogIncident("captura-01");
+    await waitFor(
+      () => pendingAnalysis.has(sessionB) && pendingPlan.has(sessionB),
+      "análisis y plan de la sesión B solicitados",
+    );
+    assertEqual(analysisOpens.length, 2, "análisis de B consultado tras exportar B");
+    assertEqual(planOpens.length, 2, "plan de B consultado tras exportar B");
+    assertEqual(analysisOpens[1], { token: tokenB }, "análisis B con token nuevo de B");
+    assertEqual(planOpens[1].token, tokenB, "plan B con token de B");
+    assertEqual(planOpens[1].submission.sessionId, sessionB, "plan B con sesión B");
+    assert(
+      planOpens[1].token !== planOpens[0].token,
+      "el paquete exportado de B no comparte token con el de A",
+    );
+
+    pendingAnalysis.get(sessionB)!.resolve({
+      session_id: sessionB,
+      contract_version: "0.3",
+      screenshots: [],
+      log_entries: [],
+    });
+    pendingPlan.get(sessionB)!.resolve(clone(makePlanPayload(sessionB)));
+    await waitFor(
+      () =>
+        document.querySelector(".analysis-section") &&
+        !document.querySelector('.analysis-section [data-role="analysis-loading"]') &&
+        !document.querySelector('.analysis-section [data-role="analysis-load-error"]'),
+      "análisis de B cargado",
+    );
+    const planB = await waitFor(
+      () =>
+        document.querySelector<HTMLElement>(
+          `[data-role="reproduction-plan"][data-session-id="${sessionB}"]`,
+        ),
+      "plan de reproducción de B visible",
+    );
+    const planBText = normalize(planB.textContent);
+    assert(planBText.includes(sessionB), "sesión B visible en su plan");
+    assert(!planBText.includes(sessionA), "el plan de B no contiene restos de A");
+    assertEqual(
+      document.querySelectorAll('[data-role="reproduction-plan"]').length,
+      1,
+      "solo hay un plan vigente",
+    );
+    assertEqual(analysisOpens.length, 2, "no se repite el análisis de B tras cargar");
+    assertEqual(planOpens.length, 2, "no se repite el plan de B tras cargar");
+    assertNoPrivateSentinels(document.body.textContent ?? "", "cambio de sesión A a B");
+  } finally {
+    await unmountApp(root, rootElement);
+  }
 }
 
 async function runTest(name: string, test: () => void | Promise<void>): Promise<void> {
@@ -1236,8 +1563,12 @@ async function main(): Promise<void> {
     testOpenVerifiedSessionRespectsPendingChanges,
   );
   await runTest(
-    "Bloqueo por grabación activa, integridad obsoleta y DTO hostil",
+    "Bloqueo por grabación manual o retroactiva, integridad obsoleta y DTO hostil",
     testRecordingGuardAndStaleIntegrityErrors,
+  );
+  await runTest(
+    "Cambiar de sesión desde el catálogo no reutiliza análisis ni planes anteriores",
+    testChangingCatalogSessionDoesNotReuseAnalysisOrPlans,
   );
   await runTest(
     "Contrato TypeScript, validadores estrictos y errores seguros",

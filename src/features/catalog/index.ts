@@ -2,6 +2,7 @@ export { CatalogPage } from "./CatalogPage";
 export type {
   CatalogInteractionPhase,
   CatalogPageProps,
+  CatalogReplayPhase,
   CreateProjectHandler,
   ListReferencesHandler,
   OpenVerifiedSessionHandler,
@@ -14,7 +15,7 @@ export type {
   VerifyProjectReferencesHandler,
   VerifyReferenceHandler,
 } from "./integration";
-export { interactionBlocksReview } from "./integration";
+export { interactionBlocksReview, replayBlocksReview } from "./integration";
 export {
   DEFAULT_CATALOG_PAGE_SIZE,
   MAX_CATALOG_PAGE_SIZE,

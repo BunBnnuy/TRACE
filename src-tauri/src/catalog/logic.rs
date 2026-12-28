@@ -268,21 +268,34 @@ pub(crate) fn interaction_blocks_review(phase: &str) -> bool {
     matches!(phase, "active" | "paused" | "stopping")
 }
 
+/// Fases de la captura retroactiva que impiden abrir otra sesión en revisión.
+pub(crate) fn replay_blocks_review(phase: &str) -> bool {
+    matches!(phase, "active" | "paused" | "stopping")
+}
+
 /// Verifica de nuevo la referencia y abre su sesión validada en revisión.
 ///
 /// Solo acepta referencias `validated_session_package` cuyo estado sea
 /// `verified`. La raíz privada se resuelve dentro del backend y se entrega
-/// únicamente a `ReviewManager`, que devuelve un token opaco.
+/// únicamente a `ReviewManager`, que devuelve un token opaco. La apertura se
+/// rechaza mientras haya una sesión manual o una captura retroactiva en curso.
 pub(crate) fn open_verified_session_in_review(
     manager: &CatalogManager,
     review: &ReviewManager,
     reference_id: i64,
     interaction_phase: &str,
+    replay_phase: &str,
 ) -> ApiResult<ReviewBundleView> {
     if interaction_blocks_review(interaction_phase) {
         return Err(CatalogErrorDto::new(
             "interaction_active",
             "Hay una sesión manual grabando o en pausa. Detenla antes de abrir otra sesión en revisión.",
+        ));
+    }
+    if replay_blocks_review(replay_phase) {
+        return Err(CatalogErrorDto::new(
+            "replay_active",
+            "Hay una captura retroactiva en curso. Detenla antes de abrir otra sesión en revisión.",
         ));
     }
 
