@@ -1,5 +1,6 @@
 mod analysis;
 mod capture;
+mod catalog;
 mod cli_discovery;
 mod incident;
 mod interactions;
@@ -208,6 +209,16 @@ async fn save_replay_snapshot(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .setup(|app| {
+            let manager = match app.path().app_data_dir() {
+                Ok(directory) => {
+                    catalog::CatalogManager::open_at(directory.join(catalog::DATABASE_FILE_NAME))
+                }
+                Err(_) => catalog::CatalogManager::unavailable(),
+            };
+            app.manage(manager);
+            Ok(())
+        })
         .manage(review::ReviewManager::default())
         .manage(logs::LogsManager::default())
         .manage(incident::IncidentManager::default())
@@ -267,7 +278,22 @@ pub fn run() {
             analysis::cancel_analysis,
             analysis::save_analysis_report,
             repro::open_reproduction_plan,
-            repro::save_reproduction_plan
+            repro::save_reproduction_plan,
+            catalog::create_catalog_project,
+            catalog::update_catalog_project,
+            catalog::archive_catalog_project,
+            catalog::unarchive_catalog_project,
+            catalog::get_catalog_project,
+            catalog::search_catalog_projects,
+            catalog::list_catalog_references,
+            catalog::get_catalog_reference,
+            catalog::verify_catalog_reference,
+            catalog::verify_catalog_project_references,
+            catalog::verify_all_catalog_references,
+            catalog::unlink_catalog_reference,
+            catalog::choose_and_register_catalog_session,
+            catalog::choose_and_register_catalog_incident,
+            catalog::open_catalog_reference_in_review
         ])
         .run(tauri::generate_context!())
         .expect("no se pudo iniciar la aplicación TRACE");

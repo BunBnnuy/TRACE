@@ -107,6 +107,16 @@ pub(crate) fn insert_bundle_for_test(
     Ok(manager.insert(bundle))
 }
 
+/// Abre una raíz ya resuelta por otro módulo backend (por ejemplo, el catálogo)
+/// y la registra bajo un token opaco. La ruta nunca se devuelve al frontend.
+pub(crate) fn open_bundle_from_host(
+    manager: &ReviewManager,
+    root: &Path,
+) -> Result<ReviewBundleView, String> {
+    let bundle = logic::open_bundle_at(root)?;
+    Ok(manager.insert(bundle))
+}
+
 fn choose_and_open(
     manager: &ReviewManager,
     owner_hwnd: isize,
