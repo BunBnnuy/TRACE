@@ -1,0 +1,16 @@
+[package]
+name = "trace-cli"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Descubrimiento local y seguro de CLIs de IA en Windows para TRACE"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
+[lints.rust]
+unsafe_code = "deny"
