@@ -1,3 +1,6 @@
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
 use trace_evidence::uia::{UiaCaptureStatus, UiaNameOmission};
 use trace_evidence::{UiaState, MAX_LABEL_CHARS};
 
@@ -202,5 +205,290 @@ fn degraded_attempts_are_explicit_and_never_carry_a_control() {
     assert_eq!(
         captured.control.as_ref().and_then(|c| c.name.as_deref()),
         Some("Aceptar")
+    );
+}
+
+struct BlockingProvider {
+    started: mpsc::Sender<u64>,
+    finished: mpsc::Sender<u64>,
+    release: mpsc::Receiver<()>,
+}
+
+impl super::UiaProvider for BlockingProvider {
+    fn query(&mut self, request: &super::UiaRequest) -> UiaAttemptOutcome {
+        let _ = self.started.send(request.click_seq);
+        let _ = self.release.recv();
+        let _ = self.finished.send(request.click_seq);
+        UiaAttemptOutcome::Captured(raw_control(50000, Some("Tardío")))
+    }
+}
+
+struct BlockingHandles {
+    started: mpsc::Receiver<u64>,
+    release: mpsc::Sender<()>,
+    finished: mpsc::Receiver<u64>,
+}
+
+fn start_blocking_runtime(
+    base: Instant,
+    timeout_ms: u64,
+    capacity: usize,
+) -> (super::UiaRuntime, BlockingHandles) {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (finished_tx, finished_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (runtime, notice) =
+        super::UiaRuntime::start_with_provider(base, timeout_ms, capacity, move || {
+            Ok(Box::new(BlockingProvider {
+                started: started_tx,
+                finished: finished_tx,
+                release: release_rx,
+            }) as Box<dyn super::UiaProvider>)
+        });
+    assert!(
+        notice.is_none(),
+        "el runtime sintético debe iniciar sin aviso: {notice:?}"
+    );
+    (
+        runtime,
+        BlockingHandles {
+            started: started_rx,
+            release: release_tx,
+            finished: finished_rx,
+        },
+    )
+}
+
+fn uia_request(click_seq: u64) -> super::UiaRequest {
+    let target_geometry = target();
+    super::UiaRequest {
+        click_seq,
+        point_x: target_geometry.left + 20,
+        point_y: target_geometry.top + 20,
+        target_hwnd: 0x1234,
+        target_pid: 42,
+        target_geometry,
+    }
+}
+
+fn assert_timeout(attempt: &UiaAttempt, click_seq: u64, timeout_ms: u64) {
+    assert_eq!(attempt.click_seq, click_seq);
+    assert!(
+        matches!(
+            &attempt.outcome,
+            UiaAttemptOutcome::Degraded(UiaCaptureStatus::Timeout)
+        ),
+        "se esperaba timeout para seq {click_seq}, obtenido {:?}",
+        attempt.outcome
+    );
+    assert!(
+        attempt.observed_at_ms >= timeout_ms,
+        "observed_at_ms={} timeout_ms={timeout_ms}",
+        attempt.observed_at_ms
+    );
+    assert_eq!(attempt.target_geometry, target());
+}
+
+#[test]
+fn slow_provider_times_out_from_enqueue_and_discards_late_capture() {
+    assert_eq!(super::UIA_QUERY_TIMEOUT_MS, 500);
+    let base = Instant::now();
+    let (runtime, handles) =
+        start_blocking_runtime(base, super::UIA_QUERY_TIMEOUT_MS, super::UIA_QUEUE_CAPACITY);
+    let enqueued_at_least_ms = base.elapsed().as_millis() as u64;
+    let submitted = Instant::now();
+    runtime.submit(uia_request(1)).expect("encolar consulta");
+    assert_eq!(
+        handles
+            .started
+            .recv_timeout(Duration::from_secs(1))
+            .expect("proveedor iniciado"),
+        1
+    );
+    let attempt = runtime
+        .recv_timeout(Duration::from_secs(2))
+        .expect("timeout puntual");
+    let wall = submitted.elapsed();
+    assert_timeout(&attempt, 1, super::UIA_QUERY_TIMEOUT_MS);
+    assert!(
+        attempt.observed_at_ms >= enqueued_at_least_ms + super::UIA_QUERY_TIMEOUT_MS,
+        "observed_at_ms={} enlace={} timeout={}",
+        attempt.observed_at_ms,
+        enqueued_at_least_ms,
+        super::UIA_QUERY_TIMEOUT_MS
+    );
+    assert!(
+        attempt.observed_at_ms <= enqueued_at_least_ms + super::UIA_QUERY_TIMEOUT_MS + 250,
+        "observed_at_ms={} enlace={}",
+        attempt.observed_at_ms,
+        enqueued_at_least_ms
+    );
+    assert!(
+        wall >= Duration::from_millis(450),
+        "timeout prematuro: {wall:?}"
+    );
+    assert!(
+        wall < Duration::from_millis(1500),
+        "timeout demasiado tarde: {wall:?}"
+    );
+
+    handles.release.send(()).expect("liberar proveedor");
+    assert_eq!(
+        handles
+            .finished
+            .recv_timeout(Duration::from_secs(1))
+            .expect("respuesta tardía"),
+        1
+    );
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(
+        runtime.try_recv().is_none(),
+        "la captura tardía debe descartarse"
+    );
+}
+
+#[test]
+fn pending_deadlines_are_independent_and_queue_is_bounded() {
+    let timeout_ms = 200;
+    let base = Instant::now();
+    let (runtime, handles) = start_blocking_runtime(base, timeout_ms, 3);
+    let started = Instant::now();
+    runtime.submit(uia_request(1)).expect("seq 1");
+    assert_eq!(
+        handles
+            .started
+            .recv_timeout(Duration::from_secs(1))
+            .expect("proveedor bloqueado en seq 1"),
+        1
+    );
+    runtime.submit(uia_request(2)).expect("seq 2");
+    runtime.submit(uia_request(3)).expect("seq 3");
+    assert_eq!(
+        runtime.submit(uia_request(4)),
+        Err(UiaCaptureStatus::QueueFull)
+    );
+
+    let mut attempts = Vec::new();
+    for _ in 0..3 {
+        attempts.push(
+            runtime
+                .recv_timeout(Duration::from_millis(timeout_ms * 3))
+                .expect("timeout independiente"),
+        );
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(timeout_ms * 3 + 250),
+        "los plazos no deben esperar al proveedor bloqueado: {:?}",
+        started.elapsed()
+    );
+    let mut sequences: Vec<u64> = attempts.iter().map(|attempt| attempt.click_seq).collect();
+    sequences.sort_unstable();
+    assert_eq!(sequences, vec![1, 2, 3]);
+    for attempt in &attempts {
+        assert_timeout(attempt, attempt.click_seq, timeout_ms);
+        assert!(
+            attempt.observed_at_ms <= timeout_ms + 300,
+            "observed_at_ms={} timeout_ms={timeout_ms}",
+            attempt.observed_at_ms
+        );
+    }
+    assert!(
+        handles.started.try_recv().is_err(),
+        "el proveedor debe seguir bloqueado en la primera consulta"
+    );
+
+    runtime
+        .submit(uia_request(5))
+        .expect("la cola libera cupo al vencer");
+    let fifth = runtime
+        .recv_timeout(Duration::from_millis(timeout_ms + 500))
+        .expect("timeout seq 5");
+    assert_timeout(&fifth, 5, timeout_ms);
+
+    handles.release.send(()).expect("liberar proveedor");
+    assert_eq!(
+        handles
+            .finished
+            .recv_timeout(Duration::from_secs(1))
+            .expect("respuesta tardía"),
+        1
+    );
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(
+        runtime.try_recv().is_none(),
+        "las respuestas tardías deben descartarse"
+    );
+}
+
+#[test]
+fn provider_capture_before_deadline_is_delivered_once_without_timeout() {
+    let timeout_ms = 500;
+    let base = Instant::now();
+    let (runtime, handles) = start_blocking_runtime(base, timeout_ms, 4);
+    runtime.submit(uia_request(1)).expect("seq 1");
+    assert_eq!(
+        handles
+            .started
+            .recv_timeout(Duration::from_secs(1))
+            .expect("proveedor iniciado"),
+        1
+    );
+    handles.release.send(()).expect("liberar proveedor");
+    let attempt = runtime
+        .recv_timeout(Duration::from_secs(1))
+        .expect("captura puntual");
+    assert_eq!(attempt.click_seq, 1);
+    match &attempt.outcome {
+        UiaAttemptOutcome::Captured(raw) => assert_eq!(raw.name.as_deref(), Some("Tardío")),
+        other => panic!("se esperaba captura, obtenido {other:?}"),
+    }
+    assert!(attempt.observed_at_ms < timeout_ms + 150);
+
+    std::thread::sleep(Duration::from_millis(timeout_ms + 100));
+    assert!(
+        runtime.try_recv().is_none(),
+        "no debe emitirse un timeout posterior a la captura"
+    );
+}
+
+#[test]
+fn shutdown_is_bounded_and_cancels_pending_timeout() {
+    let timeout_ms = 500;
+    let base = Instant::now();
+    let (mut runtime, handles) = start_blocking_runtime(base, timeout_ms, 4);
+    runtime.submit(uia_request(1)).expect("seq 1");
+    assert_eq!(
+        handles
+            .started
+            .recv_timeout(Duration::from_secs(1))
+            .expect("proveedor iniciado"),
+        1
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    runtime.close_requests();
+    let started = Instant::now();
+    runtime.shutdown();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(150),
+        "shutdown no debe esperar al proveedor bloqueado: {elapsed:?}"
+    );
+    std::thread::sleep(Duration::from_millis(timeout_ms + 100));
+    assert!(
+        runtime.try_recv().is_none(),
+        "shutdown debe cancelar el plazo pendiente"
+    );
+    handles.release.send(()).expect("liberar proveedor");
+    assert_eq!(
+        handles
+            .finished
+            .recv_timeout(Duration::from_secs(1))
+            .expect("respuesta tardía"),
+        1
+    );
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(
+        runtime.try_recv().is_none(),
+        "la respuesta tardía debe descartarse tras shutdown"
     );
 }

@@ -783,3 +783,42 @@ fn uia_degraded_statuses_are_preserved_without_control() {
         assert!(!json.contains("\"control\""));
     }
 }
+
+#[test]
+fn uia_timeout_is_preserved_and_late_capture_is_discarded() {
+    use trace_evidence::uia::{UiaCaptureStatus, UiaEventKind};
+
+    let mut recorder = InteractionRecorder::new_with_uia(meta(), Some(frame([0, 0, 255])), true)
+        .expect("recorder UIA sintético");
+    recorder.record_click(click(1, 100, 1, 1), 400).unwrap();
+    assert!(recorder.record_uia_attempt(super::uia::UiaAttempt {
+        click_seq: 1,
+        observed_at_ms: 600,
+        target_geometry: geometry(),
+        outcome: super::uia::UiaAttemptOutcome::Degraded(UiaCaptureStatus::Timeout),
+    }));
+    assert!(
+        !recorder.record_uia_attempt(captured_attempt(1, 700, raw_button("Tardío"))),
+        "una captura posterior al timeout debe descartarse"
+    );
+    assert_eq!(recorder.uia_captured_recorded(), 0);
+    assert_eq!(recorder.uia_degraded_recorded(), 1);
+    recorder.cancel_pending(Status::Stopped);
+    recorder.stop(800, StopReason::User);
+
+    let built = recorder.build().expect("evidencia con timeout válida");
+    assert_eq!(built.uia_captured_count, 0);
+    assert_eq!(built.uia_degraded_count, 1);
+    let uia = built.uia_session.as_ref().expect("sesión UIA");
+    uia.validate().expect("contrato v0.3");
+    let observation = uia
+        .events
+        .iter()
+        .find_map(|event| match &event.event {
+            UiaEventKind::UiaObservation(observation) => Some(observation),
+            _ => None,
+        })
+        .expect("observación UIA");
+    assert_eq!(observation.status, UiaCaptureStatus::Timeout);
+    assert!(observation.control.is_none());
+}

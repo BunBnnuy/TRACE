@@ -1,8 +1,6 @@
 //! Implementación Windows de las consultas UIA acotadas a un HWND/PID.
 
 use std::ffi::c_void;
-use std::sync::mpsc::{Receiver, Sender};
-use std::time::Instant;
 
 use windows::core::Interface;
 use windows::Win32::Foundation::{HWND, POINT};
@@ -27,10 +25,11 @@ use crate::interactions::platform::{
     foreground_is_target, visible_rect_for_hwnd, window_identity_alive,
 };
 
-use super::logic::{may_read_name, RawUiaControl, UiaAttempt, UiaAttemptOutcome, UiaRequest};
+use super::logic::{may_read_name, RawUiaControl, UiaRequest};
+use super::{UiaAttemptOutcome, UiaProvider};
 
-const UIA_CONNECTION_TIMEOUT_MS: u32 = 500;
-const UIA_TRANSACTION_TIMEOUT_MS: u32 = 500;
+const UIA_CONNECTION_TIMEOUT_MS: u32 = super::UIA_QUERY_TIMEOUT_MS as u32;
+const UIA_TRANSACTION_TIMEOUT_MS: u32 = super::UIA_QUERY_TIMEOUT_MS as u32;
 
 struct ComApartmentGuard;
 
@@ -59,44 +58,24 @@ fn init_uia() -> Result<(IUIAutomation, ComApartmentGuard), ()> {
     Ok((automation, guard))
 }
 
-/// Bucle del hilo UIA: procesa peticiones en serie y responde siempre, aunque
-/// COM/UIA no esté disponible, con un estado degradado explícito.
-pub(super) fn worker_loop(
-    base: Instant,
-    requests: Receiver<UiaRequest>,
-    results: Sender<UiaAttempt>,
-) {
-    match init_uia() {
-        Ok((automation, _guard)) => {
-            while let Ok(request) = requests.recv() {
-                let outcome = query_control(&automation, &request);
-                let observed_at_ms = base.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-                let attempt = UiaAttempt {
-                    click_seq: request.click_seq,
-                    observed_at_ms,
-                    target_geometry: request.target_geometry,
-                    outcome,
-                };
-                if results.send(attempt).is_err() {
-                    break;
-                }
-            }
-        }
-        Err(()) => {
-            for request in requests.iter() {
-                let observed_at_ms = base.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-                let attempt = UiaAttempt {
-                    click_seq: request.click_seq,
-                    observed_at_ms,
-                    target_geometry: request.target_geometry,
-                    outcome: UiaAttemptOutcome::Degraded(UiaCaptureStatus::Unsupported),
-                };
-                if results.send(attempt).is_err() {
-                    break;
-                }
-            }
-        }
+struct WindowsProvider {
+    automation: IUIAutomation,
+    _apartment: ComApartmentGuard,
+}
+
+impl UiaProvider for WindowsProvider {
+    fn query(&mut self, request: &UiaRequest) -> UiaAttemptOutcome {
+        query_control(&self.automation, request)
     }
+}
+
+/// Inicializa COM/UIA dentro del hilo proveedor dedicado.
+pub(super) fn new_provider() -> Result<Box<dyn UiaProvider>, ()> {
+    let (automation, apartment) = init_uia()?;
+    Ok(Box::new(WindowsProvider {
+        automation,
+        _apartment: apartment,
+    }))
 }
 
 fn target_still_valid(request: &UiaRequest) -> bool {

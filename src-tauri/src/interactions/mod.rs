@@ -630,6 +630,7 @@ fn run_worker(
                 &mut max_uia_observed,
             );
         }
+        runtime.shutdown();
         runtime.join_if_finished();
     }
     let final_stop_ms = stop_at_ms.max(max_uia_observed);

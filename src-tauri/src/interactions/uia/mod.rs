@@ -2,8 +2,10 @@
 //!
 //! Las consultas UIA se ejecutan en un hilo dedicado con cola acotada para no
 //! bloquear el hook de ratón ni la interfaz. Cada petición queda asociada al
-//! `seq` de un clic aceptado; si COM/UIA falla, la cola se llena o la consulta
-//! no termina a tiempo, se registra una observación degradada explícita.
+//! `seq` de un clic aceptado y tiene un plazo propio desde su encolado; si
+//! COM/UIA falla, la cola se llena o el plazo vence, se registra una
+//! observación degradada explícita. Las respuestas que llegan tarde se
+//! descartan sin esperar al proveedor bloqueado.
 
 pub(crate) mod logic;
 #[cfg(test)]
@@ -15,85 +17,303 @@ mod platform;
 
 #[cfg(not(target_os = "windows"))]
 mod platform {
-    use std::sync::mpsc::{Receiver, Sender};
-    use std::time::Instant;
+    use super::UiaProvider;
 
-    use trace_evidence::uia::UiaCaptureStatus;
-
-    use super::logic::{UiaAttempt, UiaAttemptOutcome, UiaRequest};
-
-    pub(super) fn worker_loop(
-        base: Instant,
-        requests: Receiver<UiaRequest>,
-        results: Sender<UiaAttempt>,
-    ) {
-        while let Ok(request) = requests.recv() {
-            let observed_at_ms = base.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-            let attempt = UiaAttempt {
-                click_seq: request.click_seq,
-                observed_at_ms,
-                target_geometry: request.target_geometry,
-                outcome: UiaAttemptOutcome::Degraded(UiaCaptureStatus::Unsupported),
-            };
-            if results.send(attempt).is_err() {
-                break;
-            }
-        }
+    pub(super) fn new_provider() -> Result<Box<dyn UiaProvider>, ()> {
+        Err(())
     }
 }
 
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use trace_evidence::uia::UiaCaptureStatus;
 
+use crate::interactions::logic::ScreenRect;
 pub(crate) use logic::{finalize_attempt, UiaAttempt, UiaAttemptOutcome, UiaRequest};
 
-/// Capacidad de la cola de consultas UIA pendientes.
+/// Plazo máximo para completar una consulta UIA desde su encolado.
+pub(crate) const UIA_QUERY_TIMEOUT_MS: u64 = 500;
+/// Capacidad de la cola acotada de consultas UIA pendientes.
 pub(crate) const UIA_QUEUE_CAPACITY: usize = 64;
 /// Espera máxima al detener para recoger resultados UIA ya en curso.
 pub(crate) const UIA_STOP_GRACE_MS: u64 = 200;
+const UIA_UNAVAILABLE_NOTICE: &str =
+    "La observación UIA no está disponible; las observaciones se registrarán como degradadas.";
+
+/// Proveedor síncrono de una consulta UIA; puede bloquearse en COM.
+pub(crate) trait UiaProvider {
+    fn query(&mut self, request: &UiaRequest) -> UiaAttemptOutcome;
+}
+
+fn elapsed_ms(base: Instant) -> u64 {
+    base.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+struct PendingUia {
+    deadline_ms: u64,
+    target_geometry: ScreenRect,
+}
+
+struct RuntimeState {
+    pending: HashMap<u64, PendingUia>,
+    closed: bool,
+}
+
+struct RuntimeShared {
+    base: Instant,
+    timeout_ms: u64,
+    max_pending: usize,
+    state: Mutex<RuntimeState>,
+    wake: Condvar,
+    result_tx: Mutex<Sender<UiaAttempt>>,
+}
+
+impl RuntimeShared {
+    fn now_ms(&self) -> u64 {
+        elapsed_ms(self.base)
+    }
+
+    fn emit(&self, attempt: UiaAttempt) {
+        let sender = self
+            .result_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = sender.send(attempt);
+    }
+
+    fn can_query(&self, click_seq: u64) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closed {
+            return false;
+        }
+        state
+            .pending
+            .get(&click_seq)
+            .is_some_and(|pending| self.now_ms() < pending.deadline_ms)
+    }
+
+    fn complete_provider(&self, click_seq: u64, outcome: UiaAttemptOutcome) {
+        let attempt = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.closed {
+                return;
+            }
+            let Some(pending) = state.pending.remove(&click_seq) else {
+                return;
+            };
+            let now = self.now_ms();
+            let (observed_at_ms, outcome) = if now >= pending.deadline_ms {
+                (
+                    pending.deadline_ms,
+                    UiaAttemptOutcome::Degraded(UiaCaptureStatus::Timeout),
+                )
+            } else {
+                (now, outcome)
+            };
+            UiaAttempt {
+                click_seq,
+                observed_at_ms,
+                target_geometry: pending.target_geometry,
+                outcome,
+            }
+        };
+        self.emit(attempt);
+    }
+
+    fn close(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.closed = true;
+        state.pending.clear();
+        drop(state);
+        self.wake.notify_all();
+    }
+}
+
+fn provider_loop<F>(factory: F, requests: Receiver<UiaRequest>, shared: Arc<RuntimeShared>)
+where
+    F: FnOnce() -> Result<Box<dyn UiaProvider>, ()>,
+{
+    let mut provider = factory().ok();
+    while let Ok(request) = requests.recv() {
+        if !shared.can_query(request.click_seq) {
+            continue;
+        }
+        let outcome = match provider.as_mut() {
+            Some(provider) => provider.query(&request),
+            None => UiaAttemptOutcome::Degraded(UiaCaptureStatus::Unsupported),
+        };
+        shared.complete_provider(request.click_seq, outcome);
+    }
+}
+
+fn timeout_loop(shared: Arc<RuntimeShared>) {
+    let mut state = shared
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        if state.closed {
+            return;
+        }
+        let next_deadline = state
+            .pending
+            .values()
+            .map(|pending| pending.deadline_ms)
+            .min();
+        let Some(deadline_ms) = next_deadline else {
+            state = shared
+                .wake
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            continue;
+        };
+        let now = shared.now_ms();
+        if now >= deadline_ms {
+            let expired: Vec<u64> = state
+                .pending
+                .iter()
+                .filter(|(_, pending)| pending.deadline_ms <= now)
+                .map(|(&click_seq, _)| click_seq)
+                .collect();
+            let mut attempts = Vec::with_capacity(expired.len());
+            for click_seq in expired {
+                if let Some(pending) = state.pending.remove(&click_seq) {
+                    attempts.push(UiaAttempt {
+                        click_seq,
+                        observed_at_ms: pending.deadline_ms,
+                        target_geometry: pending.target_geometry,
+                        outcome: UiaAttemptOutcome::Degraded(UiaCaptureStatus::Timeout),
+                    });
+                }
+            }
+            drop(state);
+            for attempt in attempts {
+                shared.emit(attempt);
+            }
+            state = shared
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            continue;
+        }
+        let wait = Duration::from_millis(deadline_ms.saturating_sub(now));
+        let (guard, _) = shared
+            .wake
+            .wait_timeout(state, wait)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state = guard;
+    }
+}
 
 /// Hilo y canales de la captura UIA de una sesión.
 pub(crate) struct UiaRuntime {
     request_tx: Option<SyncSender<UiaRequest>>,
     result_rx: Receiver<UiaAttempt>,
-    thread: Option<JoinHandle<()>>,
+    provider_thread: Option<JoinHandle<()>>,
+    timeout_thread: Option<JoinHandle<()>>,
+    shared: Arc<RuntimeShared>,
 }
 
 impl UiaRuntime {
-    /// Arranca el hilo UIA; si no se puede, devuelve un aviso y toda petición
-    /// posterior se degradará de forma explícita.
+    /// Arranca los hilos UIA; si no se pueden crear, devuelve un aviso y toda
+    /// petición posterior se degradará de forma explícita.
     pub(crate) fn start(base: Instant) -> (Self, Option<String>) {
-        let (request_tx, request_rx) = mpsc::sync_channel::<UiaRequest>(UIA_QUEUE_CAPACITY);
+        Self::start_with_provider(
+            base,
+            UIA_QUERY_TIMEOUT_MS,
+            UIA_QUEUE_CAPACITY,
+            platform::new_provider,
+        )
+    }
+
+    pub(crate) fn start_with_provider<F>(
+        base: Instant,
+        timeout_ms: u64,
+        capacity: usize,
+        factory: F,
+    ) -> (Self, Option<String>)
+    where
+        F: FnOnce() -> Result<Box<dyn UiaProvider>, ()> + Send + 'static,
+    {
+        let capacity = capacity.max(1);
+        let (request_tx, request_rx) = mpsc::sync_channel::<UiaRequest>(capacity);
         let (result_tx, result_rx) = mpsc::channel::<UiaAttempt>();
-        let spawned = thread::Builder::new()
+        let shared = Arc::new(RuntimeShared {
+            base,
+            timeout_ms,
+            max_pending: capacity,
+            state: Mutex::new(RuntimeState {
+                pending: HashMap::new(),
+                closed: false,
+            }),
+            wake: Condvar::new(),
+            result_tx: Mutex::new(result_tx),
+        });
+
+        let timeout_shared = Arc::clone(&shared);
+        let timeout_thread = match thread::Builder::new()
+            .name("trace-uia-timeout".to_owned())
+            .spawn(move || timeout_loop(timeout_shared))
+        {
+            Ok(handle) => handle,
+            Err(_) => {
+                shared.close();
+                return (
+                    Self::unavailable(result_rx, shared),
+                    Some(UIA_UNAVAILABLE_NOTICE.to_owned()),
+                );
+            }
+        };
+
+        let provider_shared = Arc::clone(&shared);
+        let provider_thread = match thread::Builder::new()
             .name("trace-uia-worker".to_owned())
-            .spawn(move || platform::worker_loop(base, request_rx, result_tx));
-        match spawned {
-            Ok(thread) => (
-                Self {
-                    request_tx: Some(request_tx),
-                    result_rx,
-                    thread: Some(thread),
-                },
-                None,
-            ),
+            .spawn(move || provider_loop(factory, request_rx, provider_shared))
+        {
+            Ok(handle) => handle,
             Err(_) => {
                 drop(request_tx);
-                (
-                    Self {
-                        request_tx: None,
-                        result_rx,
-                        thread: None,
-                    },
-                    Some(
-                        "La observación UIA no está disponible; las observaciones se registrarán como degradadas."
-                            .to_owned(),
-                    ),
-                )
+                shared.close();
+                let _ = timeout_thread.join();
+                return (
+                    Self::unavailable(result_rx, shared),
+                    Some(UIA_UNAVAILABLE_NOTICE.to_owned()),
+                );
             }
+        };
+
+        (
+            Self {
+                request_tx: Some(request_tx),
+                result_rx,
+                provider_thread: Some(provider_thread),
+                timeout_thread: Some(timeout_thread),
+                shared,
+            },
+            None,
+        )
+    }
+
+    fn unavailable(result_rx: Receiver<UiaAttempt>, shared: Arc<RuntimeShared>) -> Self {
+        Self {
+            request_tx: None,
+            result_rx,
+            provider_thread: None,
+            timeout_thread: None,
+            shared,
         }
     }
 
@@ -102,10 +322,42 @@ impl UiaRuntime {
         let Some(sender) = self.request_tx.as_ref() else {
             return Err(UiaCaptureStatus::Unsupported);
         };
+        let click_seq = request.click_seq;
+        let target_geometry = request.target_geometry;
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closed {
+            return Err(UiaCaptureStatus::Unsupported);
+        }
+        if state.pending.len() >= self.shared.max_pending {
+            return Err(UiaCaptureStatus::QueueFull);
+        }
+        debug_assert!(!state.pending.contains_key(&click_seq));
+        let deadline_ms = self.shared.now_ms().saturating_add(self.shared.timeout_ms);
+        state.pending.insert(
+            click_seq,
+            PendingUia {
+                deadline_ms,
+                target_geometry,
+            },
+        );
         match sender.try_send(request) {
-            Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => Err(UiaCaptureStatus::QueueFull),
-            Err(TrySendError::Disconnected(_)) => Err(UiaCaptureStatus::Unsupported),
+            Ok(()) => {
+                drop(state);
+                self.shared.wake.notify_all();
+                Ok(())
+            }
+            Err(TrySendError::Full(_)) => {
+                state.pending.remove(&click_seq);
+                Err(UiaCaptureStatus::QueueFull)
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                state.pending.remove(&click_seq);
+                Err(UiaCaptureStatus::Unsupported)
+            }
         }
     }
 
@@ -127,12 +379,31 @@ impl UiaRuntime {
         self.request_tx.take();
     }
 
-    /// Une el hilo solo si ya terminó; una consulta UIA colgada nunca bloquea.
+    /// Cancela plazos pendientes y libera los hilos propios sin esperar a COM.
+    pub(crate) fn shutdown(&mut self) {
+        self.request_tx.take();
+        self.shared.close();
+        if let Some(handle) = self.timeout_thread.take() {
+            let _ = handle.join();
+        }
+    }
+
+    /// Une el hilo proveedor solo si ya terminó; una consulta COM colgada nunca bloquea.
     pub(crate) fn join_if_finished(&mut self) {
-        if self.thread.as_ref().is_some_and(JoinHandle::is_finished) {
-            if let Some(handle) = self.thread.take() {
+        if self
+            .provider_thread
+            .as_ref()
+            .is_some_and(|handle| handle.is_finished())
+        {
+            if let Some(handle) = self.provider_thread.take() {
                 let _ = handle.join();
             }
         }
+    }
+}
+
+impl Drop for UiaRuntime {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
