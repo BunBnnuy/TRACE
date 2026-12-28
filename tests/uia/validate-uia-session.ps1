@@ -63,7 +63,7 @@ function Get-Prop {
     if (-not (Test-IsObject $Object)) { return $null }
     $property = $Object.PSObject.Properties[$Name]
     if ($null -eq $property) { return $null }
-    return $property.Value
+    return ,$property.Value
 }
 
 function Test-UInt {

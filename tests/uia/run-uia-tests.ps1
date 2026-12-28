@@ -650,18 +650,24 @@ function Wait-CardStats {
         [int]$TimeoutMs = 9000,
         [string]$Label = ''
     )
-    return Wait-Until {
-        $card = Get-InteractionCard $TraceRoot
-        if (-not $card) { return $null }
-        $stats = Get-CardStats $card
-        if ($null -eq $stats) { return $null }
-        if ($Clicks -ge 0 -and $stats.Clicks -ne $Clicks) { return $null }
-        if ($Screenshots -ge 0 -and $stats.Screenshots -ne $Screenshots) { return $null }
-        if ($UiaCaptured -ge 0 -and $stats.UiaCaptured -ne $UiaCaptured) { return $null }
-        if ($UiaDegraded -ge 0 -and $stats.UiaDegraded -ne $UiaDegraded) { return $null }
-        if ($ExpectNoUia -and $stats.HasUia) { return $null }
-        return $stats
-    } $TimeoutMs "$Label contadores solicitados"
+    try {
+        return Wait-Until {
+            $card = Get-InteractionCard $TraceRoot
+            if (-not $card) { return $null }
+            $stats = Get-CardStats $card
+            if ($null -eq $stats) { return $null }
+            if ($Clicks -ge 0 -and $stats.Clicks -ne $Clicks) { return $null }
+            if ($Screenshots -ge 0 -and $stats.Screenshots -ne $Screenshots) { return $null }
+            if ($UiaCaptured -ge 0 -and $stats.UiaCaptured -ne $UiaCaptured) { return $null }
+            if ($UiaDegraded -ge 0 -and $stats.UiaDegraded -ne $UiaDegraded) { return $null }
+            if ($ExpectNoUia -and $stats.HasUia) { return $null }
+            return $stats
+        } $TimeoutMs "$Label contadores solicitados"
+    } catch {
+        $latestCard = Get-InteractionCard $TraceRoot
+        $latestText = if ($latestCard) { (Get-CardStats $latestCard).Text } else { 'tarjeta ausente' }
+        throw "$($_.Exception.Message) [estado visible: $latestText]"
+    }
 }
 
 function Wait-CardText {
@@ -763,12 +769,23 @@ function Start-SyntheticWindow {
     $arguments = @($Mode, "$X", "$Y", "$Width", "$Height", $Tag)
     $process = Start-Process -FilePath $script:FixtureExe -ArgumentList $arguments -PassThru
     [void]$script:CreatedProcesses.Add($process)
-    Wait-Until {
+    $expectedTitle = if ($Mode -eq 'overlay') {
+        'TRACE-SINTETICO-SUPERPUESTO-007 Ficticio'
+    } elseif ($Mode -eq 'target') {
+        'TRACE-SINTETICO-UIA-007' + $Tag + ' Cliente Ficticio'
+    } else {
+        'TRACE-SINTETICO-AJENA-007' + $Tag + ' Ficticio'
+    }
+    $hwnd = Wait-Until {
         $process.Refresh()
         if ($process.HasExited) { throw "La ventana sintetica $Mode termino antes de aparecer." }
-        return ($process.MainWindowHandle -ne [IntPtr]::Zero)
-    } 10000 "ventana sintetica $Mode" | Out-Null
-    $hwnd = $process.MainWindowHandle
+        foreach ($candidate in [UiaWinNative]::TopLevelForPid([uint32]$process.Id)) {
+            if (-not [UiaWinNative]::IsWindowVisible($candidate)) { continue }
+            if ([UiaWinNative]::TitleOf($candidate) -eq $expectedTitle) { return $candidate }
+        }
+        return $null
+    } 10000 "ventana sintetica $Mode"
+    if ($null -eq $hwnd -or $hwnd -eq [IntPtr]::Zero) { throw "No se encontro la ventana sintetica $Mode." }
     return [pscustomobject]@{
         Process = $process
         Pid = [uint32]$process.Id
@@ -781,12 +798,17 @@ function Start-SyntheticWindow {
 function Start-TraceApp {
     $process = Start-Process -FilePath $script:TracePath -PassThru
     [void]$script:CreatedProcesses.Add($process)
-    Wait-Until {
+    $hwnd = Wait-Until {
         $process.Refresh()
         if ($process.HasExited) { throw 'TRACE termino antes de mostrar la ventana principal.' }
-        return ($process.MainWindowHandle -ne [IntPtr]::Zero)
-    } 20000 'ventana principal de TRACE' | Out-Null
-    $hwnd = $process.MainWindowHandle
+        foreach ($candidate in [UiaWinNative]::TopLevelForPid([uint32]$process.Id)) {
+            if (-not [UiaWinNative]::IsWindowVisible($candidate)) { continue }
+            if ([UiaWinNative]::ClassOf($candidate) -eq 'Tauri Window') { return $candidate }
+        }
+        return $null
+    } 20000 'ventana principal de TRACE'
+    if ($null -eq $hwnd -or $hwnd -eq [IntPtr]::Zero) { throw 'No se encontro la ventana principal de TRACE.' }
+    $script:ActiveTracePid = [int]$process.Id
     $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
     return [pscustomobject]@{
         Process = $process
@@ -800,9 +822,37 @@ function Start-TraceApp {
 function Select-TraceWindowRow {
     param($TraceRoot, [string]$Title, [uint32]$ProcessId, [string]$Label)
     $rowName = "$Title $($script:TargetExeName) PID $ProcessId"
-    $row = Wait-Until {
-        return Find-ByTypeAndName $TraceRoot $rowName ([System.Windows.Automation.ControlType]::Button)
-    } 25000 "$Label fila de ventana sintetica en TRACE"
+    $row = $null
+    try {
+        $row = Wait-Until {
+            return Find-ByTypeAndName $TraceRoot $rowName ([System.Windows.Automation.ControlType]::Button)
+        } 9000 "$Label fila de ventana sintetica en TRACE"
+    } catch {
+        $refresh = Find-ByName $TraceRoot 'Actualizar la lista de ventanas'
+        if ($refresh) {
+            try { Invoke-ButtonPattern $refresh } catch {}
+            Start-Sleep -Milliseconds 350
+        }
+        try {
+            $row = Wait-Until {
+                return Find-ByTypeAndName $TraceRoot $rowName ([System.Windows.Automation.ControlType]::Button)
+            } 12000 "$Label fila de ventana sintetica en TRACE"
+        } catch {
+            $allTraceNodes = $TraceRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+            $countExe = 0
+            $countTitle = 0
+            $countPid = 0
+            for ($i = 0; $i -lt $allTraceNodes.Count; $i++) {
+                $nodeName = [string]$allTraceNodes.Item($i).Current.Name
+                if ($nodeName.Contains($script:TargetExeName)) { $countExe++ }
+                if ($nodeName.Contains($Title)) { $countTitle++ }
+                if ($nodeName.Contains("PID $ProcessId")) { $countPid++ }
+            }
+            $alive = $false
+            try { $alive = [bool](Get-Process -Id ([int]$ProcessId) -ErrorAction Stop) } catch {}
+            throw "$($_.Exception.Message) [objetivoVivo=$alive nodosTRACE=$($allTraceNodes.Count) conExe=$countExe conTitulo=$countTitle conPid=$countPid]"
+        }
+    }
     Require-That ($null -ne $row) "$Label TRACE enumera la ventana sintetica" $rowName
     try {
         $row.GetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern).ScrollIntoView()
@@ -853,19 +903,26 @@ function Get-SyntheticControlElement {
         $element = Find-ByAutomationId $root $AutomationId
         if ($element) { return $element }
     }
-    if (-not [string]::IsNullOrEmpty($FallbackName)) {
-        $nameCondition = New-UIACondition ([System.Windows.Automation.AutomationElement]::NameProperty) $FallbackName
-        $condition = $nameCondition
-        if (-not [string]::IsNullOrEmpty($ControlTypeLabel)) {
-            $typeObject = $null
-            if ($ControlTypeLabel -eq 'Button') { $typeObject = [System.Windows.Automation.ControlType]::Button }
-            elseif ($ControlTypeLabel -eq 'Edit') { $typeObject = [System.Windows.Automation.ControlType]::Edit }
-            if ($null -ne $typeObject) {
-                $typeCondition = New-UIACondition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty) $typeObject
-                $condition = [System.Windows.Automation.AndCondition]::new([System.Windows.Automation.Condition[]]@($nameCondition, $typeCondition))
+    # El cliente UIA de Windows PowerShell expone los controles WinForms por el
+    # puente MSAA como Pane con el HWND en AutomationId; el motor nativo de
+    # TRACE recibe el AutomationId y tipo reales. Para pulsar la ventana
+    # sintetica propia localizamos los controles por nombre o clase.
+    if ($AutomationId -eq 'txtNombre' -or $AutomationId -eq 'txtClave') {
+        $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+        $edits = New-Object System.Collections.ArrayList
+        for ($i = 0; $i -lt $all.Count; $i++) {
+            $candidate = $all.Item($i)
+            if ([string]$candidate.Current.ClassName -match '(?i)\.EDIT(?:\.|$)') {
+                [void]$edits.Add($candidate)
             }
         }
-        $element = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $condition)
+        $ordered = @($edits | Sort-Object { $_.Current.BoundingRectangle.Top })
+        if ($AutomationId -eq 'txtNombre' -and $ordered.Count -ge 1) { return $ordered[0] }
+        if ($AutomationId -eq 'txtClave' -and $ordered.Count -ge 2) { return $ordered[1] }
+    }
+    if (-not [string]::IsNullOrEmpty($FallbackName)) {
+        $nameCondition = New-UIACondition ([System.Windows.Automation.AutomationElement]::NameProperty) $FallbackName
+        $element = $root.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $nameCondition)
         if ($element) { return $element }
     }
     throw "No se encontro control sintetico [$AutomationId] / [$FallbackName] en la ventana propia."
@@ -905,9 +962,24 @@ function Invoke-SyntheticControlClick {
     if ([UiaWinNative]::ForegroundRoot() -ne $hwnd) {
         throw "Entrada abortada ($Label): la ventana sintetica propia no pudo pasar a primer plano."
     }
-    $hit = [UiaWinNative]::PointWindow($x, $y)
+    $hit = [IntPtr]::Zero
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        $hit = [UiaWinNative]::PointWindow($x, $y)
+        if ($hit -ne [IntPtr]::Zero -and [UiaWinNative]::RootOf($hit) -eq $hwnd -and [UiaWinNative]::PidOf($hit) -eq $syntheticPid) {
+            break
+        }
+        if ($attempt -lt 2) {
+            [void][UiaWinNative]::ActivateWindow($hwnd)
+            Start-Sleep -Milliseconds 80
+            if ([UiaWinNative]::ForegroundRoot() -ne $hwnd) { break }
+        }
+    }
     if ($hit -eq [IntPtr]::Zero -or [UiaWinNative]::RootOf($hit) -ne $hwnd -or [UiaWinNative]::PidOf($hit) -ne $syntheticPid) {
-        throw "Entrada abortada ($Label): el punto no pertenece a la ventana sintetica propia."
+        $hitPid = 0
+        if ($hit -ne [IntPtr]::Zero) { $hitPid = [UiaWinNative]::PidOf($hit) }
+        $hitEsTrace = ($hitPid -ne 0 -and $hitPid -eq $script:ActiveTracePid)
+        $detail = "punto=($x,$y) rect=($($rect.Left),$($rect.Top),$($rect.Width),$($rect.Height)) hitCero=$($hit -eq [IntPtr]::Zero) raizCoincide=$([UiaWinNative]::RootOf($hit) -eq $hwnd) pidCoincide=$($hitPid -eq $syntheticPid) primerPlanoCoincide=$([UiaWinNative]::ForegroundRoot() -eq $hwnd) hitEsTrace=$hitEsTrace"
+        throw "Entrada abortada ($Label): el punto no pertenece a la ventana sintetica propia [$detail]."
     }
     $currentRect = [UiaWinNative]::GetVisibleRect($hwnd)
     if ($null -eq $currentRect -or -not (Test-SameRect $currentRect $rect)) {
@@ -917,6 +989,7 @@ function Invoke-SyntheticControlClick {
     $relY = $y - $rect.Top
     $controlRelX = [int][Math]::Round($bounds.Left - $rect.Left)
     $controlRelY = [int][Math]::Round($bounds.Top - $rect.Top)
+    $automationName = [string]$element.Current.Name
     $rc = [UiaWinNative]::ClickAt($x, $y, ($Button -eq 'right'), $hwnd, $syntheticPid)
     if ($rc -ne 0) {
         throw "Fallo SendInput ($Label): codigo $rc objetivo=($x,$y) cursor=($([UiaWinNative]::LastCursorX),$([UiaWinNative]::LastCursorY))"
@@ -935,7 +1008,7 @@ function Invoke-SyntheticControlClick {
         ControlWidth = [int][Math]::Round($bounds.Width)
         ControlHeight = [int][Math]::Round($bounds.Height)
         AutomationId = $AutomationId
-        AutomationName = $element.Current.Name
+        AutomationName = $automationName
     }
 }
 
@@ -982,7 +1055,7 @@ function Start-UiaTestSession {
     $card = Get-InteractionCard $Trace.Root
     Require-That ($null -ne $card) "$Label tarjeta Sesión manual presente"
     $cardText = Get-CardText $card
-    Assert-That ($cardText.Contains('UI Automation (opcional, opt-in)')) "$Label casilla y etiqueta UIA visibles"
+    Assert-That ($cardText.IndexOf('UI Automation (opcional, opt-in)', [StringComparison]::OrdinalIgnoreCase) -ge 0) "$Label casilla y etiqueta UIA visibles"
     Assert-That ($cardText.Contains('Desactivado por defecto')) "$Label ayuda opt-in desactivado por defecto visible"
 
     $checkbox = Get-UiaCheckbox $card
@@ -1460,11 +1533,14 @@ function Invoke-DegradedStopScenario {
         $trace = Start-TraceApp
         Start-UiaTestSession $trace $target $destination $true 'DegradedStop' | Out-Null
 
-        Invoke-SyntheticControlClick $target 'btnLento' 'Accion lenta' 'Button' 'left' 'DegradedStop clic lento' | Out-Null
+        # Resolver el botón y su patrón antes del clic lento para que la orden
+        # de detención llegue al motor dentro de la ventana inmediata de 300 ms.
         $card = Get-InteractionCard $trace.Root
         $stopButton = Find-CardButton $card 'Detener'
         Require-That ($null -ne $stopButton -and $stopButton.Current.IsEnabled) 'DegradedStop boton Detener disponible de inmediato'
-        Invoke-ButtonPattern $stopButton
+        $stopPattern = $stopButton.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+        Invoke-SyntheticControlClick $target 'btnLento' 'Accion lenta' 'Button' 'left' 'DegradedStop clic lento' | Out-Null
+        $stopPattern.Invoke()
         $stoppedText = Wait-CardText $trace.Root 'Sesión detenida' 10000 'DegradedStop'
         Assert-That ($null -ne $stoppedText) 'DegradedStop sesión detenida antes de completar UIA'
         Wait-CardStats $trace.Root -Clicks 1 -UiaCaptured 0 -UiaDegraded 1 -Label 'DegradedStop' | Out-Null
