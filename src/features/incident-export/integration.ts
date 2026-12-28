@@ -31,6 +31,7 @@ import type {
   IncidentDestinationSelection,
   IncidentExportRequest,
   IncidentExportResult,
+  IncidentScreenshotPrivacyRegions,
 } from "./contract";
 
 /** Cargador seguro de miniaturas: recibe exclusivamente un ID validado del catálogo. */
@@ -88,6 +89,49 @@ export type ExportIncidentHandler = (
   submission: IncidentExportSubmission,
 ) => IncidentExportResult | Promise<IncidentExportResult>;
 
+/**
+ * Selección efectivamente preparada en el formulario de exportación, en el
+ * orden canónico del catálogo y de las entradas guardadas. Permite al anfitrión
+ * invalidar vistas derivadas (plan de reproducción, análisis) cuando cambia.
+ *
+ * Incluye también el estado de las regiones sensibles: editar coordenadas o
+ * revocar/restablecer una confirmación invalida los derivados aunque los IDs de
+ * capturas y logs no cambien. `privacyRegions` contiene solo las regiones
+ * confirmadas que se exportarían; `privacyStateKey` resume además el estado de
+ * edición (incluidas regiones pendientes) para la invalidación de UI.
+ */
+export interface IncidentExportSelection {
+  selectedScreenshots: string[];
+  selectedLogEntries: string[];
+  /** Regiones sensibles confirmadas que se incluirían en la exportación. */
+  privacyRegions?: IncidentScreenshotPrivacyRegions[];
+  /** Firma estable del estado de edición de regiones sensibles. */
+  privacyStateKey?: string;
+}
+
+/** Notifica la selección vigente del formulario tras cada cambio. */
+export type IncidentExportSelectionHandler = (selection: IncidentExportSelection) => void;
+
+/** Copia defensiva de la selección, incluidas sus regiones sensibles. */
+export function copyIncidentExportSelection(
+  selection: IncidentExportSelection,
+): IncidentExportSelection {
+  return {
+    selectedScreenshots: [...selection.selectedScreenshots],
+    selectedLogEntries: [...selection.selectedLogEntries],
+    privacyRegions: (selection.privacyRegions ?? []).map((entry) => ({
+      screenshot_id: entry.screenshot_id,
+      regions: entry.regions.map((region) => ({
+        x: region.x,
+        y: region.y,
+        width: region.width,
+        height: region.height,
+      })),
+    })),
+    privacyStateKey: selection.privacyStateKey ?? "",
+  };
+}
+
 export interface IncidentExportProps {
   /** Sesión TRACE v0.2 o v0.3 validada de la revisión actual. */
   session: ReviewableSession;
@@ -123,10 +167,16 @@ export interface IncidentExportProps {
   /** Exporta el incidente mediante el contrato tipado de `trace-incident`. */
   onExportIncident: ExportIncidentHandler;
   /**
-   * Notificación opcional tras validar una exportación exitosa. El anfitrión
-   * puede usar `package_token` para habilitar el análisis del paquete.
+   * Notificación opcional de la selección vigente para que el anfitrión
+   * invalide el plan o el análisis si deja de coincidir con la exportación.
    */
-  onExported?: (result: IncidentExportResult) => void;
+  onSelectionChange?: IncidentExportSelectionHandler;
+  /**
+   * Notificación opcional tras validar una exportación exitosa. El anfitrión
+   * puede usar `package_token` y la `selection` exacta exportada para habilitar
+   * el plan de reproducción y el análisis del paquete.
+   */
+  onExported?: (result: IncidentExportResult, selection: IncidentExportSelection) => void;
   /** Título visible; por defecto «Exportar incidente». */
   heading?: string;
   /** Clase CSS adicional para la raíz `.trace-incident-export`. */

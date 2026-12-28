@@ -1,16 +1,37 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   SessionReview,
   type PersistReviewHandler,
   type ScreenshotImageLoader,
   type SessionReviewDraft,
 } from "../features/review";
+import { reproductionSelectionKey } from "../features/reproduction-plan";
+import {
+  copyIncidentExportSelection,
+  type IncidentExportResult,
+  type IncidentExportSelection,
+} from "../features/incident-export";
 import type { SavedApplicationLogs } from "../features/logs";
 import type { OpenedReviewBundle } from "../lib/review";
 import { IconAlert, IconCheck, IconFolder, IconRefresh, IconShield } from "./Icons";
 import { AnalysisSection } from "./AnalysisSection";
 import { IncidentExportSection } from "./IncidentExportSection";
 import { LogReviewPanel } from "./LogReviewPanel";
+import { ReproductionPlanSection } from "./ReproductionPlanSection";
+
+interface ExportedIncidentContext {
+  token: string;
+  sessionId: string;
+  selection: IncidentExportSelection;
+  selectionKey: string;
+}
+
+const EMPTY_EXPORT_SELECTION: IncidentExportSelection = {
+  selectedScreenshots: [],
+  selectedLogEntries: [],
+  privacyRegions: [],
+  privacyStateKey: "",
+};
 
 interface ReviewPageProps {
   bundle: OpenedReviewBundle | null;
@@ -38,15 +59,49 @@ export function ReviewPage({
   const [sessionDirty, setSessionDirty] = useState(false);
   const [logsDirty, setLogsDirty] = useState(false);
   const [savedLogs, setSavedLogs] = useState<SavedApplicationLogs | null>(null);
-  const [analysisPackageToken, setAnalysisPackageToken] = useState<string | null>(null);
+  const [exportedIncident, setExportedIncident] = useState<ExportedIncidentContext | null>(
+    null,
+  );
+  const [currentSelection, setCurrentSelection] =
+    useState<IncidentExportSelection>(EMPTY_EXPORT_SELECTION);
+  const currentSelectionKey = useMemo(
+    () => reproductionSelectionKey(currentSelection),
+    [currentSelection],
+  );
+  const activeExport =
+    bundle &&
+    exportedIncident &&
+    exportedIncident.sessionId === bundle.sessionId &&
+    exportedIncident.selectionKey === currentSelectionKey
+      ? exportedIncident
+      : null;
   const combinedDirty = sessionDirty || logsDirty;
 
   useEffect(() => {
     setSessionDirty(false);
     setLogsDirty(false);
     setSavedLogs(null);
-    setAnalysisPackageToken(null);
+    setExportedIncident(null);
+    setCurrentSelection(EMPTY_EXPORT_SELECTION);
   }, [bundle?.token]);
+
+  const handleSelectionChange = useCallback((selection: IncidentExportSelection) => {
+    setCurrentSelection(copyIncidentExportSelection(selection));
+  }, []);
+
+  const handleExported = useCallback(
+    (result: IncidentExportResult, selection: IncidentExportSelection) => {
+      if (!bundle || result.session_id !== bundle.sessionId) return;
+      const copiedSelection = copyIncidentExportSelection(selection);
+      setExportedIncident({
+        token: result.package_token,
+        sessionId: result.session_id,
+        selection: copiedSelection,
+        selectionKey: reproductionSelectionKey(copiedSelection),
+      });
+    },
+    [bundle],
+  );
 
   useEffect(() => {
     onDirtyChange(combinedDirty);
@@ -152,18 +207,38 @@ export function ReviewPage({
             savedReview={savedReview}
             savedLogs={savedLogs}
             hasPendingReviewChanges={hasPendingReviewChanges || combinedDirty}
-            onExported={(result) => {
-              if (result.session_id === bundle.sessionId) {
-                setAnalysisPackageToken(result.package_token);
-              }
-            }}
+            onSelectionChange={handleSelectionChange}
+            onExported={handleExported}
           />
-          {analysisPackageToken ? (
-            <AnalysisSection
-              key={`analysis-${analysisPackageToken}`}
-              token={analysisPackageToken}
-              sessionId={bundle.sessionId}
-            />
+          {activeExport ? (
+            <>
+              <AnalysisSection
+                key={`analysis-${activeExport.token}`}
+                token={activeExport.token}
+                sessionId={bundle.sessionId}
+              />
+              <ReproductionPlanSection
+                key={`repro-${activeExport.token}`}
+                token={activeExport.token}
+                sessionId={bundle.sessionId}
+                selection={activeExport.selection}
+              />
+            </>
+          ) : exportedIncident && exportedIncident.sessionId === bundle.sessionId ? (
+            <section
+              className="card repro-section repro-section--stale"
+              role="status"
+              aria-live="polite"
+              data-role="reproduction-stale-selection"
+            >
+              <h2>Plan de reproducción pendiente de exportación</h2>
+              <p className="repro-section__lead">
+                La selección de capturas o logs cambió, o se editaron las regiones sensibles,
+                después de la última exportación. El plan y el análisis anteriores ya no se
+                muestran; exporta de nuevo el incidente para consultar y guardar el plan de la
+                selección vigente.
+              </p>
+            </section>
           ) : null}
         </>
       ) : (

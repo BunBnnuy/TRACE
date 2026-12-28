@@ -1,0 +1,97 @@
+/**
+ * Punto de entrada público de `src/features/reproduction-plan/`.
+ *
+ * Visor accesible del plan declarativo `trace-repro-plan` v1. No ejecuta JUMP,
+ * no lee archivos y no conoce Tauri: el anfitrión aporta el plan validado y el
+ * callback explícito de guardado.
+ */
+
+export { ReproductionPlanPreview } from "./ReproductionPlanPreview";
+export type {
+  ReproductionPlanPreviewProps,
+  SaveReproductionPlanHandler,
+} from "./integration";
+
+export {
+  DECLARATIVE_ONLY_MODE,
+  MAX_OBSERVED_TARGET_SIZES,
+  MAX_PLAN_JSON_BYTES,
+  MAX_PLAN_MARKDOWN_BYTES,
+  MAX_PLAN_OMISSIONS,
+  MAX_PLAN_STEPS,
+  MAX_PLAN_UNCERTAINTIES,
+  MAX_REFERENCE_IMAGES,
+  MAX_SELECTION_IDS,
+  MAX_TESTER_TEXT_CHARS,
+  MAX_UNTRUSTED_TEXT_CHARS,
+  PLAN_JSON_FILE,
+  PLAN_MARKDOWN_FILE,
+  PLAN_SCHEMA,
+  PLAN_SCHEMA_VERSION,
+  REPRODUCTION_DIRECTORY_PREFIX,
+  REPRODUCTION_ERROR_CODES,
+  UNTRUSTED_TEXT_TRUST,
+  ReproductionContractError,
+  ReproductionHostError,
+  copyReproductionSelection,
+  extractReproductionErrorCode,
+  isKnownReproductionErrorCode,
+  reproductionSelectionKey,
+  validatePublishedReproductionPlan,
+  validateReproductionPlanPayload,
+} from "./contract";
+export type {
+  AfterCapture,
+  ClickStepData,
+  CoordinateFallback,
+  FinalCheck,
+  LinkedUiaObservation,
+  MarkerStepData,
+  ObservedWindowSize,
+  PlanAction,
+  PlanExecution,
+  PlanOmission,
+  PlanStep,
+  PlanTrust,
+  PlanUncertainty,
+  Precondition,
+  PublishedReproductionPlan,
+  ReferenceImage,
+  ReproductionDocumentInfo,
+  ReproductionErrorCode,
+  ReproductionPlan,
+  ReproductionPlanPayload,
+  ReproductionSelection,
+  ScreenshotStepData,
+  StepData,
+  StepKind,
+  StepSource,
+  StepStatus,
+  UiaLocator,
+  UiaObservationStepData,
+  UiaObservedState,
+  UiaRect,
+  UntrustedText,
+  WaitPolicy,
+  WaitSuggestion,
+  WindowSize,
+  WindowTarget,
+} from "./contract";
+
+export {
+  BUTTON_LABELS,
+  FINAL_CHECK_STATUS_LABELS,
+  OMISSION_LABELS,
+  REPRODUCTION_ERROR_MESSAGES,
+  STEP_KIND_LABELS,
+  STEP_REASON_LABELS,
+  STEP_STATUS_LABELS,
+  UNCERTAINTY_LABELS,
+  WINDOW_SIZE_STATUS_LABELS,
+  describeReproductionError,
+  formatByteSize,
+  formatDurationMs,
+  formatExecutableFlag,
+  labelOrCode,
+  shortenSha256,
+} from "./format";

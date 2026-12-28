@@ -3161,6 +3161,7 @@ dependencies = [
  "trace-incident",
  "trace-logs",
  "trace-report",
+ "trace-repro",
  "trace-runner",
  "windows",
 ]
@@ -3223,6 +3224,16 @@ dependencies = [
 
 [[package]]
 name = "trace-report"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "trace-analysis",
+]
+
+[[package]]
+name = "trace-repro"
 version = "0.1.0"
 dependencies = [
  "serde",

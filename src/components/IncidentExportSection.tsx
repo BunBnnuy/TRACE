@@ -2,6 +2,7 @@ import { useCallback, useRef } from "react";
 import {
   IncidentExport,
   type ExportIncidentHandler,
+  type IncidentExportSelectionHandler,
   type IncidentPrivacyScreenshotLoader,
 } from "../features/incident-export";
 import type {
@@ -11,7 +12,10 @@ import type {
   SessionReviewDraft,
 } from "../features/review";
 import type { SavedApplicationLogs } from "../features/logs";
-import type { IncidentExportResult } from "../features/incident-export";
+import type {
+  IncidentExportResult,
+  IncidentExportSelection,
+} from "../features/incident-export";
 import { chooseIncidentDestination, exportIncident } from "../lib/incident";
 import {
   loadReviewScreenshotDetails,
@@ -24,7 +28,8 @@ interface IncidentExportSectionProps {
   savedReview: SessionReviewDraft | null;
   savedLogs: SavedApplicationLogs | null;
   hasPendingReviewChanges: boolean;
-  onExported?: (result: IncidentExportResult) => void;
+  onSelectionChange?: IncidentExportSelectionHandler;
+  onExported?: (result: IncidentExportResult, selection: IncidentExportSelection) => void;
 }
 
 /**
@@ -37,6 +42,7 @@ export function IncidentExportSection({
   savedReview,
   savedLogs,
   hasPendingReviewChanges,
+  onSelectionChange,
   onExported,
 }: IncidentExportSectionProps) {
   const screenshotCacheRef = useRef(new Map<string, Promise<ReviewScreenshotDetails>>());
@@ -92,6 +98,7 @@ export function IncidentExportSection({
       loadPrivacyScreenshot={loadPrivacyScreenshot}
       onChooseDestination={handleChooseDestination}
       onExportIncident={handleExportIncident}
+      onSelectionChange={onSelectionChange}
       onExported={onExported}
       heading="Exportar incidente"
       className="review-page__incident-export"

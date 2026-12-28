@@ -6,7 +6,7 @@
 //! `trace-incident`, que valida la sesión v0.2/v0.3, la revisión persistida,
 //! los PNG seleccionados y la ausencia de sobrescrituras.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -128,6 +128,20 @@ pub(crate) struct IncidentExportView {
     pub(crate) selected_log_entries: Vec<IncidentExportedLogEntryView>,
 }
 
+/// Selección explícita que originó un paquete exportado.
+///
+/// Se conserva en memoria y ligada al token opaco para comprobar que el plan
+/// de reproducción y el análisis siguen correspondiendo a la exportación
+/// vigente sin aceptar rutas ni selecciones arbitrarias del frontend.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ExportedPackageSelection {
+    pub(crate) selected_screenshots: Vec<String>,
+    /// SHA-256 del PNG efectivamente incluido por captura (original validado o
+    /// derivado censurado sin metadatos) para revalidarlo en planes y análisis.
+    pub(crate) selected_screenshot_sha256: BTreeMap<String, String>,
+    pub(crate) selected_log_entries: Vec<String>,
+}
+
 /// Referencia privada al paquete exportado que el an�lisis puede abrir por token.
 ///
 /// La ruta nunca se serializa ni sale del backend.
@@ -137,6 +151,7 @@ pub(crate) struct ExportedPackageRef {
     pub(crate) path: PathBuf,
     pub(crate) session_id: String,
     pub(crate) bundle_token: String,
+    pub(crate) selection: ExportedPackageSelection,
 }
 
 #[derive(Default)]
@@ -208,18 +223,36 @@ impl IncidentManager {
             .ok_or_else(|| ERROR_INVALID_OUTPUT_PARENT.to_owned())
     }
 
-    /// Conserva la ruta del paquete reci�n exportado bajo un token opaco
-    /// ligado a la sesi�n y al paquete de revisi�n que lo origin�.
+    /// Conserva la ruta del paquete recién exportado bajo un token opaco
+    /// ligado a la sesión, al paquete de revisión que lo originó y a la
+    /// selección efectivamente exportada.
+    ///
+    /// Registrar una exportación nueva para el mismo paquete de revisión
+    /// invalida los tokens anteriores: solo la exportación vigente puede
+    /// consultarse o guardarse.
     pub(crate) fn register_exported_package(
         &self,
         path: &Path,
         session_id: &str,
         bundle_token: &str,
+        selection: ExportedPackageSelection,
     ) -> String {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let stale_tokens: Vec<String> = guard
+            .packages
+            .iter()
+            .filter(|(_, package)| package.bundle_token == bundle_token)
+            .map(|(token, _)| token.clone())
+            .collect();
+        for stale in &stale_tokens {
+            guard.packages.remove(stale);
+        }
+        guard
+            .package_order
+            .retain(|token| !stale_tokens.iter().any(|stale| stale == token));
         while guard.packages.len() >= MAX_EXPORTED_PACKAGES {
             if let Some(oldest) = guard.package_order.pop_front() {
                 guard.packages.remove(&oldest);
@@ -241,6 +274,7 @@ impl IncidentManager {
                 path: path.to_path_buf(),
                 session_id: session_id.to_owned(),
                 bundle_token: bundle_token.to_owned(),
+                selection,
             },
         );
         token
@@ -322,10 +356,28 @@ pub(crate) fn export_incident_for_tokens(
     )?;
     let export = export_incident_package(&source, &request, &output_parent)
         .map_err(|error| error.code().to_owned())?;
+    let package_selection = ExportedPackageSelection {
+        selected_screenshots: export
+            .selected_screenshots
+            .iter()
+            .map(|screenshot| screenshot.screenshot_id.clone())
+            .collect(),
+        selected_screenshot_sha256: export
+            .selected_screenshots
+            .iter()
+            .map(|screenshot| (screenshot.screenshot_id.clone(), screenshot.sha256.clone()))
+            .collect(),
+        selected_log_entries: export
+            .selected_log_entries
+            .iter()
+            .map(|entry| entry.entry_id.clone())
+            .collect(),
+    };
     let package_token = incident_manager.register_exported_package(
         &export.package_dir,
         &export.session_id,
         bundle_token,
+        package_selection,
     );
 
     Ok(IncidentExportView {

@@ -23,7 +23,7 @@ use super::logic::{
     REASON_OPENCODE_UNSUPPORTED,
 };
 use crate::cli_discovery::CliDiscoveryManager;
-use crate::incident::logic::{ExportedPackageRef, IncidentManager};
+use crate::incident::logic::{ExportedPackageRef, ExportedPackageSelection, IncidentManager};
 
 #[path = "../../../crates/trace-analysis/tests/common/mod.rs"]
 mod common;
@@ -48,6 +48,7 @@ fn package_ref(token: &str, package_dir: &Path) -> ExportedPackageRef {
         path: package_dir.to_path_buf(),
         session_id: SESSION_ID.to_owned(),
         bundle_token: "bundle-analysis-test".to_owned(),
+        selection: ExportedPackageSelection::default(),
     }
 }
 
@@ -228,8 +229,18 @@ fn tree_snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
 fn exported_package_tokens_are_opaque_and_tied_to_bundle() {
     let (_temp, package_dir) = make_package();
     let incident = IncidentManager::default();
-    let token_a = incident.register_exported_package(&package_dir, SESSION_ID, "bundle-a");
-    let token_b = incident.register_exported_package(&package_dir, SESSION_ID, "bundle-b");
+    let token_a = incident.register_exported_package(
+        &package_dir,
+        SESSION_ID,
+        "bundle-a",
+        ExportedPackageSelection::default(),
+    );
+    let token_b = incident.register_exported_package(
+        &package_dir,
+        SESSION_ID,
+        "bundle-b",
+        ExportedPackageSelection::default(),
+    );
     assert_ne!(token_a, token_b);
     assert!(token_a.starts_with("analysis-package-"));
     assert!(!token_a.contains(&package_dir.to_string_lossy().to_string()));
@@ -328,6 +339,7 @@ fn prepares_preview_without_png_bytes_and_rejects_foreign_session() {
                 path: package_dir.clone(),
                 session_id: "TRACE-OTRA-99".to_owned(),
                 bundle_token: "bundle-2".to_owned(),
+                selection: ExportedPackageSelection::default(),
             },
             &submission
         )

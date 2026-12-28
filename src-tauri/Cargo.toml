@@ -22,6 +22,7 @@ trace-cli = { path = "../crates/trace-cli" }
 trace-incident = { path = "../crates/trace-incident" }
 trace-logs = { path = "../crates/trace-logs" }
 trace-analysis = { path = "../crates/trace-analysis" }
+trace-repro = { path = "../crates/trace-repro" }
 trace-runner = { path = "../crates/trace-runner" }
 trace-report = { path = "../crates/trace-report" }
 png = "=0.18.1"

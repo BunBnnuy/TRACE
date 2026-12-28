@@ -35,7 +35,12 @@ import {
 } from "../privacy";
 import { IconAlert, IconCheck, IconFolder, IconPackage, IconShield } from "./icons";
 import { IncidentThumbnail } from "./IncidentThumbnail";
-import type { IncidentExportProps, IncidentExportSubmission } from "./integration";
+import {
+  copyIncidentExportSelection,
+  type IncidentExportProps,
+  type IncidentExportSelection,
+  type IncidentExportSubmission,
+} from "./integration";
 import { LOG_LEVEL_LABELS, formatUtcOffset } from "../logs/format";
 import {
   INCIDENT_FIXED_DOCUMENTS,
@@ -165,6 +170,7 @@ function IncidentExportWorkspace({
   loadPrivacyScreenshot,
   onChooseDestination,
   onExportIncident,
+  onSelectionChange,
   onExported,
   heading = DEFAULT_HEADING,
   className,
@@ -320,6 +326,39 @@ function IncidentExportWorkspace({
       privacyResource,
       stalePrivacyIds,
     ],
+  );
+
+  const privacyStateKey = useMemo(() => {
+    const state = selectedOrdered.flatMap((screenshotId) => {
+      const entry = privacyById[screenshotId];
+      if (!entry) return [];
+      return [
+        [
+          screenshotId,
+          entry.confirmed,
+          entry.resourceKey,
+          entry.regions.map((region) => [
+            region.x,
+            region.y,
+            region.width,
+            region.height,
+          ]),
+        ],
+      ];
+    });
+    return state.length === 0 ? "" : JSON.stringify(state);
+  }, [privacyById, selectedOrdered]);
+  const selectionSnapshot = useMemo<IncidentExportSelection>(
+    () => ({
+      selectedScreenshots: [...selectedOrdered],
+      selectedLogEntries: [...selectedLogIdsOrdered],
+      privacyRegions: privacyPayload.map((entry) => ({
+        screenshot_id: entry.screenshot_id,
+        regions: entry.regions.map(copyPixelRegion),
+      })),
+      privacyStateKey,
+    }),
+    [privacyPayload, privacyStateKey, selectedLogIdsOrdered, selectedOrdered],
   );
 
   const contextKey = [
@@ -508,6 +547,11 @@ function IncidentExportWorkspace({
       cancelled = true;
     };
   }, [activePrivacyScreenshot, activePrivacySelected, privacyAttempt]);
+
+  useEffect(() => {
+    if (!onSelectionChange) return;
+    onSelectionChange(copyIncidentExportSelection(selectionSnapshot));
+  }, [onSelectionChange, selectionSnapshot]);
 
   const isPending = hasPendingReviewChanges === true;
   const reviewError = reviewState.error;
@@ -911,15 +955,12 @@ function IncidentExportWorkspace({
     ) {
       return;
     }
-    const privacySnapshot: IncidentScreenshotPrivacyRegions[] = privacyPayload.map(
-      (entry) => ({
-        screenshot_id: entry.screenshot_id,
-        regions: entry.regions.map(copyPixelRegion),
-      }),
-    );
+    const exportedSelection = copyIncidentExportSelection(selectionSnapshot);
+    const privacySnapshot: IncidentScreenshotPrivacyRegions[] =
+      exportedSelection.privacyRegions ?? [];
     const request: IncidentExportRequest = {
-      selected_screenshots: [...selectedOrdered],
-      selected_log_entries: [...selectedLogIdsOrdered],
+      selected_screenshots: [...exportedSelection.selectedScreenshots],
+      selected_log_entries: [...exportedSelection.selectedLogEntries],
     };
     if (privacySnapshot.length > 0) {
       request.privacy_regions = privacySnapshot;
@@ -948,7 +989,7 @@ function IncidentExportWorkspace({
       try {
         result = validateIncidentExportResult(raw, {
           session,
-          selectedScreenshotIds: selectedOrdered,
+          selectedScreenshotIds: exportedSelection.selectedScreenshots,
           selectedLogEntries: selectedLogEntriesOrdered,
           privacyRegions: privacySnapshot,
         });
@@ -964,7 +1005,7 @@ function IncidentExportWorkspace({
       setOutcome({ kind: "success", result });
       if (onExported) {
         try {
-          onExported(result);
+          onExported(result, copyIncidentExportSelection(exportedSelection));
         } catch {
           // La exportación ya quedó completada; un fallo de notificación no la revierte.
         }

@@ -14,7 +14,8 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "icons": "node scripts/generate-icons.mjs",
-    "test:review:ui": "node tests/review/run-review-ui-tests.mjs"
+    "test:review:ui": "node tests/review/run-review-ui-tests.mjs",
+    "test:repro:ui": "node tests/repro-integration-ui/run-repro-integration-ui-tests.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "2.13.0",

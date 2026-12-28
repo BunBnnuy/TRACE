@@ -12,11 +12,14 @@ export type {
   ChooseIncidentDestinationHandler,
   ExportIncidentHandler,
   IncidentExportProps,
+  IncidentExportSelection,
+  IncidentExportSelectionHandler,
   IncidentExportSubmission,
   IncidentPrivacyScreenshot,
   IncidentPrivacyScreenshotLoader,
   IncidentThumbnailLoader,
 } from "./integration";
+export { copyIncidentExportSelection } from "./integration";
 
 export {
   AGENT_INSTRUCTIONS_FILE,

@@ -4,6 +4,7 @@ mod cli_discovery;
 mod incident;
 mod interactions;
 mod logs;
+mod repro;
 mod review;
 mod windows;
 
@@ -164,7 +165,9 @@ pub fn run() {
             analysis::prepare_analysis_preview,
             analysis::run_analysis,
             analysis::cancel_analysis,
-            analysis::save_analysis_report
+            analysis::save_analysis_report,
+            repro::open_reproduction_plan,
+            repro::save_reproduction_plan
         ])
         .run(tauri::generate_context!())
         .expect("no se pudo iniciar la aplicación TRACE");
