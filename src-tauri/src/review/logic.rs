@@ -126,6 +126,40 @@ impl OpenedBundle {
         }
     }
 
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub(crate) fn session_sha256(&self) -> &str {
+        &self.session_sha256
+    }
+
+    pub(crate) fn contract_version(&self) -> &str {
+        &self.contract_version
+    }
+
+    pub(crate) fn session_value(&self) -> &serde_json::Value {
+        &self.session_value
+    }
+
+    /// Comprueba que `session.json` sigue siendo el mismo que se validó al abrir.
+    pub(crate) fn verify_session_unchanged(&self) -> Result<(), String> {
+        let (session_path, _) =
+            resolve_regular_file(&self.root, SESSION_FILE_NAME, MAX_SESSION_JSON_BYTES)?;
+        let session_bytes = read_capped(&session_path, MAX_SESSION_JSON_BYTES)?;
+        if sha256_hex(&session_bytes) != self.session_sha256 {
+            return Err(
+                "La sesión original cambió desde que se abrió el paquete. Vuelve a abrirla para revisar."
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
     /// Carga una captura únicamente a partir de un ID del catálogo validado.
     pub(crate) fn load_screenshot(
         &self,
@@ -183,15 +217,7 @@ impl OpenedBundle {
 
     /// Valida y guarda la revisión en `review.json` sin tocar los originales.
     pub(crate) fn save_review(&self, draft: &ReviewDraft) -> Result<ReviewDraft, String> {
-        let (session_path, _) =
-            resolve_regular_file(&self.root, SESSION_FILE_NAME, MAX_SESSION_JSON_BYTES)?;
-        let session_bytes = read_capped(&session_path, MAX_SESSION_JSON_BYTES)?;
-        if sha256_hex(&session_bytes) != self.session_sha256 {
-            return Err(
-                "La sesión original cambió desde que se abrió el paquete. Vuelve a abrirlo para revisar."
-                    .to_owned(),
-            );
-        }
+        self.verify_session_unchanged()?;
 
         let normalized =
             validate_and_normalize_draft(draft.clone(), &self.session_id, &self.event_at_ms)?;

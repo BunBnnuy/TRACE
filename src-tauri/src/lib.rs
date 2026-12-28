@@ -1,5 +1,6 @@
 mod capture;
 mod interactions;
+mod logs;
 mod review;
 mod windows;
 
@@ -114,6 +115,7 @@ fn get_interaction_session_state() -> interactions::InteractionStateView {
 pub fn run() {
     tauri::Builder::default()
         .manage(review::ReviewManager::default())
+        .manage(logs::LogsManager::default())
         .invoke_handler(tauri::generate_handler![
             list_windows,
             choose_capture_destination,
@@ -129,7 +131,13 @@ pub fn run() {
             review::open_review_exported,
             review::load_review_screenshot,
             review::save_review,
-            review::close_review_bundle
+            review::close_review_bundle,
+            logs::choose_log_sources,
+            logs::preview_application_logs,
+            logs::discard_application_log_preview,
+            logs::discard_log_source_selection,
+            logs::save_application_log_entries,
+            logs::open_saved_application_logs
         ])
         .run(tauri::generate_context!())
         .expect("no se pudo iniciar la aplicación TRACE");

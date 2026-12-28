@@ -24,7 +24,9 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use logic::OpenedBundle;
+#[cfg(test)]
+pub(crate) use logic::open_bundle_at;
+pub(crate) use logic::OpenedBundle;
 pub(crate) use logic::{ReviewBundleView, ReviewDraft, ReviewScreenshotView};
 use tauri::State;
 
@@ -44,7 +46,7 @@ pub struct ReviewManager {
 }
 
 impl ReviewManager {
-    fn insert(&self, bundle: OpenedBundle) -> ReviewBundleView {
+    pub(crate) fn insert(&self, bundle: OpenedBundle) -> ReviewBundleView {
         let mut guard = self
             .inner
             .lock()
@@ -64,7 +66,7 @@ impl ReviewManager {
         view
     }
 
-    fn get(&self, token: &str) -> Result<OpenedBundle, String> {
+    pub(crate) fn get(&self, token: &str) -> Result<OpenedBundle, String> {
         if token.is_empty() || token.len() > 120 {
             return Err(
                 "El paquete abierto ya no está disponible. Ábrelo de nuevo con el selector local."
@@ -81,7 +83,7 @@ impl ReviewManager {
         })
     }
 
-    fn remove(&self, token: &str) {
+    pub(crate) fn remove(&self, token: &str) {
         let mut guard = self
             .inner
             .lock()
@@ -192,8 +194,13 @@ pub(crate) async fn save_review(
         .map_err(|_| "No se pudo guardar la revisión del paquete local.".to_owned())?
 }
 
-/// Libera la referencia en memoria del paquete abierto.
+/// Libera la referencia en memoria del paquete abierto y sus artefactos de logs.
 #[tauri::command]
-pub(crate) fn close_review_bundle(state: State<'_, ReviewManager>, token: String) {
+pub(crate) fn close_review_bundle(
+    state: State<'_, ReviewManager>,
+    logs: State<'_, crate::logs::LogsManager>,
+    token: String,
+) {
     state.inner().remove(&token);
+    logs.invalidate_session_token(&token);
 }

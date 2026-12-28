@@ -3156,11 +3156,20 @@ dependencies = [
  "tauri",
  "tauri-build",
  "trace-evidence",
+ "trace-logs",
  "windows",
 ]
 
 [[package]]
 name = "trace-evidence"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "trace-logs"
 version = "0.1.0"
 dependencies = [
  "serde",
