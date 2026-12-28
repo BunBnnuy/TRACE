@@ -51,8 +51,17 @@ export function isPlainRecord(value: unknown): value is Record<string, unknown> 
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-const SELECTION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const OPAQUE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const SOURCE_SELECTION_KEYS = new Set(["selectionId", "selection_id", "count"]);
+
+/** Identificador opaco corto: sin separadores de ruta, `..` ni caracteres peligrosos. */
+export function isOpaqueLogId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    OPAQUE_ID_RE.test(value) &&
+    !value.includes("..")
+  );
+}
 
 /**
  * Normaliza la selección devuelta por el anfitrión y rechaza campos
@@ -67,7 +76,7 @@ export function validateLogSourceSelection(value: unknown): LogSourceSelection |
   const snake = value.selection_id;
   if (camel !== undefined && snake !== undefined && camel !== snake) return null;
   const rawId = camel !== undefined ? camel : snake;
-  if (typeof rawId !== "string" || !SELECTION_ID_RE.test(rawId)) return null;
+  if (!isOpaqueLogId(rawId)) return null;
   const count = value.count;
   if (
     typeof count !== "number" ||

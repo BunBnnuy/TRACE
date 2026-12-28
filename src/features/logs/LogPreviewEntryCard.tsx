@@ -11,18 +11,20 @@ import {
 
 export interface LogPreviewEntryCardProps {
   entry: LogPreviewEntry;
-  selected: boolean;
-  selectionDisabled: boolean;
+  selected?: boolean;
+  selectionDisabled?: boolean;
   proximityActive: boolean;
-  onToggleSelected: (entryId: string, selected: boolean) => void;
+  onToggleSelected?: (entryId: string, selected: boolean) => void;
+  saved?: boolean;
 }
 
 export function LogPreviewEntryCard({
   entry,
-  selected,
-  selectionDisabled,
+  selected = false,
+  selectionDisabled = false,
   proximityActive,
   onToggleSelected,
+  saved = false,
 }: LogPreviewEntryCardProps) {
   const titleId = useId();
   const evidenceTitleId = useId();
@@ -54,17 +56,24 @@ export function LogPreviewEntryCard({
               Mensaje recortado
             </span>
           ) : null}
+          {saved ? (
+            <span className="trace-logs-review__badge trace-logs-review__badge--success">
+              Guardada
+            </span>
+          ) : null}
         </div>
-        <label className="trace-logs-review__entry-select">
-          <input
-            type="checkbox"
-            checked={selected}
-            disabled={selectionDisabled}
-            onChange={(event) => onToggleSelected(entry.entry_id, event.target.checked)}
-            aria-label={`Adjuntar entrada ${entry.entry_id}`}
-          />
-          <span>Adjuntar</span>
-        </label>
+        {onToggleSelected ? (
+          <label className="trace-logs-review__entry-select">
+            <input
+              type="checkbox"
+              checked={selected}
+              disabled={selectionDisabled}
+              onChange={(event) => onToggleSelected(entry.entry_id, event.target.checked)}
+              aria-label={`Adjuntar entrada ${entry.entry_id}`}
+            />
+            <span>Adjuntar</span>
+          </label>
+        ) : null}
       </header>
 
       <p className="trace-logs-review__entry-message">{entry.message}</p>

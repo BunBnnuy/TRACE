@@ -60,6 +60,29 @@ export async function invoke(command, args) {
       return args.review;
     case "close_review_bundle":
       return null;
+    case "choose_log_sources":
+      if (typeof config.chooseLogSources === "function") {
+        return await config.chooseLogSources(args);
+      }
+      return config.logSourceSelection ? clone(config.logSourceSelection) : null;
+    case "preview_application_logs":
+      if (typeof config.previewLogs === "function") {
+        return await config.previewLogs(args);
+      }
+      throw { code: "preview_not_found" };
+    case "discard_application_log_preview":
+    case "discard_log_source_selection":
+      return null;
+    case "save_application_log_entries":
+      if (typeof config.saveLogs === "function") {
+        return await config.saveLogs(args);
+      }
+      throw { code: "saved_logs_write_failed" };
+    case "open_saved_application_logs":
+      if (typeof config.openSavedLogs === "function") {
+        return await config.openSavedLogs(args);
+      }
+      return config.savedLogs ? clone(config.savedLogs) : null;
     default:
       throw `Comando nativo no simulado en la prueba de UI: ${command}`;
   }

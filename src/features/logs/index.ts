@@ -8,16 +8,22 @@
  */
 
 export { LogPreviewReview } from "./LogPreviewReview";
+export { SavedLogEntries } from "./SavedLogEntries";
 export type {
   AttachLogEntriesHandler,
+  DiscardLogPreviewHandler,
+  DiscardLogSourcesHandler,
   LogPreviewQuery,
   LogPreviewReviewProps,
   LogSelectedEntries,
   LogSelectionChangeHandler,
   LogSourceSelection,
+  PreviewApplicationLogsResult,
   RequestLogPreviewHandler,
   RequestLogSourcesHandler,
+  SavedApplicationLogs,
 } from "./integration";
+export type { SavedLogEntriesProps } from "./SavedLogEntries";
 
 export {
   DEFAULT_MAX_BYTES_PER_FILE,
@@ -50,7 +56,9 @@ export {
   isLogLevel,
   isProximityWindowMs,
   parseLogPreview,
+  validateAppliedLogPolicy,
   validateLogPreview,
+  validateLogPreviewEntry,
 } from "./contract";
 export type {
   AppliedLogPolicy,
@@ -97,6 +105,7 @@ export {
   createLogPreviewQuery,
   createLogSelectionSnapshot,
   filterLogEntries,
+  isOpaqueLogId,
   logPreviewSignature,
   logSelectionSignature,
   parseProximityWindowMs,

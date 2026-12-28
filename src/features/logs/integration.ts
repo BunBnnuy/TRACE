@@ -7,7 +7,12 @@
  * `LogPreview` ya anonimizada y acotada por `trace-logs`.
  */
 
-import type { LogLevel, LogPreview, LogPreviewEntry } from "./contract";
+import type {
+  AppliedLogPolicy,
+  LogLevel,
+  LogPreview,
+  LogPreviewEntry,
+} from "./contract";
 
 /** Selección opaca devuelta por el anfitrión tras el selector nativo. */
 export interface LogSourceSelection {
@@ -40,6 +45,20 @@ export interface LogSelectedEntries {
   entries: LogPreviewEntry[];
 }
 
+/** Resultado de una vista previa con su identificador opaco en caché. */
+export interface PreviewApplicationLogsResult {
+  previewId: string;
+  preview: LogPreview;
+}
+
+/** Selección explícita reabierta o guardada en el archivo separado `logs.json`. */
+export interface SavedApplicationLogs {
+  savedVersion: "1";
+  sessionId: string;
+  policy: AppliedLogPolicy;
+  entries: LogPreviewEntry[];
+}
+
 /**
  * Solicita al anfitrión que abra el selector nativo. No recibe rutas.
  * Puede devolver la selección opaca o `null`/`undefined` si se cancela o si el
@@ -63,8 +82,19 @@ export type RequestLogPreviewHandler = (
 /** Notifica la selección explícita vigente (vacía al invalidarse). */
 export type LogSelectionChangeHandler = (selection: LogSelectedEntries) => void;
 
-/** Acción explícita de adjuntar la selección vigente mediante callback. */
-export type AttachLogEntriesHandler = (selection: LogSelectedEntries) => void | Promise<void>;
+/**
+ * Acción explícita de adjuntar o guardar la selección vigente mediante callback.
+ * Devolver `false` cancela la acción sin mostrar aviso de éxito.
+ */
+export type AttachLogEntriesHandler = (
+  selection: LogSelectedEntries,
+) => void | boolean | Promise<void | boolean>;
+
+/** Acción explícita de descartar la selección de fuentes y sus derivados. */
+export type DiscardLogSourcesHandler = () => void | boolean | Promise<void | boolean>;
+
+/** Acción explícita de descartar la vista previa vigente en el backend. */
+export type DiscardLogPreviewHandler = () => void | boolean | Promise<void | boolean>;
 
 export interface LogPreviewReviewProps {
   /** Identificador de la sesión TRACE activa. */
@@ -89,6 +119,19 @@ export interface LogPreviewReviewProps {
   onSelectionChange?: LogSelectionChangeHandler;
   /** Callback de la acción «Adjuntar selección»; solo se muestra si existe. */
   onAttachEntries?: AttachLogEntriesHandler;
+  /** Callback opcional para descartar la selección de fuentes vigente. */
+  onDiscardSources?: DiscardLogSourcesHandler;
+  /** Callback opcional para descartar la vista previa vigente en el backend. */
+  onDiscardPreview?: DiscardLogPreviewHandler;
+  /**
+   * Confirmación opcional antes de invalidar una selección explícita por
+   * cambiar filtros, fuentes, generar otra vista previa o descartar.
+   */
+  confirmDiscardSelection?: () => boolean;
+  /** Texto del botón de acción explícita; por defecto «Adjuntar selección». */
+  attachActionLabel?: string;
+  /** Texto de confirmación tras completar la acción explícita. */
+  attachSuccessMessage?: (entryCount: number) => string;
   /** Nivel mínimo inicial si no lo aporta una vista previa inicial. Por defecto `info`. */
   initialMinimumLevel?: LogLevel;
   /** Proximidad inicial en ms (1..2000) o `null` para modo exacto. */

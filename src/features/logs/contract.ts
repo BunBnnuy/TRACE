@@ -764,6 +764,16 @@ function parsePreviewSummary(value: unknown, path: string): PreviewSummary {
   return summary;
 }
 
+/** Valida estructuralmente una política de logs aplicada. */
+export function validateAppliedLogPolicy(value: unknown): AppliedLogPolicy {
+  return parseAppliedPolicy(value, "policy");
+}
+
+/** Valida estructuralmente una entrada de log ya saneada. */
+export function validateLogPreviewEntry(value: unknown): LogPreviewEntry {
+  return parseLogPreviewEntry(value, "entry");
+}
+
 /** Valida estructuralmente una vista previa ya decodificada. */
 export function validateLogPreview(value: unknown): LogPreview {
   const root = expectRecord(value, "");

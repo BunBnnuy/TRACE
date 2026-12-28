@@ -126,6 +126,23 @@ export function describeUncertainty(uncertainty: Uncertainty): string {
 }
 
 const PREVIEW_ERROR_MESSAGES: Record<string, string> = {
+  session_not_found:
+    "La sesión abierta ya no está disponible. Vuelve a abrir el paquete local.",
+  session_mismatch: "La operación de logs no corresponde a la sesión abierta.",
+  session_changed:
+    "La sesión original cambió desde que se abrió el paquete. Vuelve a abrirlo para continuar.",
+  session_invalid:
+    "La sesión abierta no permite obtener la ventana temporal y la evidencia para logs.",
+  session_task_failed: "La operación de logs se interrumpió de forma inesperada.",
+  selection_not_found:
+    "La selección de fuentes ya no está disponible; vuelve a elegir los archivos.",
+  preview_not_found:
+    "La vista previa ya no está vigente. Genera una nueva antes de continuar.",
+  invalid_entry_selection:
+    "La selección contiene una entrada que no pertenece a la vista previa vigente.",
+  duplicate_entry_selection: "La selección contiene entradas duplicadas.",
+  empty_entry_selection: "Selecciona explícitamente al menos una entrada para guardar.",
+  too_many_selected_entries: "La selección contiene más entradas que el máximo permitido.",
   no_sources: "No hay fuentes seleccionadas para generar la vista previa.",
   invalid_session_id: "El identificador de sesión no es válido para trace-logs.",
   invalid_session_window: "La ventana de la sesión no es válida para la vista previa.",
@@ -133,10 +150,29 @@ const PREVIEW_ERROR_MESSAGES: Record<string, string> = {
   too_many_sources: "Se seleccionaron más fuentes que el máximo admitido (64).",
   too_many_evidence_events:
     "La sesión contiene más eventos de evidencia que el máximo admitido (10 000).",
-  selection_not_found:
-    "La selección de fuentes ya no está disponible; vuelve a elegir los archivos.",
   must_be_positive: "La ventana de proximidad debe ser mayor que 0 ms.",
   exceeds_hard_maximum: "La ventana de proximidad no puede superar 2000 ms.",
+  saved_logs_invalid:
+    "El archivo logs.json no tiene un formato válido para reabrir entradas.",
+  saved_logs_session_mismatch:
+    "El archivo logs.json pertenece a otra sesión o a una versión distinta de la sesión.",
+  saved_logs_path_unsafe:
+    "El archivo logs.json no es un archivo regular seguro dentro del paquete local.",
+  saved_logs_too_large: "El archivo logs.json supera el límite de tamaño permitido.",
+  saved_logs_write_failed:
+    "No se pudo guardar logs.json de forma segura. El archivo anterior se conserva.",
+  log_dialog_unavailable: "No se pudo abrir el selector nativo de archivos de log.",
+  log_dialog_failed: "No se pudieron leer los archivos elegidos en el selector nativo.",
+  bridge_unavailable:
+    "Abre TRACE como aplicación de escritorio para revisar logs de aplicación.",
+  invalid_logs_request: "La petición de logs no cumple el contrato permitido.",
+  invalid_selection_response:
+    "El selector devolvió una selección no válida o con campos no permitidos.",
+  invalid_preview_response:
+    "La vista previa recibida del motor nativo no cumple el contrato de logs.",
+  invalid_saved_logs_response:
+    "Las entradas guardadas recibidas del motor nativo no cumplen el contrato de logs.",
+  logs_operation_failed: "No se pudo completar la operación de logs.",
 };
 
 /**

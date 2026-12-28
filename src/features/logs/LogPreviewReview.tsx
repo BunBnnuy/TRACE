@@ -92,6 +92,11 @@ export function LogPreviewReview({
   onRequestPreview,
   onSelectionChange,
   onAttachEntries,
+  onDiscardSources,
+  onDiscardPreview,
+  confirmDiscardSelection,
+  attachActionLabel = "Adjuntar selección",
+  attachSuccessMessage,
   initialMinimumLevel,
   initialProximityWindowMs,
   heading = DEFAULT_HEADING,
@@ -110,6 +115,8 @@ export function LogPreviewReview({
 
   const [requestingSources, setRequestingSources] = useState(false);
   const [requestingPreview, setRequestingPreview] = useState(false);
+  const [discardingSources, setDiscardingSources] = useState(false);
+  const [discardingPreview, setDiscardingPreview] = useState(false);
   const [attaching, setAttaching] = useState(false);
   const [sourceError, setSourceError] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
@@ -378,8 +385,14 @@ export function LogPreviewReview({
     setAttachNotice(null);
   }, [contextKey]);
 
+  function canInvalidateSelection(): boolean {
+    if (selectedEntries.length === 0) return true;
+    return confirmDiscardSelection ? confirmDiscardSelection() : true;
+  }
+
   async function handleRequestSources() {
-    if (!onRequestSources || requestingSources) return;
+    if (!onRequestSources || requestingSources || discardingSources) return;
+    if (!canInvalidateSelection()) return;
     const token = ++sourceRequestTokenRef.current;
     setRequestingSources(true);
     setSourceError(null);
@@ -410,9 +423,55 @@ export function LogPreviewReview({
     }
   }
 
+  async function handleDiscardSources() {
+    if (!onDiscardSources || discardingSources || requestingSources) return;
+    if (!canInvalidateSelection()) return;
+    setDiscardingSources(true);
+    setSourceError(null);
+    setPreviewError(null);
+    setAttachError(null);
+    setAttachNotice(null);
+    try {
+      const outcome = await onDiscardSources();
+      if (!mountedRef.current || outcome === false) return;
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setSourceError(
+        describeOperationError(error, "No se pudo descartar la selección de fuentes."),
+      );
+    } finally {
+      if (mountedRef.current) setDiscardingSources(false);
+    }
+  }
+
+  async function handleDiscardPreview() {
+    if (!onDiscardPreview || discardingPreview || requestingPreview) return;
+    if (!canInvalidateSelection()) return;
+    const token = ++previewRequestTokenRef.current;
+    setDiscardingPreview(true);
+    setPreviewError(null);
+    setAttachError(null);
+    setAttachNotice(null);
+    try {
+      const outcome = await onDiscardPreview();
+      if (!mountedRef.current || token !== previewRequestTokenRef.current) return;
+      if (outcome === false) return;
+    } catch (error) {
+      if (!mountedRef.current || token !== previewRequestTokenRef.current) return;
+      setPreviewError(
+        describeOperationError(error, "No se pudo descartar la vista previa."),
+      );
+    } finally {
+      if (mountedRef.current && token === previewRequestTokenRef.current) {
+        setDiscardingPreview(false);
+      }
+    }
+  }
+
   async function handlePreviewRequest(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (requestingPreview || !onRequestPreview) return;
+    if (!canInvalidateSelection()) return;
     if (!activeSourceSelection || activeSourceSelection.count <= 0) {
       setPreviewError(
         "Selecciona al menos un archivo de log antes de generar la vista previa.",
@@ -520,12 +579,15 @@ export function LogPreviewReview({
     setAttachError(null);
     setAttachNotice(null);
     try {
-      await onAttachEntries(snapshot);
+      const outcome = await onAttachEntries(snapshot);
       if (!mountedRef.current || token !== attachTokenRef.current) return;
+      if (outcome === false) return;
       setAttachNotice(
-        `Selección de ${snapshot.entryIds.length} ${
-          snapshot.entryIds.length === 1 ? "entrada enviada" : "entradas enviadas"
-        } para adjuntar.`,
+        attachSuccessMessage
+          ? attachSuccessMessage(snapshot.entryIds.length)
+          : `Selección de ${snapshot.entryIds.length} ${
+              snapshot.entryIds.length === 1 ? "entrada enviada" : "entradas enviadas"
+            } para adjuntar.`,
       );
     } catch (error) {
       if (!mountedRef.current || token !== attachTokenRef.current) return;
@@ -541,7 +603,8 @@ export function LogPreviewReview({
       ? "La selección de fuentes recibida no es válida o contiene campos no permitidos."
       : null);
   const selectedCount = selectedEntries.length;
-  const selectionDisabled = !canSelectEntries || attaching;
+  const selectionDisabled =
+    !canSelectEntries || attaching || discardingPreview || discardingSources;
   const appliedProximity = preview?.policy.proximity_window_ms;
   const rootClassName =
     className && className.trim().length > 0
@@ -611,7 +674,7 @@ export function LogPreviewReview({
             onClick={() => {
               void handleRequestSources();
             }}
-            disabled={!onRequestSources || requestingSources}
+            disabled={!onRequestSources || requestingSources || discardingSources}
             aria-busy={requestingSources}
           >
             <IconFolder size={15} />
@@ -623,6 +686,19 @@ export function LogPreviewReview({
                   : "Elegir archivos de log"}
             </span>
           </button>
+          {activeSourceSelection && onDiscardSources ? (
+            <button
+              type="button"
+              className="trace-logs-review__btn trace-logs-review__btn--outline trace-logs-review__btn--compact"
+              onClick={() => {
+                void handleDiscardSources();
+              }}
+              disabled={requestingSources || discardingSources}
+              aria-busy={discardingSources}
+            >
+              <span>{discardingSources ? "Descartando…" : "Descartar fuentes"}</span>
+            </button>
+          ) : null}
           <div className="trace-logs-review__source-status" role="status" aria-live="polite">
             {activeSourceSelection ? (
               <>
@@ -664,7 +740,11 @@ export function LogPreviewReview({
               className="trace-logs-review__select"
               value={minimumLevel}
               onChange={(event) => {
-                if (isLogLevel(event.target.value)) setMinimumLevel(event.target.value);
+                if (!isLogLevel(event.target.value) || event.target.value === minimumLevel) {
+                  return;
+                }
+                if (!canInvalidateSelection()) return;
+                setMinimumLevel(event.target.value);
               }}
             >
               {LOG_LEVELS.map((level) => (
@@ -688,7 +768,11 @@ export function LogPreviewReview({
                 id={proximityToggleId}
                 type="checkbox"
                 checked={proximityEnabled}
-                onChange={(event) => setProximityEnabled(event.target.checked)}
+                onChange={(event) => {
+                  if (event.target.checked === proximityEnabled) return;
+                  if (!canInvalidateSelection()) return;
+                  setProximityEnabled(event.target.checked);
+                }}
               />
               <span>Activar ventana de proximidad</span>
             </label>
@@ -709,7 +793,11 @@ export function LogPreviewReview({
                 step={1}
                 value={proximityInput}
                 disabled={!proximityEnabled}
-                onChange={(event) => setProximityInput(event.target.value)}
+                onChange={(event) => {
+                  if (event.target.value === proximityInput) return;
+                  if (proximityEnabled && !canInvalidateSelection()) return;
+                  setProximityInput(event.target.value);
+                }}
                 aria-invalid={proximityEnabled && !proximityParse.ok}
                 aria-describedby={
                   proximityEnabled && !proximityParse.ok
@@ -757,6 +845,19 @@ export function LogPreviewReview({
               <span>{preview ? "Regenerar vista previa" : "Generar vista previa"}</span>
             )}
           </button>
+          {preview && onDiscardPreview ? (
+            <button
+              type="button"
+              className="trace-logs-review__btn trace-logs-review__btn--outline trace-logs-review__btn--compact"
+              onClick={() => {
+                void handleDiscardPreview();
+              }}
+              disabled={requestingPreview || discardingPreview}
+              aria-busy={discardingPreview}
+            >
+              <span>{discardingPreview ? "Descartando…" : "Descartar vista previa"}</span>
+            </button>
+          ) : null}
           <p id={previewHelpId} className="trace-logs-review__field-help">
             {previewHelpText}
           </p>
@@ -959,7 +1060,11 @@ export function LogPreviewReview({
                   id={sourceFilterId}
                   className="trace-logs-review__select"
                   value={effectiveSourceFilter}
-                  onChange={(event) => setSourceFilter(event.target.value)}
+                  onChange={(event) => {
+                    if (event.target.value === effectiveSourceFilter) return;
+                    if (!canInvalidateSelection()) return;
+                    setSourceFilter(event.target.value);
+                  }}
                 >
                   <option value="all">Todas las fuentes ({preview.entries.length})</option>
                   {sourceOptions.map((option) => (
@@ -978,7 +1083,11 @@ export function LogPreviewReview({
                   className="trace-logs-review__input"
                   type="search"
                   value={eventQuery}
-                  onChange={(event) => setEventQuery(event.target.value)}
+                  onChange={(event) => {
+                    if (event.target.value === eventQuery) return;
+                    if (!canInvalidateSelection()) return;
+                    setEventQuery(event.target.value);
+                  }}
                   placeholder="ID, mensaje, nivel o evidencia"
                   aria-describedby={viewFilterHelpId}
                 />
@@ -1019,12 +1128,22 @@ export function LogPreviewReview({
                     onClick={() => {
                       void handleAttachEntries();
                     }}
-                    disabled={selectedCount === 0 || !canSelectEntries || attaching}
+                    disabled={
+                      selectedCount === 0 ||
+                      !canSelectEntries ||
+                      attaching ||
+                      discardingPreview ||
+                      discardingSources
+                    }
                     aria-busy={attaching}
                   >
                     <IconAttach size={14} />
                     <span>
-                      {attaching ? "Adjuntando…" : `Adjuntar selección (${selectedCount})`}
+                      {attaching
+                        ? attachActionLabel === "Adjuntar selección"
+                          ? "Adjuntando…"
+                          : "Guardando…"
+                        : `${attachActionLabel} (${selectedCount})`}
                     </span>
                   </button>
                 ) : null}

@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import {
   SessionReview,
   type PersistReviewHandler,
@@ -6,6 +7,7 @@ import {
 } from "../features/review";
 import type { OpenedReviewBundle } from "../lib/review";
 import { IconAlert, IconCheck, IconFolder, IconRefresh, IconShield } from "./Icons";
+import { LogReviewPanel } from "./LogReviewPanel";
 
 interface ReviewPageProps {
   bundle: OpenedReviewBundle | null;
@@ -28,6 +30,18 @@ export function ReviewPage({
   loadScreenshot,
   onPersistReview,
 }: ReviewPageProps) {
+  const [sessionDirty, setSessionDirty] = useState(false);
+  const [logsDirty, setLogsDirty] = useState(false);
+
+  useEffect(() => {
+    setSessionDirty(false);
+    setLogsDirty(false);
+  }, [bundle?.token]);
+
+  useEffect(() => {
+    onDirtyChange(sessionDirty || logsDirty);
+  }, [logsDirty, onDirtyChange, sessionDirty]);
+
   return (
     <main className="content review-page">
       <section className="hero review-page__hero" aria-labelledby="review-page-title">
@@ -104,15 +118,23 @@ export function ReviewPage({
       </section>
 
       {bundle ? (
-        <SessionReview
-          key={bundle.token}
-          session={bundle.session}
-          initialReview={savedReview}
-          loadScreenshot={loadScreenshot}
-          onPersistReview={onPersistReview}
-          onDirtyChange={onDirtyChange}
-          heading="Revisión de sesión"
-        />
+        <>
+          <SessionReview
+            key={bundle.token}
+            session={bundle.session}
+            initialReview={savedReview}
+            loadScreenshot={loadScreenshot}
+            onPersistReview={onPersistReview}
+            onDirtyChange={setSessionDirty}
+            heading="Revisión de sesión"
+          />
+          <LogReviewPanel
+            key={`logs-${bundle.token}`}
+            token={bundle.token}
+            sessionId={bundle.sessionId}
+            onDirtyChange={setLogsDirty}
+          />
+        </>
       ) : (
         <section className="review-feature-grid" aria-label="Capacidades de la revisión local">
           <article className="card review-feature">

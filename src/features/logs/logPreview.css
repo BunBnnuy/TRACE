@@ -1082,6 +1082,30 @@
   border-color: var(--tl-brand-line);
 }
 
+/* Selección persistida en logs.json --------------------------------------- */
+
+.trace-logs-review__saved-shell {
+  gap: 0;
+}
+
+.trace-logs-review__saved {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.trace-logs-review__saved-actions,
+.trace-logs-review__saved-policy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
+
+.trace-logs-review__saved-entries {
+  margin-top: 2px;
+}
+
 /* Diagnóstico: fuentes, omisiones e incertidumbres ------------------------ */
 
 .trace-logs-review__diagnostics {
