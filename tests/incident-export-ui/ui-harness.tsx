@@ -1,0 +1,1844 @@
+import { createRoot, type Root } from "react-dom/client";
+import {
+  AGENT_INSTRUCTIONS_FILE,
+  BUG_REPORT_FILE,
+  INCIDENT_ERROR_CODES,
+  INCIDENT_ERROR_MESSAGES,
+  INCIDENT_FIXED_DOCUMENTS,
+  MANIFEST_FILE,
+  MANIFEST_SCHEMA,
+  MANIFEST_VERSION,
+  MAX_DECODED_PNG_BYTES,
+  MAX_REVIEW_JSON_BYTES,
+  MAX_REVIEW_MARKERS,
+  MAX_SCREENSHOT_BYTES,
+  MAX_SELECTED_SCREENSHOTS,
+  MAX_SESSION_JSON_BYTES,
+  MAX_TOTAL_SCREENSHOT_BYTES,
+  PACKAGE_SCHEMA,
+  REPRODUCTION_FILE,
+  REVIEW_BUG_NOTE_MAX_CHARS,
+  REVIEW_VERSION,
+  STEPS_FILE,
+  STEPS_SCHEMA,
+  STEPS_SCHEMA_VERSION,
+  IncidentContractError,
+  IncidentExport,
+  IncidentExportHostError,
+  describeIncidentExportError,
+  extractIncidentErrorCode,
+  normalizeIncidentReview,
+  orderedSelectedScreenshotIds,
+  summarizeIncidentReview,
+  validateIncidentDestination,
+  validateIncidentExportResult,
+} from "../../src/features/incident-export";
+import type {
+  ChooseIncidentDestinationHandler,
+  ExportIncidentHandler,
+  IncidentDestinationSelection,
+  IncidentErrorCode,
+  IncidentExportProps,
+  IncidentExportResult,
+  IncidentExportSubmission,
+  IncidentThumbnailLoader,
+} from "../../src/features/incident-export";
+import {
+  validateInteractionSession,
+  type InteractionSessionV02,
+  type ReviewableSession,
+} from "../../src/features/review/contract";
+import type { SessionReviewDraft } from "../../src/features/review/reviewDraft";
+import {
+  SHA_D,
+  SHA_E,
+  SYNTHETIC_SESSION_ID,
+  ZIP_SHA,
+  createSyntheticReview,
+  createThumbnailSession,
+  createV02Session,
+  createV03Session,
+  createSessionWithShots,
+  makeIncidentExportResult,
+} from "./fixtures";
+
+const results: {
+  passed: number;
+  failed: number;
+  errors: string[];
+  completed: string[];
+} = {
+  passed: 0,
+  failed: 0,
+  errors: [],
+  completed: [],
+};
+
+function assert(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message);
+}
+
+function tick(ms = 0): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function cleanText(value: string | null | undefined): string {
+  return (value ?? "").replace(/\s+/g, " ").trim();
+}
+
+function scopeText(scope: ParentNode): string {
+  return cleanText(scope.textContent);
+}
+
+function query<T extends Element>(scope: ParentNode, selector: string): T | null {
+  return scope.querySelector<T>(selector);
+}
+
+function queryAll<T extends Element>(scope: ParentNode, selector: string): T[] {
+  return Array.from(scope.querySelectorAll<T>(selector));
+}
+
+function requireElement<T extends Element>(
+  scope: ParentNode,
+  selector: string,
+  message?: string,
+): T {
+  const element = query<T>(scope, selector);
+  assert(element, message ?? `Elemento requerido: ${selector}`);
+  return element;
+}
+
+async function waitFor<T>(
+  predicate: () => T | null | undefined | false,
+  message: string,
+  timeoutMs = 5000,
+): Promise<T> {
+  const started = Date.now();
+  for (;;) {
+    const value = predicate();
+    if (value) return value;
+    if (Date.now() - started > timeoutMs) {
+      const visible = cleanText(
+        document.querySelector(".trace-incident-export")?.textContent ??
+          document.body.textContent ??
+          "",
+      ).slice(0, 460);
+      throw new Error(
+        `Tiempo de espera agotado: ${message}. Visible: ${visible}`,
+      );
+    }
+    await tick(15);
+  }
+}
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makePngDataUrl(): string {
+  const canvas = document.createElement("canvas");
+  canvas.width = 2;
+  canvas.height = 2;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Canvas 2D no disponible en la prueba");
+  context.fillStyle = "#2c5be8";
+  context.fillRect(0, 0, 2, 2);
+  return canvas.toDataURL("image/png");
+}
+
+const PNG_DATA_URL = makePngDataUrl();
+
+interface MountedView {
+  container: HTMLElement;
+  render: (props: IncidentExportProps) => Promise<void>;
+  unmount: () => Promise<void>;
+}
+
+async function mountIncidentExport(props: IncidentExportProps): Promise<MountedView> {
+  const host = requireElement<HTMLElement>(document, "#root", "Contenedor raíz");
+  const container = document.createElement("div");
+  host.appendChild(container);
+  const root: Root = createRoot(container);
+  root.render(<IncidentExport {...props} />);
+  await tick(25);
+  return {
+    container,
+    render: async (nextProps) => {
+      root.render(<IncidentExport {...nextProps} />);
+      await tick(25);
+    },
+    unmount: async () => {
+      root.unmount();
+      await tick(25);
+      container.remove();
+    },
+  };
+}
+
+function checkboxFor(container: ParentNode, id: string): HTMLInputElement {
+  return requireElement<HTMLInputElement>(
+    container,
+    `li[data-screenshot-id="${id}"] input[type="checkbox"]`,
+    `Checkbox de la captura ${id}`,
+  );
+}
+
+async function setShotChecked(
+  container: ParentNode,
+  id: string,
+  checked: boolean,
+): Promise<void> {
+  const input = checkboxFor(container, id);
+  if (input.checked !== checked) {
+    input.click();
+    await tick(20);
+  }
+  await waitFor(
+    () => checkboxFor(container, id).checked === checked,
+    `estado ${checked} de la captura ${id}`,
+  );
+}
+
+function selectionCount(container: ParentNode): string {
+  return cleanText(
+    query<HTMLElement>(container, ".trace-incident-export__selection-count")?.textContent,
+  );
+}
+
+function destinationButton(container: ParentNode): HTMLButtonElement {
+  return requireElement<HTMLButtonElement>(
+    container,
+    ".trace-incident-export__destination-row .trace-incident-export__btn",
+  );
+}
+
+function destinationStatus(container: ParentNode): HTMLElement {
+  return requireElement<HTMLElement>(
+    container,
+    ".trace-incident-export__destination-status",
+  );
+}
+
+function exportButton(container: ParentNode): HTMLButtonElement {
+  return requireElement<HTMLButtonElement>(
+    container,
+    ".trace-incident-export__export-actions .trace-incident-export__btn--primary",
+  );
+}
+
+function successNotice(container: ParentNode): HTMLElement | null {
+  return query<HTMLElement>(container, '[data-export-status="success"]');
+}
+
+function exportErrorNotice(container: ParentNode): HTMLElement | null {
+  return query<HTMLElement>(container, '[data-export-status="error"]');
+}
+
+function destinationErrorNotice(container: ParentNode): HTMLElement | null {
+  return query<HTMLElement>(container, '[data-destination-error="true"]');
+}
+
+function definitionMap(list: Element): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const dt of queryAll<HTMLElement>(list, "dt")) {
+    const dd = dt.nextElementSibling;
+    result[cleanText(dt.textContent)] = cleanText(dd?.textContent);
+  }
+  return result;
+}
+
+function expectThrows(fn: () => unknown, expectedField?: string): IncidentContractError {
+  let thrown: unknown = null;
+  try {
+    fn();
+  } catch (error) {
+    thrown = error;
+  }
+  assert(thrown instanceof IncidentContractError, "Debe lanzar IncidentContractError");
+  if (expectedField) {
+    assert(
+      thrown.message.includes(expectedField),
+      `El error de contrato debe mencionar «${expectedField}»: ${thrown.message}`,
+    );
+  }
+  return thrown;
+}
+
+function clone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function listLength(list: readonly unknown[]): number {
+  return list.length;
+}
+
+function makeBaseCallbacks(session: ReviewableSession) {
+  const chooseCalls: unknown[][] = [];
+  const exportCalls: IncidentExportSubmission[] = [];
+  const loaderCalls: unknown[][] = [];
+  const loader = ((...args: unknown[]) => {
+    loaderCalls.push(args);
+    return { url: PNG_DATA_URL };
+  }) as IncidentThumbnailLoader;
+  const onChooseDestination = ((...args: unknown[]) => {
+    chooseCalls.push(args);
+    return { destinationId: "destino-base", displayName: "Destino base" };
+  }) as ChooseIncidentDestinationHandler;
+  const onExportIncident: ExportIncidentHandler = (submission) => {
+    exportCalls.push(clone(submission));
+    return makeIncidentExportResult(session, submission.request.selected_screenshots);
+  };
+  return {
+    chooseCalls,
+    exportCalls,
+    loaderCalls,
+    loader,
+    onChooseDestination,
+    onExportIncident,
+  };
+}
+
+async function testInitialSummaryAndWarning(): Promise<void> {
+  const session = createV02Session();
+  const review = createSyntheticReview(session.session_id);
+  const callbacks = makeBaseCallbacks(session);
+  const mounted = await mountIncidentExport({
+    session,
+    review,
+    loadScreenshotThumbnail: callbacks.loader,
+    onChooseDestination: callbacks.onChooseDestination,
+    onExportIncident: callbacks.onExportIncident,
+  });
+  try {
+    const root = requireElement<HTMLElement>(mounted.container, ".trace-incident-export");
+    assert(
+      root.getAttribute("data-session-id") === session.session_id,
+      "La raíz debe identificar la sesión",
+    );
+    const heading = requireElement<HTMLElement>(mounted.container, "h2");
+    assert(
+      cleanText(heading.textContent) === "Exportar incidente",
+      "Título por defecto en español",
+    );
+    const labelledBy = root.getAttribute("aria-labelledby");
+    assert(labelledBy && document.getElementById(labelledBy) === heading, "aria-labelledby raíz");
+    for (const section of queryAll<HTMLElement>(
+      mounted.container,
+      "section[aria-labelledby]",
+    )) {
+      const id = section.getAttribute("aria-labelledby");
+      assert(id && document.getElementById(id), `aria-labelledby válido: ${id}`);
+    }
+    assert(scopeText(root).includes("TRACE · Exportación de incidente"), "Eyebrow visible");
+    const chips = queryAll<HTMLElement>(mounted.container, ".trace-incident-export__chip").map(
+      (chip) => scopeText(chip),
+    );
+    assert(chips.some((chip) => chip.includes(session.session_id)), "Chip de sesión");
+    assert(chips.some((chip) => chip.includes("Contrato v0.2")), "Chip de contrato");
+    assert(chips.some((chip) => chip === "Revisión guardada"), "Chip de revisión");
+
+    const checkboxes = queryAll<HTMLInputElement>(
+      mounted.container,
+      'li[data-screenshot-id] input[type="checkbox"]',
+    );
+    assert(checkboxes.length === 3, "Debe haber tres checkboxes de captura");
+    assert(checkboxes.every((checkbox) => !checkbox.checked), "Ninguna captura marcada por defecto");
+    for (const screenshot of session.screenshots) {
+      const checkbox = checkboxFor(mounted.container, screenshot.id);
+      const label = checkbox.closest("label");
+      assert(
+        label &&
+          cleanText(label.textContent).includes(`Incluir captura ${screenshot.id}`),
+        `Etiqueta accesible para ${screenshot.id}`,
+      );
+    }
+    assert(
+      selectionCount(mounted.container) === "Ninguna captura seleccionada",
+      "Contador de selección vacío inicial",
+    );
+
+    const pageText = scopeText(mounted.container);
+    const docFiles = queryAll<HTMLElement>(
+      mounted.container,
+      ".trace-incident-export__doc-list code",
+    ).map((code) => cleanText(code.textContent));
+    assert(
+      JSON.stringify(docFiles) ===
+        JSON.stringify([
+          BUG_REPORT_FILE,
+          REPRODUCTION_FILE,
+          AGENT_INSTRUCTIONS_FILE,
+          STEPS_FILE,
+          MANIFEST_FILE,
+        ]),
+      "Resumen de documentos fijos en orden",
+    );
+    assert(
+      pageText.includes(`trace-incident-${session.session_id}/`),
+      "Nombre de carpeta del paquete",
+    );
+    assert(
+      pageText.includes(`trace-incident-${session.session_id}.zip`),
+      "Nombre del ZIP",
+    );
+    assert(pageText.includes("No declara compatibilidad con JUMP"), "Sin promesa de JUMP");
+    assert(
+      pageText.includes("No se leen ni copian logs ni capturas no seleccionadas"),
+      "Sin logs ni capturas no seleccionadas",
+    );
+    assert(pageText.includes("El paquete no incluye logs"), "Aviso explícito sobre logs");
+
+    const warning = requireElement<HTMLElement>(
+      mounted.container,
+      ".trace-incident-export__warning",
+    );
+    assert(warning.getAttribute("role") === "note", "Advertencia con rol note");
+    const warningText = scopeText(warning);
+    for (const expected of [
+      "Advertencia sobre metadatos y texto",
+      "Metadatos en PNG",
+      "bytes originales",
+      "Texto libre",
+      "redacción automática es heurística",
+      "no firman ni autentican",
+    ]) {
+      assert(warningText.includes(expected), `Advertencia debe incluir «${expected}»`);
+    }
+
+    const reviewGrid = definitionMap(
+      requireElement(mounted.container, ".trace-incident-export__review-grid"),
+    );
+    assert(reviewGrid["Resultado esperado"] === "Incluido", "Esperado incluido");
+    assert(reviewGrid["Resultado observado"] === "Incluido", "Observado incluido");
+    assert(reviewGrid["Marcas de bug"] === "2", "Dos marcas de bug");
+    assert(reviewGrid["Notas de bug"] === "1", "Una nota de bug");
+
+    assert(
+      scopeText(destinationStatus(mounted.container)).includes(
+        "Ningún destino elegido todavía.",
+      ),
+      "Estado inicial sin destino",
+    );
+    assert(exportButton(mounted.container).disabled, "Exportar deshabilitado sin destino");
+    assert(!destinationButton(mounted.container).disabled, "Selector de destino disponible");
+    assert(callbacks.chooseCalls.length === 0, "No se abre el selector automáticamente");
+    assert(callbacks.exportCalls.length === 0, "No se exporta automáticamente");
+
+    await waitFor(() => callbacks.loaderCalls.length === 3, "Tres miniaturas solicitadas");
+    assert(
+      callbacks.loaderCalls.every(
+        (args) => args.length === 1 && typeof args[0] === "string",
+      ),
+      "El loader de miniaturas recibe solo el ID",
+    );
+    const loadedIds = callbacks.loaderCalls.map((args) => args[0] as string).sort();
+    assert(
+      JSON.stringify(loadedIds) === JSON.stringify(["cap-a", "cap-b", "cap-c"]),
+      "Solo se piden IDs del catálogo",
+    );
+    assert(
+      !callbacks.loaderCalls
+        .flat()
+        .some(
+          (arg) =>
+            typeof arg === "string" && (arg.includes("capturas/") || arg.includes(".png")),
+        ),
+      "El loader nunca recibe rutas",
+    );
+    await waitFor(
+      () => queryAll(mounted.container, ".trace-incident-export__thumb-img").length === 3,
+      "Tres miniaturas visibles",
+    );
+    const imageA = requireElement<HTMLImageElement>(
+      mounted.container,
+      'li[data-screenshot-id="cap-a"] img',
+    );
+    assert(imageA.getAttribute("src") === PNG_DATA_URL, "Miniatura con URL del loader");
+    assert(imageA.alt === "Captura A sintética", "Alt desde la leyenda del catálogo");
+    assert(
+      !pageText.includes("notas o cambios de revisión pendientes"),
+      "Sin aviso de notas pendientes cuando no aplica",
+    );
+  } finally {
+    await mounted.unmount();
+  }
+}
+
+async function testSecureThumbnails(): Promise<void> {
+  const session = createThumbnailSession();
+  const calls: unknown[][] = [];
+  const attempts: Record<string, number> = {};
+  const loader = ((...args: unknown[]) => {
+    calls.push(args);
+    const id = args[0] as string;
+    attempts[id] = (attempts[id] ?? 0) + 1;
+    if (id === "cap-a") return { url: PNG_DATA_URL, alt: "Miniatura A" };
+    if (id === "cap-b") return null;
+    if (id === "cap-c") {
+      if (attempts[id] === 1) throw new Error("fallo sintético de miniatura");
+      return { url: PNG_DATA_URL };
+    }
+    if (id === "cap-d") return { url: "   " };
+    return null;
+  }) as IncidentThumbnailLoader;
+  const onChooseDestination: ChooseIncidentDestinationHandler = () => null;
+  const onExportIncident: ExportIncidentHandler = () => {
+    throw new Error("La exportación no debe invocarse en esta prueba");
+  };
+
+  const mounted = await mountIncidentExport({
+    session,
+    loadScreenshotThumbnail: loader,
+    onChooseDestination,
+    onExportIncident,
+  });
+  try {
+    const shot = (id: string): HTMLElement =>
+      requireElement<HTMLElement>(mounted.container, `li[data-screenshot-id="${id}"]`);
+    const capA = shot("cap-a");
+    const capB = shot("cap-b");
+    const capC = shot("cap-c");
+    const capD = shot("cap-d");
+
+    await waitFor(() => query<HTMLImageElement>(capA, "img"), "Miniatura cap-a");
+    const imgA = requireElement<HTMLImageElement>(capA, "img");
+    assert(imgA.getAttribute("src") === PNG_DATA_URL, "URL de cap-a");
+    assert(imgA.alt === "Miniatura A", "Alt opcional del loader");
+
+    await waitFor(
+      () =>
+        requireElement(capB, ".trace-incident-export__thumb-well").getAttribute(
+          "data-thumb-state",
+        ) === "missing",
+      "Miniatura cap-b ausente",
+    );
+    assert(scopeText(capB).includes("Captura no disponible"), "Texto de captura no disponible");
+
+    await waitFor(
+      () =>
+        requireElement(capC, ".trace-incident-export__thumb-well").getAttribute(
+          "data-thumb-state",
+        ) === "error",
+      "Error inicial de cap-c",
+    );
+    assert(
+      scopeText(capC).includes("No se pudo cargar la miniatura"),
+      "Texto de error de miniatura",
+    );
+    const retryC = requireElement<HTMLButtonElement>(capC, "button");
+    assert(cleanText(retryC.textContent) === "Reintentar", "Botón Reintentar");
+    assert(
+      (retryC.getAttribute("aria-label") ?? "").includes("cap-c"),
+      "Nombre accesible de reintento con ID",
+    );
+    retryC.click();
+    await tick(25);
+    await waitFor(() => query<HTMLImageElement>(capC, "img"), "cap-c recuperada");
+    assert(attempts["cap-c"] === 2, "Reintento vuelve a pedir la miniatura");
+
+    await waitFor(
+      () =>
+        requireElement(capD, ".trace-incident-export__thumb-well").getAttribute(
+          "data-thumb-state",
+        ) === "error",
+      "URL vacía de cap-d tratada como error",
+    );
+    assert(
+      calls.every((args) => args.length === 1 && typeof args[0] === "string"),
+      "Llamadas de miniatura solo con un ID",
+    );
+    const allowedIds = new Set(["cap-a", "cap-b", "cap-c", "cap-d"]);
+    assert(
+      calls.every((args) => allowedIds.has(args[0] as string)),
+      "Llamadas de miniatura solo con IDs del catálogo",
+    );
+    assert(
+      !calls.flat().some((arg) => typeof arg === "string" && arg.includes("capturas/")),
+      "Sin rutas en las llamadas de miniatura",
+    );
+
+    imgA.dispatchEvent(new Event("error", { bubbles: true }));
+    await tick(25);
+    await waitFor(
+      () =>
+        requireElement(capA, ".trace-incident-export__thumb-well").getAttribute(
+          "data-thumb-state",
+        ) === "error",
+      "Error de carga de imagen cap-a",
+    );
+    const retryA = requireElement<HTMLButtonElement>(capA, "button");
+    retryA.click();
+    await tick(25);
+    await waitFor(() => query<HTMLImageElement>(capA, "img"), "cap-a recuperada tras error");
+    assert(attempts["cap-a"] === 2, "Reintento tras onError");
+  } finally {
+    await mounted.unmount();
+  }
+
+  const mountedNoLoader = await mountIncidentExport({
+    session,
+    onChooseDestination: () => null,
+    onExportIncident: () => makeIncidentExportResult(session, []),
+  });
+  try {
+    await waitFor(
+      () =>
+        queryAll(
+          mountedNoLoader.container,
+          'li[data-screenshot-id] .trace-incident-export__thumb-well[data-thumb-state="unconfigured"]',
+        ).length === 4,
+      "Cuatro marcadores sin loader",
+    );
+    assert(
+      queryAll(mountedNoLoader.container, ".trace-incident-export__shot img").length === 0,
+      "Sin loader no se inventan imágenes",
+    );
+    assert(
+      queryAll(mountedNoLoader.container, "li[data-screenshot-id]").every((item) =>
+        scopeText(item).includes("Sin vista previa"),
+      ),
+      "Marcador Sin vista previa en todas las capturas",
+    );
+  } finally {
+    await mountedNoLoader.unmount();
+  }
+}
+
+async function testSelectionDestinationAndExport(): Promise<void> {
+  const session = createV02Session();
+  const review = createSyntheticReview(session.session_id);
+  const chooser = deferred<IncidentDestinationSelection>();
+  const chooseCalls: unknown[][] = [];
+  const exportCalls: IncidentExportSubmission[] = [];
+  const exportDeferreds: Deferred<IncidentExportResult>[] = [];
+  const loaderCalls: unknown[][] = [];
+  const loader = ((...args: unknown[]) => {
+    loaderCalls.push(args);
+    return { url: PNG_DATA_URL };
+  }) as IncidentThumbnailLoader;
+  const onChooseDestination = ((...args: unknown[]) => {
+    chooseCalls.push(args);
+    return chooser.promise;
+  }) as ChooseIncidentDestinationHandler;
+  const onExportIncident: ExportIncidentHandler = (submission) => {
+    exportCalls.push(clone(submission));
+    const pending = deferred<IncidentExportResult>();
+    exportDeferreds.push(pending);
+    return pending.promise;
+  };
+
+  const mounted = await mountIncidentExport({
+    session,
+    review,
+    loadScreenshotThumbnail: loader,
+    onChooseDestination,
+    onExportIncident,
+  });
+  try {
+    await waitFor(() => loaderCalls.length === 3, "Miniaturas cargadas");
+    await setShotChecked(mounted.container, "cap-a", true);
+    assert(
+      selectionCount(mounted.container) === "1 captura seleccionada de 3",
+      "Una captura seleccionada",
+    );
+    await setShotChecked(mounted.container, "cap-b", true);
+    assert(
+      selectionCount(mounted.container) === "2 capturas seleccionadas de 3",
+      "Dos capturas seleccionadas",
+    );
+    await setShotChecked(mounted.container, "cap-c", true);
+    assert(
+      selectionCount(mounted.container) === "3 capturas seleccionadas de 3",
+      "Tres capturas seleccionadas",
+    );
+    await setShotChecked(mounted.container, "cap-c", false);
+    assert(
+      selectionCount(mounted.container) === "2 capturas seleccionadas de 3",
+      "Vuelta a dos capturas seleccionadas",
+    );
+    assert(
+      queryAll(mounted.container, ".trace-incident-export__shot--selected").length === 2,
+      "Dos tarjetas marcadas visualmente",
+    );
+
+    const destButton = destinationButton(mounted.container);
+    destButton.click();
+    await tick(15);
+    await waitFor(
+      () =>
+        destButton.disabled &&
+        destButton.getAttribute("aria-busy") === "true" &&
+        cleanText(destButton.textContent) === "Abriendo selector…",
+      "Estado ocupado del selector nativo",
+    );
+    assert(chooseCalls.length === 1 && chooseCalls[0].length === 0, "Selector sin argumentos");
+    assert(exportButton(mounted.container).disabled, "No se exporta mientras se elige destino");
+
+    chooser.resolve({ destinationId: "destino-opaco-7", displayName: "Salida sintética" });
+    await tick(20);
+    await waitFor(
+      () =>
+        destinationStatus(mounted.container).getAttribute("data-destination-selected") ===
+        "true",
+      "Destino seleccionado",
+    );
+    const statusText = scopeText(destinationStatus(mounted.container));
+    assert(statusText.includes("Salida sintética"), "Nombre visible del destino");
+    assert(statusText.includes("selección opaca sin rutas"), "Marca de selección opaca");
+    assert(!scopeText(mounted.container).includes("destino-opaco-7"), "No se muestra el ID opaco");
+    const exportBtn = exportButton(mounted.container);
+    assert(!exportBtn.disabled, "Exportar habilitado con destino");
+
+    exportBtn.click();
+    await waitFor(() => exportCalls.length === 1, "Callback de exportación invocado");
+    await waitFor(
+      () =>
+        exportButton(mounted.container).disabled &&
+        exportButton(mounted.container).getAttribute("aria-busy") === "true" &&
+        cleanText(exportButton(mounted.container).textContent) === "Exportando incidente…",
+      "Estado ocupado de exportación",
+    );
+    assert(
+      queryAll<HTMLInputElement>(
+        mounted.container,
+        'li[data-screenshot-id] input[type="checkbox"]',
+      ).every((checkbox) => checkbox.disabled),
+      "Checkboxes bloqueados durante la exportación",
+    );
+    assert(destinationButton(mounted.container).disabled, "Destino bloqueado durante la exportación");
+
+    const submission = exportCalls[0];
+    assert(
+      JSON.stringify(Object.keys(submission).sort()) ===
+        JSON.stringify(["destinationId", "request", "review", "sessionId"]),
+      "Forma tipada de la petición de exportación",
+    );
+    assert(submission.sessionId === session.session_id, "sessionId en la petición");
+    assert(submission.destinationId === "destino-opaco-7", "destinationId opaco en la petición");
+    assert(
+      JSON.stringify(Object.keys(submission.request)) ===
+        JSON.stringify(["selected_screenshots"]),
+      "Solicitud equivalente a IncidentExportRequest",
+    );
+    assert(
+      JSON.stringify(submission.request.selected_screenshots) ===
+        JSON.stringify(["cap-b", "cap-a"]),
+      "Selección explícita en orden del catálogo",
+    );
+    assert(
+      !JSON.stringify(submission).includes("capturas/") &&
+        !JSON.stringify(submission).includes("C:\\"),
+      "La petición no contiene rutas",
+    );
+    const expectedReview: SessionReviewDraft = {
+      sessionId: session.session_id,
+      expected: "Esperado sintético\nsegunda línea",
+      observed: "Observado sintético",
+      bugMarkers: [
+        { eventIndex: 1, atMs: 0, note: "nota sintética" },
+        { eventIndex: 3, atMs: 100, note: "" },
+      ],
+    };
+    assert(
+      JSON.stringify(submission.review) === JSON.stringify(expectedReview),
+      "Revisión normalizada y ordenada en la petición",
+    );
+
+    exportDeferreds[0].resolve(makeIncidentExportResult(session, ["cap-b", "cap-a"]));
+    await tick(20);
+    const success = await waitFor(
+      () => successNotice(mounted.container),
+      "Estado de éxito de exportación",
+    );
+    assert(success.getAttribute("role") === "status", "Éxito con rol status");
+    const successText = scopeText(success);
+    assert(successText.includes("Incidente exportado"), "Título de éxito");
+    assert(
+      successText.includes(`trace-incident-${session.session_id}`),
+      "Nombre de carpeta en el éxito",
+    );
+    assert(
+      successText.includes(`trace-incident-${session.session_id}.zip`),
+      "Nombre de ZIP en el éxito",
+    );
+    assert(successText.includes(ZIP_SHA), "SHA-256 del ZIP visible");
+    assert(successText.includes("2 capturas incluidas"), "Conteo de capturas incluidas");
+    assert(successText.includes("cap-b") && successText.includes("capturas/02-b.png"), "Captura incluida listada");
+    assert(!successText.includes("C:\\host\\salida"), "No se muestran rutas locales del host");
+    assert(!exportButton(mounted.container).disabled, "Exportar disponible tras éxito");
+
+    const clearButton = queryAll<HTMLButtonElement>(
+      mounted.container,
+      ".trace-incident-export__selection-actions button",
+    ).find((button) => cleanText(button.textContent) === "Quitar selección");
+    assert(clearButton, "Botón Quitar selección");
+    clearButton.click();
+    await tick(20);
+    await waitFor(
+      () => selectionCount(mounted.container) === "Ninguna captura seleccionada",
+      "Selección vacía tras limpiar",
+    );
+    await waitFor(
+      () => !successNotice(mounted.container),
+      "El éxito se limpia al cambiar la selección",
+    );
+    assert(!exportButton(mounted.container).disabled, "Exportar disponible con selección vacía");
+
+    exportButton(mounted.container).click();
+    await waitFor(() => exportCalls.length === 2, "Segunda exportación sin PNG");
+    assert(
+      JSON.stringify(exportCalls[1].request.selected_screenshots) === JSON.stringify([]),
+      "Selección vacía válida en la petición",
+    );
+    exportDeferreds[1].resolve(makeIncidentExportResult(session, []));
+    await tick(20);
+    const emptySuccess = await waitFor(
+      () => successNotice(mounted.container),
+      "Éxito con paquete sin PNG",
+    );
+    assert(
+      scopeText(emptySuccess).includes("Ninguna (paquete sin PNG)"),
+      "Éxito indica paquete sin PNG",
+    );
+    assert(!scopeText(emptySuccess).includes("C:\\host\\salida"), "Sin rutas locales en éxito vacío");
+
+    await setShotChecked(mounted.container, "cap-a", true);
+    await waitFor(
+      () => !successNotice(mounted.container),
+      "El éxito se limpia al cambiar la selección otra vez",
+    );
+    assert(
+      selectionCount(mounted.container) === "1 captura seleccionada de 3",
+      "Selección actualizada tras éxito",
+    );
+  } finally {
+    await mounted.unmount();
+  }
+}
+
+async function testPendingNotesAndReviewMismatch(): Promise<void> {
+  const session = createV02Session();
+  const review = createSyntheticReview(session.session_id);
+  const exportCalls: IncidentExportSubmission[] = [];
+  const onChooseDestination: ChooseIncidentDestinationHandler = () => ({
+    destinationId: "destino-pendiente",
+    displayName: "Destino P",
+  });
+  const onExportIncident: ExportIncidentHandler = (submission) => {
+    exportCalls.push(clone(submission));
+    return makeIncidentExportResult(session, submission.request.selected_screenshots);
+  };
+  const baseProps: IncidentExportProps = {
+    session,
+    review,
+    hasPendingReviewChanges: true,
+    loadScreenshotThumbnail: () => ({ url: PNG_DATA_URL }),
+    onChooseDestination,
+    onExportIncident,
+  };
+  const mounted = await mountIncidentExport(baseProps);
+  try {
+    const pendingNotice = await waitFor(
+      () => query<HTMLElement>(mounted.container, ".trace-incident-export__notice--warning"),
+      "Aviso de notas pendientes",
+    );
+    assert(pendingNotice.getAttribute("role") === "alert", "Aviso de pendientes con rol alert");
+    assert(
+      scopeText(pendingNotice).includes("notas o cambios de revisión pendientes de guardar"),
+      "Copy de notas pendientes",
+    );
+    assert(
+      queryAll(mounted.container, ".trace-incident-export__chip").some(
+        (chip) => scopeText(chip) === "Notas pendientes",
+      ),
+      "Chip de notas pendientes",
+    );
+    const destinationBtn = destinationButton(mounted.container);
+    destinationBtn.click();
+    await waitFor(
+      () =>
+        destinationStatus(mounted.container).getAttribute("data-destination-selected") ===
+        "true",
+      "Destino elegido durante pendientes",
+    );
+    const exportBtn = exportButton(mounted.container);
+    assert(exportBtn.disabled, "Exportar bloqueado con notas pendientes");
+    const describedBy = exportBtn.getAttribute("aria-describedby") ?? "";
+    assert(
+      pendingNotice.id && describedBy.split(" ").includes(pendingNotice.id),
+      "El botón de exportar referencia el aviso de pendientes",
+    );
+    assert(
+      scopeText(
+        requireElement(mounted.container, ".trace-incident-export__export-actions .trace-incident-export__field-help"),
+      ).includes("Exportación bloqueada: guarda primero la revisión"),
+      "Ayuda de bloqueo por notas pendientes",
+    );
+    exportBtn.click();
+    await tick(20);
+    assert(listLength(exportCalls) === 0, "No se exporta con notas pendientes");
+
+    await mounted.render({ ...baseProps, hasPendingReviewChanges: false });
+    await waitFor(
+      () => !query(mounted.container, ".trace-incident-export__notice--warning"),
+      "Aviso de pendientes desaparece",
+    );
+    await waitFor(
+      () =>
+        destinationStatus(mounted.container).getAttribute("data-destination-selected") ===
+        "true",
+      "El destino se conserva al guardar notas",
+    );
+    assert(!exportButton(mounted.container).disabled, "Exportar habilitado tras guardar");
+    exportButton(mounted.container).click();
+    await waitFor(() => exportCalls.length === 1, "Exportación tras guardar notas");
+    await waitFor(() => successNotice(mounted.container), "Éxito tras guardar notas");
+
+    await mounted.render({ ...baseProps, hasPendingReviewChanges: true });
+    await waitFor(
+      () => query(mounted.container, ".trace-incident-export__notice--warning"),
+      "Aviso de pendientes reaparece",
+    );
+    await waitFor(
+      () => !successNotice(mounted.container),
+      "El éxito anterior se invalida al volver a pendientes",
+    );
+    assert(exportButton(mounted.container).disabled, "Exportar se bloquea de nuevo");
+    exportButton(mounted.container).click();
+    await tick(20);
+    assert(listLength(exportCalls) === 1, "Sigue sin exportarse con pendientes");
+
+    const foreignReview: SessionReviewDraft = {
+      ...createSyntheticReview("TRACE-OTRA-SESSION-0001"),
+    };
+    await mounted.render({
+      ...baseProps,
+      hasPendingReviewChanges: false,
+      review: foreignReview,
+    });
+    const reviewAlert = await waitFor(
+      () => query<HTMLElement>(mounted.container, ".trace-incident-export__alert--inline"),
+      "Alerta de revisión ajena",
+    );
+    assert(
+      scopeText(reviewAlert).includes("La revisión recibida no pertenece a la sesión actual"),
+      "Mensaje de revisión ajena",
+    );
+    assert(
+      queryAll(mounted.container, ".trace-incident-export__chip").some(
+        (chip) => scopeText(chip) === "Revisión no válida",
+      ),
+      "Chip de revisión no válida",
+    );
+    const blockedBtn = exportButton(mounted.container);
+    assert(blockedBtn.disabled, "Exportar bloqueado con revisión ajena");
+    assert(
+      reviewAlert.id &&
+        (blockedBtn.getAttribute("aria-describedby") ?? "").split(" ").includes(reviewAlert.id),
+      "El botón de exportar referencia el error de revisión",
+    );
+    blockedBtn.click();
+    await tick(20);
+    assert(listLength(exportCalls) === 1, "No se exporta con revisión ajena");
+
+    await mounted.render({ ...baseProps, hasPendingReviewChanges: false });
+    await waitFor(
+      () => !query(mounted.container, ".trace-incident-export__alert--inline"),
+      "La revisión válida limpia la alerta",
+    );
+    assert(!exportButton(mounted.container).disabled, "Exportar se rehabilita con revisión válida");
+  } finally {
+    await mounted.unmount();
+  }
+}
+
+async function testDestinationAndExportErrors(): Promise<void> {
+  const session = createV03Session();
+  type ChooseMode = "cancel" | "throw" | "invalid" | "invalidPath" | "valid";
+  let chooseMode: ChooseMode = "cancel";
+  const chooseCalls: unknown[][] = [];
+  const onChooseDestination = ((...args: unknown[]) => {
+    chooseCalls.push(args);
+    if (chooseMode === "cancel") return null;
+    if (chooseMode === "throw") throw new Error("C:\\ruta\\secreta del host");
+    if (chooseMode === "invalid") {
+      return { destinationId: "" } as unknown as IncidentDestinationSelection;
+    }
+    if (chooseMode === "invalidPath") {
+      return {
+        destinationId: "C:\\Users\\secreto",
+        displayName: "C:\\Users\\secreto",
+      } as unknown as IncidentDestinationSelection;
+    }
+    return { destinationId: "dst-1", displayName: "Destino 1" };
+  }) as ChooseIncidentDestinationHandler;
+
+  type ExportMode =
+    | { kind: "reject"; error: unknown }
+    | { kind: "resolve"; result: unknown }
+    | { kind: "hostError"; code: IncidentErrorCode };
+  let exportMode: ExportMode = { kind: "resolve", result: null };
+  const exportCalls: IncidentExportSubmission[] = [];
+  const onExportIncident = ((submission: IncidentExportSubmission) => {
+    exportCalls.push(clone(submission));
+    if (exportMode.kind === "reject") return Promise.reject(exportMode.error);
+    if (exportMode.kind === "resolve") {
+      return Promise.resolve(exportMode.result as IncidentExportResult);
+    }
+    return Promise.reject(new IncidentExportHostError(exportMode.code));
+  }) as ExportIncidentHandler;
+
+  const mounted = await mountIncidentExport({
+    session,
+    loadScreenshotThumbnail: () => ({ url: PNG_DATA_URL }),
+    onChooseDestination,
+    onExportIncident,
+  });
+  try {
+    const pageText = scopeText(mounted.container);
+    assert(pageText.includes("Contrato v0.3"), "Contrato v0.3 visible");
+    assert(
+      pageText.includes(
+        "Sin revisión guardada: el paquete registrará esta ausencia como incertidumbre.",
+      ),
+      "Resumen sin revisión guardada",
+    );
+    assert(
+      queryAll(mounted.container, ".trace-incident-export__chip").some(
+        (chip) => scopeText(chip) === "Sin revisión guardada",
+      ),
+      "Chip sin revisión guardada",
+    );
+
+    chooseMode = "cancel";
+    destinationButton(mounted.container).click();
+    await tick(30);
+    await waitFor(
+      () =>
+        !destinationButton(mounted.container).disabled &&
+        cleanText(destinationButton(mounted.container).textContent) === "Elegir destino…",
+      "Selector cancelado",
+    );
+    assert(
+      scopeText(destinationStatus(mounted.container)).includes(
+        "Ningún destino elegido todavía.",
+      ),
+      "Cancelar mantiene sin destino",
+    );
+    assert(!destinationErrorNotice(mounted.container), "Cancelar no muestra error");
+
+    chooseMode = "throw";
+    destinationButton(mounted.container).click();
+    await tick(30);
+    const destError = await waitFor(
+      () => destinationErrorNotice(mounted.container),
+      `Error del selector nativo (botón: ${cleanText(destinationButton(mounted.container).textContent)}, deshabilitado: ${destinationButton(mounted.container).disabled})`,
+    );
+    const destErrorText = scopeText(destError);
+    assert(
+      destErrorText.includes("No se pudo abrir el selector nativo de destino. Inténtalo de nuevo."),
+      "Mensaje estático de error de destino",
+    );
+    assert(!destErrorText.includes("secreta"), "No se filtra el mensaje crudo del selector");
+    assert(
+      scopeText(destinationStatus(mounted.container)).includes(
+        "Ningún destino elegido todavía.",
+      ),
+      "Error del selector no elige destino",
+    );
+
+    for (const mode of ["invalid", "invalidPath"] as const) {
+      chooseMode = mode;
+      destinationButton(mounted.container).click();
+      await tick(30);
+      await waitFor(
+        () =>
+          scopeText(destinationErrorNotice(mounted.container) ?? document.createElement("div")).includes(
+            "El destino recibido no es válido. Elige una carpeta local con el selector nativo.",
+          ),
+        `Destino inválido (${mode})`,
+      );
+      await waitFor(
+        () =>
+          !destinationButton(mounted.container).disabled &&
+          cleanText(destinationButton(mounted.container).textContent) === "Elegir destino…",
+        `Selector disponible tras destino inválido (${mode})`,
+      );
+      assert(
+        scopeText(destinationStatus(mounted.container)).includes(
+          "Ningún destino elegido todavía.",
+        ),
+        "Un destino inválido no se acepta",
+      );
+      assert(exportButton(mounted.container).disabled, "Sin destino válido no se exporta");
+    }
+
+    chooseMode = "valid";
+    destinationButton(mounted.container).click();
+    await tick(30);
+    await waitFor(
+      () =>
+        destinationStatus(mounted.container).getAttribute("data-destination-selected") ===
+        "true",
+      "Destino válido aceptado",
+    );
+    assert(!destinationErrorNotice(mounted.container), "El error de destino se limpia al elegir");
+    assert(
+      scopeText(destinationStatus(mounted.container)).includes("Destino 1"),
+      "Nombre del destino válido",
+    );
+    assert(!exportButton(mounted.container).disabled, "Exportar habilitado con destino válido");
+
+    exportMode = { kind: "reject", error: new Error("C:\\ruta\\secreta token=abc") };
+    exportButton(mounted.container).click();
+    await waitFor(() => exportCalls.length === 1, "Primer intento de exportación");
+    const rawError = await waitFor(
+      () => exportErrorNotice(mounted.container),
+      "Error crudo de exportación",
+    );
+    const rawErrorText = scopeText(rawError);
+    assert(
+      rawErrorText.includes("No se pudo exportar el incidente. Inténtalo de nuevo."),
+      "Mensaje estático ante error desconocido",
+    );
+    assert(!rawErrorText.includes("secreta") && !rawErrorText.includes("token"), "Sin fuga de error crudo");
+    assert(!rawError.getAttribute("data-error-code"), "Error desconocido sin código");
+    assert(!successNotice(mounted.container), "Error no muestra éxito");
+    assert(!exportButton(mounted.container).disabled, "Reintento disponible tras error");
+
+    exportMode = {
+      kind: "reject",
+      error: { code: "output_already_exists", message: "C:\\ruta\\secreta" },
+    };
+    exportButton(mounted.container).click();
+    await waitFor(() => exportCalls.length === 2, "Segundo intento de exportación");
+    await waitFor(
+      () =>
+        scopeText(exportErrorNotice(mounted.container) ?? document.createElement("div")).includes(
+          "Ya existe un paquete o ZIP con el nombre de esta sesión en el destino. Elige otro destino; no se sobrescribe nada.",
+        ),
+      "Error de salida existente",
+    );
+    const alreadyError = requireElement<HTMLElement>(mounted.container, '[data-export-status="error"]');
+    assert(
+      alreadyError.getAttribute("data-error-code") === "output_already_exists",
+      "Código output_already_exists",
+    );
+    assert(!scopeText(alreadyError).includes("secreta"), "Código conocido no filtra mensaje crudo");
+
+    exportMode = { kind: "hostError", code: "png_sha256_mismatch" };
+    exportButton(mounted.container).click();
+    await waitFor(() => exportCalls.length === 3, "Tercer intento de exportación");
+    await waitFor(
+      () =>
+        scopeText(exportErrorNotice(mounted.container) ?? document.createElement("div")).includes(
+          "El SHA-256 de un PNG seleccionado no coincide con el catálogo de la sesión.",
+        ),
+      "Error tipado de SHA-256",
+    );
+    assert(
+      requireElement(mounted.container, '[data-export-status="error"]').getAttribute(
+        "data-error-code",
+      ) === "png_sha256_mismatch",
+      "Código png_sha256_mismatch",
+    );
+
+    const validResult = makeIncidentExportResult(session, []);
+    exportMode = {
+      kind: "resolve",
+      result: { ...validResult, session_id: "OTRA-SESION-000000" },
+    };
+    exportButton(mounted.container).click();
+    await waitFor(() => exportCalls.length === 4, "Cuarto intento de exportación");
+    await waitFor(
+      () =>
+        scopeText(exportErrorNotice(mounted.container) ?? document.createElement("div")).includes(
+          "La respuesta de exportación no cumple el contrato de trace-incident. No se muestra como completada.",
+        ),
+      "Resultado inválido rechazado",
+    );
+    assert(!successNotice(mounted.container), "Resultado inválido no muestra éxito");
+
+    exportMode = { kind: "resolve", result: validResult };
+    exportButton(mounted.container).click();
+    await waitFor(() => exportCalls.length === 5, "Quinto intento de exportación");
+    const success = await waitFor(
+      () => successNotice(mounted.container),
+      "Éxito tras errores",
+    );
+    assert(scopeText(success).includes("Incidente exportado"), "Éxito tras reintento válido");
+    assert(!exportErrorNotice(mounted.container), "El éxito limpia el error");
+
+    assert(chooseCalls.every((args) => args.length === 0), "Selector nativo sin argumentos");
+    assert(exportCalls.every((call) => call.destinationId === "dst-1"), "Destino opaco enviado");
+    assert(
+      exportCalls.every(
+        (call) =>
+          JSON.stringify(call.request.selected_screenshots) === JSON.stringify([]) &&
+          call.review === null,
+      ),
+      "Peticiones vacías con revisión nula",
+    );
+  } finally {
+    await mounted.unmount();
+  }
+}
+
+async function testSessionInvalidationAndStaleAsync(): Promise<void> {
+  const sessionA = createV02Session({
+    sessionId: "TRACE-20261228-100001",
+    title: "Sesión A",
+    capturedAt: "2026-12-28T10:00:01.000Z",
+  });
+  const sessionB = createV03Session({
+    sessionId: "TRACE-20261228-100002",
+    title: "Sesión B",
+    capturedAt: "2026-12-28T10:00:02.000Z",
+    screenshots: [
+      {
+        id: "otra-01",
+        path: "capturas/otra-01.png",
+        caption: "Captura otra 1",
+        width: 4,
+        height: 4,
+        sha256: SHA_D,
+      },
+      {
+        id: "otra-02",
+        path: "capturas/otra-02.png",
+        caption: "Captura otra 2",
+        width: 4,
+        height: 4,
+        sha256: SHA_E,
+      },
+    ],
+  });
+  const sessionC = createSessionWithShots("TRACE-20261228-100003", [
+    {
+      id: "gamma-01",
+      path: "capturas/gamma-01.png",
+      caption: "Captura gamma",
+      sha256: SHA_D,
+    },
+  ]);
+  const sessionD = createSessionWithShots("TRACE-20261228-100004", [
+    {
+      id: "delta-01",
+      path: "capturas/delta-01.png",
+      caption: "Captura delta",
+      sha256: SHA_E,
+    },
+  ]);
+  const sessionDChanged: InteractionSessionV02 = {
+    ...createSessionWithShots(sessionD.session_id, [
+      {
+        id: "delta-02",
+        path: "capturas/delta-02.png",
+        caption: "Captura delta cambiada",
+        sha256: SHA_D,
+      },
+    ]),
+    title: "Sesión D cambiada",
+    captured_at: "2026-12-28T20:00:00.000Z",
+  };
+
+  const loaderCalls: unknown[][] = [];
+  const loader = ((...args: unknown[]) => {
+    loaderCalls.push(args);
+    return { url: PNG_DATA_URL };
+  }) as IncidentThumbnailLoader;
+  const chooseCalls: unknown[][] = [];
+  const chooseDeferreds: Deferred<IncidentDestinationSelection>[] = [];
+  const onChooseDestination = ((...args: unknown[]) => {
+    chooseCalls.push(args);
+    const pending = deferred<IncidentDestinationSelection>();
+    chooseDeferreds.push(pending);
+    return pending.promise;
+  }) as ChooseIncidentDestinationHandler;
+  const exportCalls: IncidentExportSubmission[] = [];
+  const exportDeferreds: Deferred<IncidentExportResult>[] = [];
+  const onExportIncident: ExportIncidentHandler = (submission) => {
+    exportCalls.push(clone(submission));
+    const pending = deferred<IncidentExportResult>();
+    exportDeferreds.push(pending);
+    return pending.promise;
+  };
+  const propsFor = (
+    session: ReviewableSession,
+    overrides: Partial<IncidentExportProps> = {},
+  ): IncidentExportProps => ({
+    session,
+    review: null,
+    loadScreenshotThumbnail: loader,
+    onChooseDestination,
+    onExportIncident,
+    ...overrides,
+  });
+
+  const mounted = await mountIncidentExport(propsFor(sessionA));
+  try {
+    await waitFor(() => loaderCalls.length === 3, "Miniaturas de sesión A");
+    await setShotChecked(mounted.container, "cap-a", true);
+    destinationButton(mounted.container).click();
+    await waitFor(() => chooseDeferreds.length === 1, "Selector de destino A");
+    chooseDeferreds[0].resolve({ destinationId: "destino-a", displayName: "Destino A" });
+    await waitFor(
+      () =>
+        destinationStatus(mounted.container).getAttribute("data-destination-selected") ===
+        "true",
+      "Destino A elegido",
+    );
+    exportButton(mounted.container).click();
+    await waitFor(() => exportCalls.length === 1, "Exportación A iniciada");
+    exportDeferreds[0].resolve(makeIncidentExportResult(sessionA, ["cap-a"]));
+    const successA = await waitFor(
+      () => successNotice(mounted.container),
+      "Éxito de sesión A",
+    );
+    assert(scopeText(successA).includes("cap-a"), "Éxito A con su captura");
+
+    await mounted.render(propsFor(sessionB));
+    await waitFor(
+      () =>
+        requireElement<HTMLElement>(mounted.container, ".trace-incident-export").getAttribute(
+          "data-session-id",
+        ) === sessionB.session_id,
+      "Cambio a sesión B",
+    );
+    const textB = scopeText(mounted.container);
+    assert(textB.includes("Contrato v0.3"), "Contrato B visible");
+    assert(!textB.includes(sessionA.session_id), "Sin residuos de la sesión A");
+    const boxesB = queryAll<HTMLInputElement>(
+      mounted.container,
+      'li[data-screenshot-id] input[type="checkbox"]',
+    );
+    assert(boxesB.length === 2 && boxesB.every((checkbox) => !checkbox.checked), "Selección B vacía");
+    assert(
+      selectionCount(mounted.container) === "Ninguna captura seleccionada",
+      "Contador B vacío",
+    );
+    assert(
+      scopeText(destinationStatus(mounted.container)).includes(
+        "Ningún destino elegido todavía.",
+      ),
+      "Destino se invalida al cambiar de sesión",
+    );
+    assert(exportButton(mounted.container).disabled, "Exportar deshabilitado en B");
+    assert(!successNotice(mounted.container), "Sin éxito residual de A");
+    const listB = queryAll<HTMLElement>(mounted.container, "li[data-screenshot-id]").map((item) =>
+      item.getAttribute("data-screenshot-id"),
+    );
+    assert(
+      JSON.stringify(listB) === JSON.stringify(["otra-01", "otra-02"]),
+      "Catálogo B renderizado",
+    );
+    await waitFor(
+      () =>
+        loaderCalls.some((args) => args[0] === "otra-01") &&
+        loaderCalls.some((args) => args[0] === "otra-02"),
+      "Miniaturas de B solicitadas",
+    );
+
+    destinationButton(mounted.container).click();
+    await waitFor(() => chooseDeferreds.length === 2, "Selector de destino B");
+    await mounted.render(propsFor(sessionC));
+    await waitFor(
+      () =>
+        requireElement<HTMLElement>(mounted.container, ".trace-incident-export").getAttribute(
+          "data-session-id",
+        ) === sessionC.session_id,
+      "Cambio a sesión C",
+    );
+    chooseDeferreds[1].resolve({
+      destinationId: "destino-b-obsoleto",
+      displayName: "Destino B obsoleto",
+    });
+    await tick(40);
+    assert(
+      scopeText(destinationStatus(mounted.container)).includes(
+        "Ningún destino elegido todavía.",
+      ),
+      "Respuesta de destino obsoleta ignorada tras cambiar de sesión",
+    );
+    assert(exportButton(mounted.container).disabled, "C sigue sin destino");
+
+    destinationButton(mounted.container).click();
+    await waitFor(() => chooseDeferreds.length === 3, "Selector de destino C");
+    chooseDeferreds[2].resolve({ destinationId: "destino-c", displayName: "Destino C" });
+    await waitFor(
+      () =>
+        destinationStatus(mounted.container).getAttribute("data-destination-selected") ===
+        "true",
+      "Destino C elegido",
+    );
+    exportButton(mounted.container).click();
+    await waitFor(() => exportCalls.length === 2, "Exportación C iniciada");
+    assert(exportCalls[1].sessionId === sessionC.session_id, "Petición de exportación de C");
+    await mounted.render(propsFor(sessionD));
+    await waitFor(
+      () =>
+        requireElement<HTMLElement>(mounted.container, ".trace-incident-export").getAttribute(
+          "data-session-id",
+        ) === sessionD.session_id,
+      "Cambio a sesión D",
+    );
+    exportDeferreds[1].resolve(makeIncidentExportResult(sessionC, []));
+    await tick(40);
+    assert(!successNotice(mounted.container), "Éxito obsoleto de C ignorado en D");
+    assert(!exportErrorNotice(mounted.container), "Sin error residual en D");
+    assert(
+      scopeText(destinationStatus(mounted.container)).includes(
+        "Ningún destino elegido todavía.",
+      ),
+      "Destino de C no contamina D",
+    );
+    assert(exportButton(mounted.container).disabled, "Exportar deshabilitado en D");
+    assert(
+      !scopeText(mounted.container).includes(`trace-incident-${sessionC.session_id}`),
+      "Sin nombres de paquete de C en D",
+    );
+
+    destinationButton(mounted.container).click();
+    await waitFor(() => chooseDeferreds.length === 4, "Selector de destino D");
+    chooseDeferreds[3].resolve({ destinationId: "destino-d", displayName: "Destino D" });
+    await waitFor(
+      () =>
+        destinationStatus(mounted.container).getAttribute("data-destination-selected") ===
+        "true",
+      "Destino D elegido",
+    );
+    await mounted.render(propsFor(sessionDChanged));
+    await waitFor(
+      () => scopeText(mounted.container).includes("Sesión D cambiada"),
+      "Misma sesión con contenido nuevo se invalida",
+    );
+    assert(
+      scopeText(destinationStatus(mounted.container)).includes(
+        "Ningún destino elegido todavía.",
+      ),
+      "El destino se invalida al cambiar el contenido de la sesión",
+    );
+    assert(
+      selectionCount(mounted.container) === "Ninguna captura seleccionada",
+      "La selección se invalida con el contenido nuevo",
+    );
+    assert(exportButton(mounted.container).disabled, "Exportar deshabilitado con contenido nuevo");
+    const listDChanged = queryAll<HTMLElement>(mounted.container, "li[data-screenshot-id]").map(
+      (item) => item.getAttribute("data-screenshot-id"),
+    );
+    assert(
+      JSON.stringify(listDChanged) === JSON.stringify(["delta-02"]),
+      "Catálogo nuevo renderizado",
+    );
+    assert(chooseCalls.every((args) => args.length === 0), "Selector sin argumentos en todo el flujo");
+  } finally {
+    await mounted.unmount();
+  }
+}
+
+async function testContractValidatorsAndScopedCss(): Promise<void> {
+  const session = createV02Session();
+  const v03 = createV03Session();
+  assert(
+    validateInteractionSession(session).session_id === SYNTHETIC_SESSION_ID,
+    "Sesión v0.2 sintética válida",
+  );
+  assert(validateInteractionSession(v03).contract_version === "0.3", "Sesión v0.3 sintética válida");
+
+  assert(MAX_SELECTED_SCREENSHOTS === 500, "Límite de capturas");
+  assert(MAX_SESSION_JSON_BYTES === 32 * 1024 * 1024, "Límite session.json");
+  assert(MAX_REVIEW_JSON_BYTES === 8 * 1024 * 1024, "Límite review.json");
+  assert(MAX_SCREENSHOT_BYTES === 32 * 1024 * 1024, "Límite por PNG");
+  assert(MAX_TOTAL_SCREENSHOT_BYTES === 128 * 1024 * 1024, "Límite agregado PNG");
+  assert(MAX_DECODED_PNG_BYTES === 128 * 1024 * 1024, "Límite de decodificación PNG");
+  assert(MAX_REVIEW_MARKERS === 10_000, "Límite de marcas");
+  assert(REVIEW_BUG_NOTE_MAX_CHARS === 280, "Límite de nota");
+  assert(REVIEW_VERSION === "1", "Versión de review");
+  assert(BUG_REPORT_FILE === "BUG_REPORT.md", "BUG_REPORT.md");
+  assert(REPRODUCTION_FILE === "REPRODUCTION.md", "REPRODUCTION.md");
+  assert(AGENT_INSTRUCTIONS_FILE === "AGENT_INSTRUCTIONS.md", "AGENT_INSTRUCTIONS.md");
+  assert(STEPS_FILE === "steps.json", "steps.json");
+  assert(MANIFEST_FILE === "manifest.json", "manifest.json");
+  assert(STEPS_SCHEMA === "trace-incident-steps", "Esquema de pasos");
+  assert(STEPS_SCHEMA_VERSION === "1", "Versión de pasos");
+  assert(MANIFEST_SCHEMA === "trace-incident-manifest", "Esquema de manifiesto");
+  assert(MANIFEST_VERSION === "1", "Versión de manifiesto");
+  assert(PACKAGE_SCHEMA === "trace-incident-package", "Esquema de paquete");
+  assert(
+    JSON.stringify(INCIDENT_FIXED_DOCUMENTS.map((document) => document.file)) ===
+      JSON.stringify([
+        BUG_REPORT_FILE,
+        REPRODUCTION_FILE,
+        AGENT_INSTRUCTIONS_FILE,
+        STEPS_FILE,
+        MANIFEST_FILE,
+      ]),
+    "Documentos fijos del resumen",
+  );
+
+  assert(INCIDENT_ERROR_CODES.length === 27, "27 códigos de error de IncidentError");
+  for (const code of INCIDENT_ERROR_CODES) {
+    const message = INCIDENT_ERROR_MESSAGES[code];
+    assert(typeof message === "string" && message.length > 10, `Mensaje para ${code}`);
+    assert(
+      describeIncidentExportError({ code }, "respaldo") === message,
+      `describeIncidentExportError para ${code}`,
+    );
+  }
+  assert(
+    describeIncidentExportError({ code: "desconocido" }, "respaldo") === "respaldo",
+    "Código desconocido usa respaldo",
+  );
+  assert(
+    describeIncidentExportError(new Error("C:\\ruta\\secreta"), "respaldo") === "respaldo",
+    "Error genérico no se muestra crudo",
+  );
+  assert(
+    describeIncidentExportError(new IncidentExportHostError("invalid_png"), "respaldo") ===
+      INCIDENT_ERROR_MESSAGES.invalid_png,
+    "IncidentExportHostError se traduce por código",
+  );
+  assert(extractIncidentErrorCode({ code: "io_error" }) === "io_error", "Extrae código conocido");
+  assert(extractIncidentErrorCode({ code: "otro" }) === null, "Ignora código desconocido");
+  assert(extractIncidentErrorCode(null) === null, "Ignora errores no objeto");
+
+  assert(
+    JSON.stringify(validateIncidentDestination({ destinationId: " dst-1 ", displayName: " Salida " })) ===
+      JSON.stringify({ destinationId: "dst-1", displayName: "Salida" }),
+    "Destino válido normalizado",
+  );
+  const bareDestination = validateIncidentDestination({ destinationId: "dst" });
+  assert(
+    bareDestination !== null &&
+      bareDestination.destinationId === "dst" &&
+      !("displayName" in bareDestination),
+    "Destino sin nombre visible",
+  );
+  const blankName = validateIncidentDestination({ destinationId: "dst", displayName: "   " });
+  assert(
+    blankName !== null && !("displayName" in blankName),
+    "Nombre visible vacío se omite",
+  );
+  for (const invalid of [
+    null,
+    [],
+    {},
+    { destinationId: "" },
+    { destinationId: 5 },
+    { destinationId: "a/b" },
+    { destinationId: "C:\\Users\\x" },
+    { destinationId: "dst", displayName: "C:\\Users\\x" },
+    { destinationId: "dst", extra: true },
+  ]) {
+    assert(
+      validateIncidentDestination(invalid) === null,
+      `Destino inválido rechazado: ${JSON.stringify(invalid)}`,
+    );
+  }
+
+  const validResult = makeIncidentExportResult(session, ["cap-b", "cap-a"]);
+  const normalizedResult = validateIncidentExportResult(validResult, {
+    session,
+    selectedScreenshotIds: ["cap-a", "cap-b"],
+  });
+  assert(
+    JSON.stringify(normalizedResult.selected_screenshots.map((shot) => shot.screenshot_id)) ===
+      JSON.stringify(["cap-b", "cap-a"]),
+    "Resultado validado conserva el orden del catálogo",
+  );
+  assert(
+    validateIncidentExportResult(validResult).zip_sha256 === ZIP_SHA,
+    "Resultado válido sin expectativa",
+  );
+  assert(
+    validateIncidentExportResult(makeIncidentExportResult(session, []), {
+      session,
+      selectedScreenshotIds: [],
+    }).selected_screenshots.length === 0,
+    "Selección vacía válida en resultado",
+  );
+  expectThrows(() => validateIncidentExportResult({ ...validResult, extra: true }), "extra");
+  expectThrows(
+    () => validateIncidentExportResult({ ...validResult, package_dir_name: "otro" }),
+    "package_dir_name",
+  );
+  expectThrows(
+    () => validateIncidentExportResult({ ...validResult, zip_file_name: "otro.zip" }),
+    "zip_file_name",
+  );
+  expectThrows(
+    () => validateIncidentExportResult({ ...validResult, zip_sha256: "AA".repeat(32) }),
+    "zip_sha256",
+  );
+  expectThrows(
+    () =>
+      validateIncidentExportResult({
+        ...validResult,
+        selected_screenshots: validResult.selected_screenshots.map((shot) => ({
+          ...shot,
+          package_path: "../fuera.png",
+        })),
+      }),
+    "package_path",
+  );
+  expectThrows(
+    () =>
+      validateIncidentExportResult({
+        ...validResult,
+        selected_screenshots: validResult.selected_screenshots.map((shot) => ({
+          ...shot,
+          extra: true,
+        })),
+      }),
+    "extra",
+  );
+  const otherSession = createV03Session();
+  expectThrows(
+    () =>
+      validateIncidentExportResult(makeIncidentExportResult(otherSession, []), {
+        session,
+        selectedScreenshotIds: [],
+      }),
+    "session_id",
+  );
+  const swappedResult = clone(validResult);
+  swappedResult.selected_screenshots.reverse();
+  expectThrows(
+    () =>
+      validateIncidentExportResult(swappedResult, {
+        session,
+        selectedScreenshotIds: ["cap-b", "cap-a"],
+      }),
+    "screenshot_id",
+  );
+  expectThrows(
+    () =>
+      validateIncidentExportResult(validResult, {
+        session,
+        selectedScreenshotIds: ["cap-b"],
+      }),
+    "selected_screenshots",
+  );
+  expectThrows(
+    () =>
+      validateIncidentExportResult(validResult, {
+        session,
+        selectedScreenshotIds: ["cap-a", "cap-inexistente"],
+      }),
+    "selectedScreenshotIds",
+  );
+  expectThrows(
+    () =>
+      validateIncidentExportResult(validResult, {
+        session,
+        selectedScreenshotIds: ["cap-a", "cap-a"],
+      }),
+    "selectedScreenshotIds",
+  );
+  const badDimensions = clone(validResult);
+  badDimensions.selected_screenshots[0].width = 99;
+  expectThrows(
+    () =>
+      validateIncidentExportResult(badDimensions, {
+        session,
+        selectedScreenshotIds: ["cap-b", "cap-a"],
+      }),
+    "width",
+  );
+  const badSha = clone(validResult);
+  badSha.selected_screenshots[0].sha256 = "00".repeat(32);
+  expectThrows(
+    () =>
+      validateIncidentExportResult(badSha, {
+        session,
+        selectedScreenshotIds: ["cap-b", "cap-a"],
+      }),
+    "sha256",
+  );
+
+  const absentReview = normalizeIncidentReview(null, session);
+  assert(absentReview.review === null && absentReview.error === null, "Revisión nula válida");
+  const foreign = normalizeIncidentReview(
+    createSyntheticReview("TRACE-OTRA-000001"),
+    session,
+  );
+  assert(
+    foreign.review === null && foreign.error?.includes("no pertenece a la sesión actual"),
+    "Revisión de otra sesión rechazada",
+  );
+  const normalized = normalizeIncidentReview(createSyntheticReview(session.session_id), session);
+  assert(
+    normalized.error === null &&
+      normalized.review !== null &&
+      JSON.stringify(normalized.review.bugMarkers.map((marker) => marker.eventIndex)) ===
+        JSON.stringify([1, 3]),
+    "Marcas normalizadas y ordenadas con normalizeReviewDraft",
+  );
+  const summary = summarizeIncidentReview(normalized.review);
+  assert(
+    summary.hasExpected &&
+      summary.hasObserved &&
+      summary.markerCount === 2 &&
+      summary.noteCount === 1,
+    "Resumen de revisión",
+  );
+  assert(
+    JSON.stringify(orderedSelectedScreenshotIds(session.screenshots, ["cap-c", "cap-b", "cap-x"])) ===
+      JSON.stringify(["cap-b", "cap-c"]),
+    "Selección ordenada por catálogo e ignorando IDs ajenos",
+  );
+
+  await tick(20);
+  const selectors: string[] = [];
+  const keyframes: string[] = [];
+  const collectRules = (rules: CSSRuleList): void => {
+    for (const rule of Array.from(rules)) {
+      if (rule instanceof CSSStyleRule) {
+        for (const part of rule.selectorText.split(",")) {
+          selectors.push(part.trim());
+        }
+      } else if (typeof CSSKeyframesRule !== "undefined" && rule instanceof CSSKeyframesRule) {
+        keyframes.push(rule.name);
+      } else {
+        const grouping = rule as CSSRule & { cssRules?: CSSRuleList };
+        if (grouping.cssRules) collectRules(grouping.cssRules);
+      }
+    }
+  };
+  for (const sheet of Array.from(document.styleSheets)) {
+    let rules: CSSRuleList | null = null;
+    try {
+      rules = sheet.cssRules;
+    } catch {
+      rules = null;
+    }
+    if (rules) collectRules(rules);
+  }
+  assert(selectors.length >= 20, `CSS acotado cargado (${selectors.length} selectores)`);
+  for (const selector of selectors) {
+    assert(
+      selector.startsWith(".trace-incident-export"),
+      `Selector CSS fuera de ámbito: ${selector}`,
+    );
+  }
+  assert(keyframes.length === 1, "Animación local declarada");
+  for (const name of keyframes) {
+    assert(
+      name.startsWith("trace-incident-export-"),
+      `Keyframes sin prefijo local: ${name}`,
+    );
+  }
+}
+
+async function testInvalidSessionFatal(): Promise<void> {
+  const invalidSession = {
+    ...createV02Session(),
+    contract_version: "0.1",
+  } as unknown as ReviewableSession;
+  let loaderCalls = 0;
+  let chooseCalls = 0;
+  let exportCalls = 0;
+  const mounted = await mountIncidentExport({
+    session: invalidSession,
+    heading: "Exportar incidente revisado",
+    className: "clase-extra",
+    loadScreenshotThumbnail: () => {
+      loaderCalls += 1;
+      return { url: PNG_DATA_URL };
+    },
+    onChooseDestination: () => {
+      chooseCalls += 1;
+      return null;
+    },
+    onExportIncident: () => {
+      exportCalls += 1;
+      return makeIncidentExportResult(createV02Session(), []);
+    },
+  });
+  try {
+    const root = requireElement<HTMLElement>(mounted.container, ".trace-incident-export");
+    assert(root.classList.contains("clase-extra"), "className se aplica en el error fatal");
+    const fatal = requireElement<HTMLElement>(
+      mounted.container,
+      ".trace-incident-export__fatal",
+    );
+    assert(fatal.getAttribute("role") === "alert", "Error fatal con rol alert");
+    const fatalText = scopeText(fatal);
+    assert(
+      fatalText.includes("Exportar incidente revisado"),
+      "Título personalizado en error fatal",
+    );
+    assert(
+      fatalText.includes("No se puede preparar la exportación"),
+      "Mensaje de error fatal",
+    );
+    assert(fatalText.includes("contract_version"), "Ruta de contrato en error fatal");
+    assert(
+      fatalText.includes("contrato local v0.2/v0.3"),
+      "Explicación de contrato en error fatal",
+    );
+    assert(queryAll(mounted.container, "button").length === 0, "Sin acciones en error fatal");
+    assert(queryAll(mounted.container, "input").length === 0, "Sin checkboxes en error fatal");
+    assert(loaderCalls === 0 && chooseCalls === 0 && exportCalls === 0, "Sin callbacks en error fatal");
+  } finally {
+    await mounted.unmount();
+  }
+}
+
+async function run(): Promise<void> {
+  const tests: Array<[string, () => Promise<void>]> = [
+    ["estado inicial, resumen de documentos y advertencia", testInitialSummaryAndWarning],
+    ["miniaturas seguras por ID: ausente, error y reintento; sin loader", testSecureThumbnails],
+    [
+      "selección explícita, destino nativo, exportación tipada y éxito",
+      testSelectionDestinationAndExport,
+    ],
+    ["bloqueo por notas pendientes y revisión ajena", testPendingNotesAndReviewMismatch],
+    ["errores de destino y exportación, reintento y resultado inválido", testDestinationAndExportErrors],
+    ["invalidación al cambiar de sesión y respuestas asíncronas obsoletas", testSessionInvalidationAndStaleAsync],
+    ["contrato, validadores y CSS acotado", testContractValidatorsAndScopedCss],
+    ["sesión inválida: error fatal sin callbacks", testInvalidSessionFatal],
+  ];
+  for (const [name, test] of tests) {
+    try {
+      await test();
+      results.passed += 1;
+      results.completed.push(name);
+    } catch (error) {
+      results.failed += 1;
+      results.errors.push(
+        `${name}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+  const output = document.getElementById("test-results");
+  if (output) {
+    output.textContent = btoa(unescape(encodeURIComponent(JSON.stringify(results))));
+  }
+  document.title =
+    results.failed === 0 ? "TRACE_INCIDENT_EXPORT_UI_OK" : "TRACE_INCIDENT_EXPORT_UI_FAIL";
+}
+
+void run().catch((error: unknown) => {
+  results.failed += 1;
+  results.errors.push(
+    `Error inesperado: ${error instanceof Error ? error.message : String(error)}`,
+  );
+  const output = document.getElementById("test-results");
+  if (output) {
+    output.textContent = btoa(unescape(encodeURIComponent(JSON.stringify(results))));
+  }
+  document.title = "TRACE_INCIDENT_EXPORT_UI_FAIL";
+});

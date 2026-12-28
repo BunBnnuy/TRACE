@@ -1,0 +1,935 @@
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import "./incidentExport.css";
+import {
+  ReviewContractError,
+  validateInteractionSession,
+  type ReviewableSession,
+} from "../review/contract";
+import {
+  copyReviewDraft,
+  reviewDraftSignature,
+} from "../review/reviewDraft";
+import {
+  INCIDENT_PACKAGE_PREFIX,
+  MAX_SELECTED_SCREENSHOTS,
+  INCIDENT_ZIP_SUFFIX,
+  describeIncidentExportError,
+  extractIncidentErrorCode,
+  validateIncidentDestination,
+  validateIncidentExportResult,
+  type IncidentDestinationSelection,
+  type IncidentExportResult,
+} from "./contract";
+import { IconAlert, IconCheck, IconFolder, IconPackage, IconShield } from "./icons";
+import { IncidentThumbnail } from "./IncidentThumbnail";
+import type { IncidentExportProps, IncidentExportSubmission } from "./integration";
+import {
+  INCIDENT_FIXED_DOCUMENTS,
+  incidentSessionIdentity,
+  normalizeIncidentReview,
+  orderedSelectedScreenshotIds,
+  summarizeIncidentReview,
+} from "./model";
+
+const DEFAULT_HEADING = "Exportar incidente";
+
+type ExportOutcome =
+  | { kind: "success"; result: IncidentExportResult }
+  | { kind: "error"; message: string; code: string | null };
+
+function mergeClassNames(base: string, extra: string | undefined): string {
+  return extra && extra.trim().length > 0 ? `${base} ${extra}` : base;
+}
+
+function IncidentExportFatal({
+  heading,
+  error,
+  className,
+}: {
+  heading: string;
+  error: unknown;
+  className?: string;
+}) {
+  const headingId = useId();
+  const field = error instanceof ReviewContractError ? error.path : "";
+  const reason =
+    error instanceof ReviewContractError
+      ? error.reason
+      : "La sesión no cumple el contrato local v0.2/v0.3.";
+
+  return (
+    <section
+      className={mergeClassNames("trace-incident-export", className)}
+      aria-labelledby={headingId}
+    >
+      <div className="trace-incident-export__fatal" role="alert">
+        <span className="trace-incident-export__fatal-icon" aria-hidden="true">
+          <IconAlert size={20} />
+        </span>
+        <div className="trace-incident-export__fatal-body">
+          <p className="trace-incident-export__eyebrow trace-incident-export__eyebrow--small">
+            TRACE · Exportación de incidente
+          </p>
+          <h2 id={headingId} className="trace-incident-export__heading">
+            {heading}
+          </h2>
+          <p className="trace-incident-export__fatal-title">
+            No se puede preparar la exportación
+          </p>
+          <p className="trace-incident-export__fatal-text">
+            La sesión no cumple el contrato local v0.2/v0.3 y no se solicitan capturas ni
+            destino al anfitrión.
+          </p>
+          <p className="trace-incident-export__fatal-detail">
+            {field ? <code>{field}</code> : null}
+            {field ? " · " : null}
+            {reason}
+          </p>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function IncidentExportWorkspace({
+  session,
+  review = null,
+  hasPendingReviewChanges = false,
+  loadScreenshotThumbnail,
+  onChooseDestination,
+  onExportIncident,
+  heading = DEFAULT_HEADING,
+  className,
+}: IncidentExportProps & { session: ReviewableSession }) {
+  const headingId = useId();
+  const shotsTitleId = useId();
+  const summaryTitleId = useId();
+  const warningTitleId = useId();
+  const exportTitleId = useId();
+  const destinationHelpId = useId();
+  const exportHelpId = useId();
+  const pendingReviewId = useId();
+  const reviewErrorId = useId();
+  const baseId = useId();
+
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [destination, setDestination] = useState<IncidentDestinationSelection | null>(null);
+  const [destinationError, setDestinationError] = useState<string | null>(null);
+  const [choosingDestination, setChoosingDestination] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [outcome, setOutcome] = useState<ExportOutcome | null>(null);
+
+  const mountedRef = useRef(true);
+  const destinationTokenRef = useRef(0);
+  const exportTokenRef = useRef(0);
+
+  const sessionKey = useMemo(() => incidentSessionIdentity(session), [session]);
+  const reviewState = useMemo(
+    () => normalizeIncidentReview(review, session),
+    [review, session],
+  );
+  const reviewSummary = useMemo(
+    () => summarizeIncidentReview(reviewState.review),
+    [reviewState.review],
+  );
+  const reviewSignature = useMemo(
+    () => (reviewState.review ? reviewDraftSignature(reviewState.review) : ""),
+    [reviewState.review],
+  );
+
+  const selectedOrdered = useMemo(
+    () => orderedSelectedScreenshotIds(session.screenshots, selectedIds),
+    [session.screenshots, selectedIds],
+  );
+  const selectedSet = useMemo(() => new Set(selectedOrdered), [selectedOrdered]);
+
+  const contextKey = [
+    sessionKey,
+    selectedOrdered.join("\u001f"),
+    destination?.destinationId ?? "",
+    reviewSignature,
+    hasPendingReviewChanges ? "pending" : "saved",
+    reviewState.error ?? "",
+  ].join("\u0000");
+  const contextKeyRef = useRef(contextKey);
+  contextKeyRef.current = contextKey;
+  const lastContextRef = useRef(contextKey);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      destinationTokenRef.current += 1;
+      exportTokenRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (lastContextRef.current === contextKey) return;
+    lastContextRef.current = contextKey;
+    exportTokenRef.current += 1;
+    setExporting(false);
+    setOutcome(null);
+  }, [contextKey]);
+
+  const isPending = hasPendingReviewChanges === true;
+  const reviewError = reviewState.error;
+  const canExport =
+    !exporting &&
+    !choosingDestination &&
+    destination !== null &&
+    !isPending &&
+    reviewError === null;
+
+  let exportHelpMessage: string;
+  if (isPending) {
+    exportHelpMessage =
+      "Exportación bloqueada: guarda primero la revisión para no exportar notas pendientes.";
+  } else if (reviewError) {
+    exportHelpMessage =
+      "Exportación bloqueada: la revisión no corresponde a la sesión actual.";
+  } else if (choosingDestination) {
+    exportHelpMessage = "Esperando a que el anfitrión devuelva el destino elegido…";
+  } else if (!destination) {
+    exportHelpMessage = "Elige un destino con el selector nativo para poder exportar.";
+  } else if (exporting) {
+    exportHelpMessage = "Creando el paquete portable y su ZIP en el destino elegido…";
+  } else if (selectedOrdered.length === 0) {
+    exportHelpMessage = "Se exportará el paquete sin PNG (selección vacía).";
+  } else {
+    exportHelpMessage = `Se incluirán ${selectedOrdered.length} ${
+      selectedOrdered.length === 1 ? "captura seleccionada" : "capturas seleccionadas"
+    } en el paquete.`;
+  }
+  const exportDescribedBy = [
+    exportHelpId,
+    isPending ? pendingReviewId : null,
+    reviewError ? reviewErrorId : null,
+  ]
+    .filter((value): value is string => value !== null)
+    .join(" ");
+
+  let reviewChipLabel: string;
+  let reviewChipTone: "ok" | "warning" | "danger" | "neutral";
+  if (isPending) {
+    reviewChipLabel = "Notas pendientes";
+    reviewChipTone = "warning";
+  } else if (reviewError) {
+    reviewChipLabel = "Revisión no válida";
+    reviewChipTone = "danger";
+  } else if (reviewState.review) {
+    reviewChipLabel = "Revisión guardada";
+    reviewChipTone = "ok";
+  } else {
+    reviewChipLabel = "Sin revisión guardada";
+    reviewChipTone = "neutral";
+  }
+
+  const handleToggleScreenshot = (id: string, checked: boolean) => {
+    if (exporting) return;
+    if (!session.screenshots.some((screenshot) => screenshot.id === id)) return;
+    setSelectedIds((previous) => {
+      const current = orderedSelectedScreenshotIds(session.screenshots, previous);
+      if (checked) {
+        if (current.includes(id) || current.length >= MAX_SELECTED_SCREENSHOTS) {
+          return current;
+        }
+        return orderedSelectedScreenshotIds(session.screenshots, [...current, id]);
+      }
+      return current.filter((value) => value !== id);
+    });
+  };
+
+  const handleSelectAll = () => {
+    if (exporting) return;
+    setSelectedIds(
+      session.screenshots.slice(0, MAX_SELECTED_SCREENSHOTS).map((screenshot) => screenshot.id),
+    );
+  };
+
+  const handleClearSelection = () => {
+    if (exporting) return;
+    setSelectedIds([]);
+  };
+
+  async function handleChooseDestination() {
+    if (choosingDestination || exporting) return;
+    const token = ++destinationTokenRef.current;
+    setChoosingDestination(true);
+    setDestinationError(null);
+    try {
+      const raw = await Promise.resolve().then(() => onChooseDestination());
+      if (!mountedRef.current || token !== destinationTokenRef.current) return;
+      if (raw === null || raw === undefined) return;
+      const normalized = validateIncidentDestination(raw);
+      if (!normalized) {
+        setDestination(null);
+        setDestinationError(
+          "El destino recibido no es válido. Elige una carpeta local con el selector nativo.",
+        );
+        return;
+      }
+      setDestination(normalized);
+      setOutcome(null);
+    } catch {
+      if (!mountedRef.current || token !== destinationTokenRef.current) return;
+      setDestinationError(
+        "No se pudo abrir el selector nativo de destino. Inténtalo de nuevo.",
+      );
+    } finally {
+      if (mountedRef.current && token === destinationTokenRef.current) {
+        setChoosingDestination(false);
+      }
+    }
+  }
+
+  async function handleExport() {
+    if (exporting || choosingDestination || isPending || reviewError || !destination) return;
+    const submission: IncidentExportSubmission = {
+      sessionId: session.session_id,
+      destinationId: destination.destinationId,
+      request: { selected_screenshots: [...selectedOrdered] },
+      review: reviewState.review ? copyReviewDraft(reviewState.review) : null,
+    };
+    const requestContext = contextKey;
+    const token = ++exportTokenRef.current;
+    setExporting(true);
+    setOutcome(null);
+    setDestinationError(null);
+    try {
+      const raw = await Promise.resolve().then(() => onExportIncident(submission));
+      if (
+        !mountedRef.current ||
+        token !== exportTokenRef.current ||
+        contextKeyRef.current !== requestContext
+      ) {
+        return;
+      }
+      let result: IncidentExportResult;
+      try {
+        result = validateIncidentExportResult(raw, {
+          session,
+          selectedScreenshotIds: selectedOrdered,
+        });
+      } catch {
+        setOutcome({
+          kind: "error",
+          message:
+            "La respuesta de exportación no cumple el contrato de trace-incident. No se muestra como completada.",
+          code: null,
+        });
+        return;
+      }
+      setOutcome({ kind: "success", result });
+    } catch (error) {
+      if (
+        !mountedRef.current ||
+        token !== exportTokenRef.current ||
+        contextKeyRef.current !== requestContext
+      ) {
+        return;
+      }
+      setOutcome({
+        kind: "error",
+        message: describeIncidentExportError(
+          error,
+          "No se pudo exportar el incidente. Inténtalo de nuevo.",
+        ),
+        code: extractIncidentErrorCode(error),
+      });
+    } finally {
+      if (mountedRef.current && token === exportTokenRef.current) {
+        setExporting(false);
+      }
+    }
+  }
+
+  const rootClassName = mergeClassNames("trace-incident-export", className);
+  const packageDirName = `${INCIDENT_PACKAGE_PREFIX}${session.session_id}`;
+  const zipFileName = `${packageDirName}${INCIDENT_ZIP_SUFFIX}`;
+
+  return (
+    <section
+      className={rootClassName}
+      aria-labelledby={headingId}
+      data-session-id={session.session_id}
+    >
+      <header className="trace-incident-export__card trace-incident-export__header">
+        <div className="trace-incident-export__header-main">
+          <div className="trace-incident-export__heading-block">
+            <p className="trace-incident-export__eyebrow">
+              TRACE · Exportación de incidente
+            </p>
+            <h2 id={headingId} className="trace-incident-export__heading">
+              {heading}
+            </h2>
+            <p className="trace-incident-export__session-title" title={session.title}>
+              {session.title}
+            </p>
+            <p className="trace-incident-export__lead">
+              Prepara un paquete local portable y su ZIP a partir de la sesión revisada.
+              Elige explícitamente las capturas y el destino; la exportación se delega al
+              anfitrión mediante callback tipado.
+            </p>
+          </div>
+          <div className="trace-incident-export__chip-row">
+            <span className="trace-incident-export__chip">
+              Sesión{" "}
+              <code className="trace-incident-export__mono">{session.session_id}</code>
+            </span>
+            <span className="trace-incident-export__chip">
+              Contrato v{session.contract_version}
+            </span>
+            <span
+              className={`trace-incident-export__chip trace-incident-export__chip--${reviewChipTone}`}
+            >
+              {reviewChipLabel}
+            </span>
+          </div>
+        </div>
+        <p className="trace-incident-export__privacy-note">
+          <IconShield size={14} />
+          <span>
+            Las miniaturas se piden solo por ID del catálogo y el destino es una selección
+            opaca del anfitrión: esta vista no recibe ni envía rutas del sistema.
+          </span>
+        </p>
+      </header>
+
+      <section
+        className="trace-incident-export__card"
+        aria-labelledby={shotsTitleId}
+      >
+        <div className="trace-incident-export__card-head">
+          <div>
+            <h3 id={shotsTitleId} className="trace-incident-export__card-title">
+              Capturas PNG · selección explícita
+            </h3>
+            <p className="trace-incident-export__card-lead">
+              Ninguna captura se incluye por defecto. Marca solo los PNG que quieras
+              incorporar al paquete; se pedirán y validarán por su ID de catálogo.
+            </p>
+          </div>
+          <div className="trace-incident-export__selection-bar">
+            <strong
+              className="trace-incident-export__selection-count"
+              role="status"
+              aria-live="polite"
+            >
+              {selectedOrdered.length === 0
+                ? "Ninguna captura seleccionada"
+                : `${selectedOrdered.length} ${
+                    selectedOrdered.length === 1
+                      ? "captura seleccionada"
+                      : "capturas seleccionadas"
+                  } de ${session.screenshots.length}`}
+            </strong>
+            {session.screenshots.length > 0 ? (
+              <div className="trace-incident-export__selection-actions">
+                <button
+                  type="button"
+                  className="trace-incident-export__btn trace-incident-export__btn--outline trace-incident-export__btn--compact"
+                  onClick={handleSelectAll}
+                  disabled={
+                    exporting || selectedOrdered.length === session.screenshots.length
+                  }
+                >
+                  Seleccionar todas
+                </button>
+                <button
+                  type="button"
+                  className="trace-incident-export__btn trace-incident-export__btn--outline trace-incident-export__btn--compact"
+                  onClick={handleClearSelection}
+                  disabled={exporting || selectedOrdered.length === 0}
+                >
+                  Quitar selección
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        {session.screenshots.length === 0 ? (
+          <p className="trace-incident-export__empty">
+            Esta sesión no tiene capturas en el catálogo. Puedes exportar el paquete sin PNG;
+            la selección vacía es válida.
+          </p>
+        ) : (
+          <ul
+            className="trace-incident-export__shots"
+            aria-label="Catálogo de capturas de la sesión"
+          >
+            {session.screenshots.map((screenshot, index) => {
+              const inputId = `${baseId}-shot-${index}`;
+              const selected = selectedSet.has(screenshot.id);
+              const caption = screenshot.caption?.trim();
+              const dimensions =
+                screenshot.width !== undefined && screenshot.height !== undefined
+                  ? `${screenshot.width}×${screenshot.height} px`
+                  : null;
+              return (
+                <li
+                  key={screenshot.id}
+                  className={`trace-incident-export__shot${
+                    selected ? " trace-incident-export__shot--selected" : ""
+                  }`}
+                  data-screenshot-id={screenshot.id}
+                >
+                  <label className="trace-incident-export__shot-check" htmlFor={inputId}>
+                    <input
+                      id={inputId}
+                      type="checkbox"
+                      checked={selected}
+                      disabled={exporting}
+                      onChange={(event) =>
+                        handleToggleScreenshot(screenshot.id, event.target.checked)
+                      }
+                    />
+                    <span className="trace-incident-export__shot-check-text">
+                      Incluir captura{" "}
+                      <code className="trace-incident-export__mono">{screenshot.id}</code>
+                    </span>
+                  </label>
+                  <figure className="trace-incident-export__shot-figure">
+                    <IncidentThumbnail
+                      screenshot={screenshot}
+                      loadThumbnail={loadScreenshotThumbnail}
+                    />
+                    <figcaption className="trace-incident-export__shot-caption">
+                      {caption ? (
+                        <span className="trace-incident-export__shot-caption-text">
+                          {caption}
+                        </span>
+                      ) : (
+                        <span className="trace-incident-export__muted">Sin leyenda</span>
+                      )}
+                      <span className="trace-incident-export__shot-meta">
+                        {dimensions ? <span>{dimensions}</span> : null}
+                        <span
+                          className="trace-incident-export__shot-path"
+                          title={`Ruta relativa en el paquete: ${screenshot.path}`}
+                        >
+                          <code className="trace-incident-export__mono">
+                            {screenshot.path}
+                          </code>
+                        </span>
+                      </span>
+                    </figcaption>
+                  </figure>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+
+      <section
+        className="trace-incident-export__card"
+        aria-labelledby={summaryTitleId}
+      >
+        <div className="trace-incident-export__card-head">
+          <div>
+            <h3 id={summaryTitleId} className="trace-incident-export__card-title">
+              Resumen del paquete
+            </h3>
+            <p className="trace-incident-export__card-lead">
+              Contenido fijo y capturas explícitas que generará trace-incident. Los nombres
+              de salida se crean en el destino elegido sin sobrescribir.
+            </p>
+          </div>
+        </div>
+
+        <dl className="trace-incident-export__output-grid">
+          <div>
+            <dt>Carpeta del paquete</dt>
+            <dd>
+              <code className="trace-incident-export__mono">{packageDirName}/</code>
+            </dd>
+          </div>
+          <div>
+            <dt>Archivo ZIP</dt>
+            <dd>
+              <code className="trace-incident-export__mono">{zipFileName}</code>
+            </dd>
+          </div>
+        </dl>
+
+        <div className="trace-incident-export__summary-grid">
+          <div className="trace-incident-export__summary-block">
+            <h4 className="trace-incident-export__subtitle">Documentos fijos</h4>
+            <ul className="trace-incident-export__doc-list">
+              {INCIDENT_FIXED_DOCUMENTS.map((document) => (
+                <li key={document.file}>
+                  <div className="trace-incident-export__doc-head">
+                    <code className="trace-incident-export__mono">{document.file}</code>
+                    <span>{document.title}</span>
+                  </div>
+                  <p>{document.description}</p>
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          <div className="trace-incident-export__summary-column">
+            <div className="trace-incident-export__summary-block">
+              <h4 className="trace-incident-export__subtitle">
+                PNG seleccionados ({selectedOrdered.length})
+              </h4>
+              {selectedOrdered.length === 0 ? (
+                <p className="trace-incident-export__muted">
+                  Ninguno. El paquete se generará sin imágenes; la selección vacía es
+                  válida.
+                </p>
+              ) : (
+                <ul className="trace-incident-export__selected-list">
+                  {session.screenshots
+                    .filter((screenshot) => selectedSet.has(screenshot.id))
+                    .map((screenshot) => (
+                      <li key={screenshot.id}>
+                        <code className="trace-incident-export__mono">
+                          {screenshot.id}
+                        </code>
+                        <span aria-hidden="true"> → </span>
+                        <code className="trace-incident-export__mono">
+                          {screenshot.path}
+                        </code>
+                      </li>
+                    ))}
+                </ul>
+              )}
+              <p className="trace-incident-export__field-help">
+                Solo se leen y copian los PNG marcados. No se leen ni copian logs ni
+                capturas no seleccionadas.
+              </p>
+            </div>
+
+            <div className="trace-incident-export__summary-block">
+              <h4 className="trace-incident-export__subtitle">
+                Anotaciones de revisión
+              </h4>
+              {reviewError ? (
+                <p
+                  id={reviewErrorId}
+                  className="trace-incident-export__alert trace-incident-export__alert--inline"
+                  role="alert"
+                >
+                  <IconAlert size={14} />
+                  <span>{reviewError}</span>
+                </p>
+              ) : reviewState.review === null ? (
+                <p className="trace-incident-export__muted">
+                  Sin revisión guardada: el paquete registrará esta ausencia como
+                  incertidumbre.
+                </p>
+              ) : (
+                <>
+                  <dl className="trace-incident-export__review-grid">
+                    <div>
+                      <dt>Resultado esperado</dt>
+                      <dd>{reviewSummary.hasExpected ? "Incluido" : "Vacío"}</dd>
+                    </div>
+                    <div>
+                      <dt>Resultado observado</dt>
+                      <dd>{reviewSummary.hasObserved ? "Incluido" : "Vacío"}</dd>
+                    </div>
+                    <div>
+                      <dt>Marcas de bug</dt>
+                      <dd>{reviewSummary.markerCount}</dd>
+                    </div>
+                    <div>
+                      <dt>Notas de bug</dt>
+                      <dd>{reviewSummary.noteCount}</dd>
+                    </div>
+                  </dl>
+                  <p className="trace-incident-export__field-help">
+                    Las anotaciones del tester se exportan como afirmaciones humanas
+                    separadas de las observaciones de la sesión.
+                  </p>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <p className="trace-incident-export__package-note">
+          El paquete no incluye logs y tampoco declara compatibilidad con JUMP:{" "}
+          <code className="trace-incident-export__mono">steps.json</code> usa el esquema
+          declarativo propio{" "}
+          <code className="trace-incident-export__mono">trace-incident-steps</code> v1.
+          Límites duros: {MAX_SELECTED_SCREENSHOTS} PNG, 32 MiB por PNG y 128 MiB en total;
+          nunca se sobrescribe una salida existente.
+        </p>
+      </section>
+
+      <section
+        className="trace-incident-export__card trace-incident-export__warning"
+        role="note"
+        aria-labelledby={warningTitleId}
+      >
+        <div className="trace-incident-export__warning-head">
+          <span className="trace-incident-export__warning-icon" aria-hidden="true">
+            <IconAlert size={18} />
+          </span>
+          <div>
+            <h3 id={warningTitleId} className="trace-incident-export__card-title">
+              Advertencia sobre metadatos y texto
+            </h3>
+            <p className="trace-incident-export__card-lead">
+              El paquete está pensado para compartirse; revisa su contenido antes de
+              enviarlo.
+            </p>
+          </div>
+        </div>
+        <ul className="trace-incident-export__warning-list">
+          <li>
+            <strong>Metadatos en PNG:</strong> las capturas seleccionadas se copian con sus
+            bytes originales y pueden conservar metadatos internos (por ejemplo, chunks de
+            texto u otra información incrustada).
+          </li>
+          <li>
+            <strong>Texto libre:</strong> el paquete incluye texto de la sesión y de la
+            revisión (títulos, etiquetas, leyendas, esperado, observado y notas de bug). La
+            redacción automática es heurística y no sustituye una revisión previa.
+          </li>
+          <li>
+            <strong>Integridad, no autenticación:</strong> el manifiesto y el ZIP detectan
+            cambios accidentales, pero no firman ni autentican el origen de la evidencia.
+          </li>
+        </ul>
+      </section>
+
+      <section
+        className="trace-incident-export__card"
+        aria-labelledby={exportTitleId}
+      >
+        <div className="trace-incident-export__card-head">
+          <div>
+            <h3 id={exportTitleId} className="trace-incident-export__card-title">
+              Destino y exportación
+            </h3>
+            <p className="trace-incident-export__card-lead">
+              Elige una carpeta con el selector nativo del anfitrión y confirma la
+              exportación. La ruta no pasa por la interfaz.
+            </p>
+          </div>
+        </div>
+
+        <div className="trace-incident-export__destination-row">
+          <button
+            type="button"
+            className="trace-incident-export__btn trace-incident-export__btn--outline"
+            onClick={() => {
+              void handleChooseDestination();
+            }}
+            disabled={choosingDestination || exporting}
+            aria-busy={choosingDestination}
+            aria-describedby={destinationHelpId}
+          >
+            {choosingDestination ? (
+              <span className="trace-incident-export__spinner" aria-hidden="true" />
+            ) : (
+              <IconFolder size={15} />
+            )}
+            <span>
+              {choosingDestination
+                ? "Abriendo selector…"
+                : destination
+                  ? "Cambiar destino…"
+                  : "Elegir destino…"}
+            </span>
+          </button>
+          <div
+            className="trace-incident-export__destination-status"
+            role="status"
+            aria-live="polite"
+            data-destination-selected={destination ? "true" : "false"}
+          >
+            {destination ? (
+              <>
+                <strong>Destino elegido:</strong>{" "}
+                {destination.displayName ?? "Carpeta local elegida"}{" "}
+                <span className="trace-incident-export__muted">
+                  · selección opaca sin rutas
+                </span>
+              </>
+            ) : (
+              <span>Ningún destino elegido todavía.</span>
+            )}
+          </div>
+        </div>
+        <p id={destinationHelpId} className="trace-incident-export__field-help">
+          El anfitrión abre el selector nativo y devuelve una selección opaca; la interfaz
+          nunca recibe ni envía rutas del sistema.
+        </p>
+
+        {destinationError ? (
+          <div
+            className="trace-incident-export__alert"
+            role="alert"
+            data-destination-error="true"
+          >
+            <IconAlert size={15} />
+            <span>{destinationError}</span>
+          </div>
+        ) : null}
+
+        {isPending ? (
+          <div
+            id={pendingReviewId}
+            className="trace-incident-export__notice trace-incident-export__notice--warning"
+            role="alert"
+          >
+            <IconAlert size={15} />
+            <span>
+              Hay notas o cambios de revisión pendientes de guardar. Guarda la revisión
+              antes de exportar el incidente para que el paquete incluya las anotaciones
+              definitivas.
+            </span>
+          </div>
+        ) : null}
+
+        <div className="trace-incident-export__export-actions">
+          <button
+            type="button"
+            className="trace-incident-export__btn trace-incident-export__btn--primary"
+            onClick={() => {
+              void handleExport();
+            }}
+            disabled={!canExport}
+            aria-busy={exporting}
+            aria-describedby={exportDescribedBy}
+          >
+            {exporting ? (
+              <span className="trace-incident-export__spinner" aria-hidden="true" />
+            ) : (
+              <IconPackage size={15} />
+            )}
+            <span>{exporting ? "Exportando incidente…" : "Exportar incidente"}</span>
+          </button>
+          <p id={exportHelpId} className="trace-incident-export__field-help">
+            {exportHelpMessage}
+          </p>
+        </div>
+
+        {outcome?.kind === "error" ? (
+          <div
+            className="trace-incident-export__alert"
+            role="alert"
+            data-export-status="error"
+            data-error-code={outcome.code ?? undefined}
+          >
+            <IconAlert size={16} />
+            <span>{outcome.message}</span>
+          </div>
+        ) : null}
+
+        {outcome?.kind === "success" ? (
+          <div
+            className="trace-incident-export__success"
+            role="status"
+            data-export-status="success"
+          >
+            <span className="trace-incident-export__success-icon" aria-hidden="true">
+              <IconCheck size={18} />
+            </span>
+            <div className="trace-incident-export__success-body">
+              <h4 className="trace-incident-export__subtitle">Incidente exportado</h4>
+              <p>Se crearon el paquete y el ZIP en el destino elegido.</p>
+              <dl className="trace-incident-export__result-grid">
+                <div>
+                  <dt>Carpeta del paquete</dt>
+                  <dd>
+                    <code className="trace-incident-export__mono">
+                      {outcome.result.package_dir_name}
+                    </code>
+                  </dd>
+                </div>
+                <div>
+                  <dt>Archivo ZIP</dt>
+                  <dd>
+                    <code className="trace-incident-export__mono">
+                      {outcome.result.zip_file_name}
+                    </code>
+                  </dd>
+                </div>
+                <div>
+                  <dt>SHA-256 del ZIP</dt>
+                  <dd className="trace-incident-export__hash">
+                    <code className="trace-incident-export__mono">
+                      {outcome.result.zip_sha256}
+                    </code>
+                  </dd>
+                </div>
+                <div>
+                  <dt>Capturas incluidas</dt>
+                  <dd>
+                    {outcome.result.selected_screenshots.length === 0
+                      ? "Ninguna (paquete sin PNG)"
+                      : `${outcome.result.selected_screenshots.length} ${
+                          outcome.result.selected_screenshots.length === 1
+                            ? "captura incluida"
+                            : "capturas incluidas"
+                        }`}
+                  </dd>
+                </div>
+              </dl>
+              {outcome.result.selected_screenshots.length > 0 ? (
+                <ul className="trace-incident-export__result-shots">
+                  {outcome.result.selected_screenshots.map((screenshot) => (
+                    <li key={screenshot.screenshot_id}>
+                      <code className="trace-incident-export__mono">
+                        {screenshot.screenshot_id}
+                      </code>
+                      <span aria-hidden="true"> → </span>
+                      <code className="trace-incident-export__mono">
+                        {screenshot.package_path}
+                      </code>
+                      <span className="trace-incident-export__muted">
+                        {` · ${screenshot.width}×${screenshot.height} px`}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+      </section>
+    </section>
+  );
+}
+
+/**
+ * Componente reutilizable para exportar un incidente desde la revisión TRACE.
+ * Valida la sesión, delega miniaturas por ID, destino nativo y exportación en
+ * callbacks del anfitrión, y muestra resumen, advertencias y estados.
+ */
+export function IncidentExport(props: IncidentExportProps) {
+  const heading = props.heading ?? DEFAULT_HEADING;
+  const validation = useMemo(() => {
+    try {
+      return { ok: true as const, session: validateInteractionSession(props.session) };
+    } catch (error) {
+      return { ok: false as const, error };
+    }
+  }, [props.session]);
+
+  if (!validation.ok) {
+    return (
+      <IncidentExportFatal
+        heading={heading}
+        error={validation.error}
+        className={props.className}
+      />
+    );
+  }
+
+  return (
+    <IncidentExportWorkspace
+      key={incidentSessionIdentity(validation.session)}
+      {...props}
+      heading={heading}
+      session={validation.session}
+    />
+  );
+}
