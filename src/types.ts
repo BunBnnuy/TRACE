@@ -11,7 +11,7 @@ export interface WindowInfo {
 
 export type LoadPhase = "loading" | "ready" | "error";
 
-export type AppView = "workspace" | "review" | "settings";
+export type AppView = "workspace" | "projects" | "review" | "settings";
 
 export interface CaptureRequest {
   handle: string;

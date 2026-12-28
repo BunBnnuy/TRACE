@@ -14,6 +14,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "icons": "node scripts/generate-icons.mjs",
+    "test:catalog:ui": "node tests/catalog-ui/run-catalog-ui-tests.mjs",
     "test:replay:ui": "node tests/replay-ui/run-replay-ui-tests.mjs",
     "test:review:ui": "node tests/review/run-review-ui-tests.mjs",
     "test:repro:ui": "node tests/repro-integration-ui/run-repro-integration-ui-tests.mjs"

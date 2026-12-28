@@ -1,6 +1,6 @@
 import { APP_VERSION } from "../config";
 import type { AppView } from "../types";
-import { IconSearch, IconShield, IconTarget, TraceMark } from "./Icons";
+import { IconFolder, IconSearch, IconShield, IconTarget, TraceMark } from "./Icons";
 
 interface SidebarProps {
   activeView: AppView;
@@ -34,6 +34,20 @@ export function Sidebar({ activeView, reviewDirty, onSelectView }: SidebarProps)
           <span className="app-nav__body">
             <span className="app-nav__title">Nueva sesión</span>
             <span className="app-nav__desc">Captura puntual y sesión manual</span>
+          </span>
+        </button>
+        <button
+          type="button"
+          className={`app-nav__item${activeView === "projects" ? " app-nav__item--active" : ""}`}
+          aria-current={activeView === "projects" ? "page" : undefined}
+          onClick={() => onSelectView("projects")}
+        >
+          <span className="app-nav__icon" aria-hidden="true">
+            <IconFolder size={15} />
+          </span>
+          <span className="app-nav__body">
+            <span className="app-nav__title">Proyectos</span>
+            <span className="app-nav__desc">Catálogo QA local y referencias</span>
           </span>
         </button>
         <button

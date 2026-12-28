@@ -10,6 +10,7 @@ import {
   IconRefresh,
 } from "./components/Icons";
 import { InteractionPanel } from "./components/InteractionPanel";
+import { ProjectsPage } from "./components/ProjectsPage";
 import { ReplayPanel } from "./components/ReplayPanel";
 import { ReviewPage } from "./components/ReviewPage";
 import { SelectionPanel } from "./components/SelectionPanel";
@@ -65,6 +66,8 @@ import {
   saveReview,
   type OpenedReviewBundle,
 } from "./lib/review";
+import { openCatalogReferenceInReview } from "./lib/catalog";
+import { CatalogHostError } from "./features/catalog";
 import { filterWindows } from "./lib/windows";
 import { cancelAnalysis } from "./lib/analysis";
 import type {
@@ -918,6 +921,65 @@ function App() {
     void openReviewPackage("exported");
   }, [openReviewPackage]);
 
+  const handleOpenCatalogSession = useCallback(
+    async (referenceId: number) => {
+      if (reviewOpeningRef.current) {
+        throw new CatalogHostError(
+          "review_open_in_progress",
+          "Ya se está abriendo un paquete en revisión. Espera a que termine.",
+        );
+      }
+      const currentPhase = interactionPhaseRef.current;
+      if (currentPhase === "active" || currentPhase === "paused" || currentPhase === "stopping") {
+        throw new CatalogHostError(
+          "interaction_active",
+          "Hay una sesión manual grabando o en pausa. Detenla antes de abrir otra sesión en revisión.",
+        );
+      }
+      const currentReplayPhase = replayPhaseRef.current;
+      if (
+        currentReplayPhase === "active" ||
+        currentReplayPhase === "paused" ||
+        currentReplayPhase === "stopping"
+      ) {
+        throw new CatalogHostError(
+          "replay_active",
+          "Hay una captura retroactiva en curso. Detenla antes de abrir otra sesión en revisión.",
+        );
+      }
+      if (reviewDirty && !confirmDiscardReview()) {
+        return;
+      }
+      reviewOpeningRef.current = true;
+      setReviewOpening(true);
+      setReviewError(null);
+      try {
+        const opened = await openCatalogReferenceInReview(referenceId);
+        const previousToken = activeReviewTokenRef.current;
+        if (previousToken && previousToken !== opened.token) {
+          void cancelAnalysis(previousToken);
+          void closeReviewBundle(previousToken);
+        }
+        activeReviewTokenRef.current = opened.token;
+        screenshotCacheRef.current.clear();
+        setReviewBundle(opened);
+        setSavedReview(opened.review);
+        setReviewDirty(false);
+        setView("review");
+      } catch (error) {
+        if (error instanceof CatalogHostError) throw error;
+        throw new CatalogHostError(
+          "review_open_failed",
+          "No se pudo abrir la sesión verificada en revisión. Vuelve a intentarlo.",
+        );
+      } finally {
+        reviewOpeningRef.current = false;
+        setReviewOpening(false);
+      }
+    },
+    [confirmDiscardReview, reviewDirty],
+  );
+
   const handleReviewDirtyChange = useCallback((isDirty: boolean) => {
     setReviewDirty(isDirty);
   }, []);
@@ -1106,6 +1168,15 @@ function App() {
             <IconChevronRight size={14} />
             <button
               type="button"
+              className={`topbar__crumb${view === "projects" ? " topbar__crumb--active" : ""}`}
+              aria-current={view === "projects" ? "page" : undefined}
+              onClick={() => handleSelectView("projects")}
+            >
+              Proyectos
+            </button>
+            <IconChevronRight size={14} />
+            <button
+              type="button"
               className={`topbar__crumb${view === "review" ? " topbar__crumb--active" : ""}`}
               aria-current={view === "review" ? "page" : undefined}
               onClick={() => handleSelectView("review")}
@@ -1133,7 +1204,13 @@ function App() {
           </div>
         </header>
 
-        {view === "review" ? (
+        {view === "projects" ? (
+          <ProjectsPage
+            interactionPhase={interaction.phase}
+            replayPhase={replay.phase}
+            onOpenVerifiedSession={handleOpenCatalogSession}
+          />
+        ) : view === "review" ? (
           <ReviewPage
             bundle={reviewBundle}
             savedReview={savedReview}

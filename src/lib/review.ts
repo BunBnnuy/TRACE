@@ -69,7 +69,7 @@ function parseReviewShape(raw: unknown): SessionReviewDraft {
   };
 }
 
-function parseOpenedBundle(raw: unknown): OpenedReviewBundle {
+export function parseOpenedReviewBundle(raw: unknown): OpenedReviewBundle {
   if (!isRecord(raw)) {
     throw new ReviewBridgeError("El motor nativo devolvió un paquete inesperado.");
   }
@@ -126,7 +126,7 @@ export async function chooseReviewBundle(): Promise<OpenedReviewBundle | null> {
   try {
     const payload = await invoke<unknown>("choose_review_bundle");
     if (payload === null || payload === undefined) return null;
-    return parseOpenedBundle(payload);
+    return parseOpenedReviewBundle(payload);
   } catch (error) {
     throw normalizeNativeError(
       error,
@@ -140,7 +140,7 @@ export async function openReviewExportedBundle(): Promise<OpenedReviewBundle> {
   requireTauri();
   try {
     const payload = await invoke<unknown>("open_review_exported");
-    return parseOpenedBundle(payload);
+    return parseOpenedReviewBundle(payload);
   } catch (error) {
     throw normalizeNativeError(
       error,

@@ -1,6 +1,6 @@
 //! Implementación SQLite del catálogo de proyectos y referencias.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
@@ -691,6 +691,17 @@ impl Catalog {
     /// Devuelve una referencia por identificador, sin consultar el sistema de archivos.
     pub fn get_reference(&self, reference_id: i64) -> Result<CatalogReference, CatalogError> {
         reference_by_id_conn(&self.conn, reference_id)
+    }
+
+    /// Resuelve la raíz privada de una referencia para uso interno del anfitrión.
+    ///
+    /// El anfitrión backend puede usar esta ruta para abrir en revisión una
+    /// sesión previamente verificada. La ruta no debe serializarse, registrarse
+    /// ni enviarse al frontend; el catálogo no comprueba aquí la integridad ni
+    /// modifica el paquete.
+    pub fn resolve_reference_root(&self, reference_id: i64) -> Result<PathBuf, CatalogError> {
+        reference_with_root_by_id(&self.conn, reference_id)
+            .map(|record| PathBuf::from(record.private_root))
     }
 
     /// Lista o busca referencias de un proyecto con paginación.

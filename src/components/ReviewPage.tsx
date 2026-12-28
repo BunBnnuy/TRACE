@@ -21,6 +21,7 @@ import { ReproductionPlanSection } from "./ReproductionPlanSection";
 
 interface ExportedIncidentContext {
   token: string;
+  bundleToken: string;
   sessionId: string;
   selection: IncidentExportSelection;
   selectionKey: string;
@@ -71,6 +72,7 @@ export function ReviewPage({
   const activeExport =
     bundle &&
     exportedIncident &&
+    exportedIncident.bundleToken === bundle.token &&
     exportedIncident.sessionId === bundle.sessionId &&
     exportedIncident.selectionKey === currentSelectionKey
       ? exportedIncident
@@ -95,6 +97,7 @@ export function ReviewPage({
       const copiedSelection = copyIncidentExportSelection(selection);
       setExportedIncident({
         token: result.package_token,
+        bundleToken: bundle.token,
         sessionId: result.session_id,
         selection: copiedSelection,
         selectionKey: reproductionSelectionKey(copiedSelection),
@@ -224,7 +227,9 @@ export function ReviewPage({
                 selection={activeExport.selection}
               />
             </>
-          ) : exportedIncident && exportedIncident.sessionId === bundle.sessionId ? (
+          ) : exportedIncident &&
+            exportedIncident.bundleToken === bundle.token &&
+            exportedIncident.sessionId === bundle.sessionId ? (
             <section
               className="card repro-section repro-section--stale"
               role="status"
