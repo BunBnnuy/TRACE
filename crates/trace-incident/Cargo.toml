@@ -1,0 +1,16 @@
+[package]
+name = "trace-incident"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "TRACE: exportación local, portable y declarativa de paquetes de incidente desde sesiones validadas trace-evidence v0.2/v0.3 y anotaciones de review"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+trace-evidence = { path = "../trace-evidence" }
+png = "=0.18.1"
+sha2 = "=0.11.3"
+
+[lints.rust]
+unsafe_code = "forbid"
