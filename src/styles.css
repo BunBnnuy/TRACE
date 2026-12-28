@@ -183,7 +183,7 @@ button:disabled {
   padding: 0 2px;
 }
 
-.brand > svg {
+.brand > .trace-mark {
   flex: 0 0 auto;
   filter: drop-shadow(0 8px 16px rgba(0, 0, 0, 0.28));
 }

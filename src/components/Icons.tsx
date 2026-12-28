@@ -1,4 +1,5 @@
 import type { ReactNode, SVGProps } from "react";
+import tracieMark from "../../docs/assets/trace.png";
 
 interface IconProps extends Omit<SVGProps<SVGSVGElement>, "children"> {
   size?: number;
@@ -27,42 +28,15 @@ function IconBase({ size = 18, children, ...props }: IconProps & { children: Rea
 
 export function TraceMark({ size = 42 }: { size?: number }) {
   return (
-    <svg
-      xmlns="http://www.w3.org/2000/svg"
+    <img
+      className="trace-mark"
+      src={tracieMark}
       width={size}
       height={size}
-      viewBox="0 0 40 40"
+      alt=""
       aria-hidden="true"
-      focusable="false"
-    >
-      <defs>
-        <linearGradient id="trace-mark-bg" x1="4" y1="2" x2="36" y2="38" gradientUnits="userSpaceOnUse">
-          <stop offset="0" stopColor="#1A3945" />
-          <stop offset="1" stopColor="#0B171E" />
-        </linearGradient>
-      </defs>
-      <rect x="1" y="1" width="38" height="38" rx="11" fill="url(#trace-mark-bg)" stroke="rgba(255,255,255,0.16)" />
-      <path
-        d="M11 15V11H15M25 11H29V15M29 25V29H25M15 29H11V25"
-        fill="none"
-        stroke="#67DFC9"
-        strokeWidth="2.2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <circle
-        cx="20"
-        cy="20"
-        r="7.9"
-        fill="none"
-        stroke="#5B82FF"
-        strokeWidth="3"
-        strokeDasharray="35 14.6"
-        strokeLinecap="round"
-        transform="rotate(-58 20 20)"
-      />
-      <circle cx="20" cy="20" r="3.3" fill="#FF7D5E" />
-    </svg>
+      draggable={false}
+    />
   );
 }
 
