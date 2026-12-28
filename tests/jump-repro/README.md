@@ -22,7 +22,7 @@ y no modificó configuración MCP. Lo verificado y lo pendiente se registra en
 | `run-offline.ps1` | Compila la app y ejecuta las pruebas de estado sin lanzar GUI. |
 | `verify-trace-mcp.ps1` | Genera un paquete sintético con `trace-incident` y verifica `trace-mcp` real por stdio. |
 | `query-trace-mcp.ps1` | Cliente stdio mínimo para consultar un paquete con el `trace-mcp` real. |
-| `jump-ejecucion.js` | Plantilla para una llamada `execute` de JUMP; no se ejecutó en esta preparación. |
+| `jump-ejecucion.js` | Plantilla para una llamada `execute` de JUMP; no se ejecutó en la preparación offline inicial. |
 | `fixture-gen/` | Generador Rust offline del paquete sintético usado por `verify-trace-mcp.ps1`. |
 
 ## 1. Escenario sintético
@@ -334,19 +334,31 @@ JUMP. Sustituir `runDir` por `C:\trace-jump-repro\run-01` (o la ruta real sin
 barras finales). La plantilla usa únicamente API documentada de JUMP:
 
 - `jump.launch(app, { args, waitForWindow, timeoutMs })`
-- `jump.focus(windowId)`
+- `jump.focus(windowId)` y `jump.waitForFocus({ id: windowId }, { timeoutMs })`
+- `jump.state()` inmediatamente antes de cada clic físico para comprobar que
+  la ventana sintética conserva el primer plano
 - `jump.waitForElement({ window, role, name, enabled, timeoutMs })`
-- `jump.uia.find({ window, role, name })` y `jump.uia.click(id)`
+- `jump.uia.find({ window, role, name })` para localizar el control y su rectángulo
+- `jump.click(x, y, { screen: true, button, count, holdMs })` en el centro del control
 - `jump.wait(ms)`
-- `jump.screenshot({ window })`
+- `jump.screenshot({ window })` solo de la ventana sintética
 - `jump.waitForWindowClosed(windowId, { timeoutMs })`
+
+La plantilla ejecuta los cuatro pasos conocidos y documentados de este caso; no
+es una prueba ciega ni descubre controles o acciones por su cuenta. Se endureció
+tras la ronda gráfica real: verifica el foco efectivo al inicio, valida que el
+rectángulo del control sea finito, positivo y quede dentro de la ventana, y
+comprueba el primer plano inmediatamente antes de cada clic físico —incluido
+`Cerrar ventana`—; si el foco se perdió, aborta sin hacer clic.
 
 No usa teclado, portapapeles, `uia.setValue`, `uia.invoke`, flows ni acceso a
 archivos desde JavaScript. Lanza la app dos veces con `--mode buggy` y
 `--mode fixed`, con `--result` en `$run\results\buggy.json` y
 `$run\results\fixed.json`; hace los mismos cuatro clics por nombre/rol,
 comprueba el estado visible, adjunta una captura de la ventana y cierra la app
-con su botón. La plantilla **no se ejecutó durante esta preparación**.
+con su botón. La preparación offline inicial no la ejecutó; la ronda gráfica
+posterior usó pasos conocidos, no una prueba ciega, y se registró localmente en
+`logs/jump-graphical.md` (no publicado).
 
 Verificación objetiva final, independiente del texto que devuelva el agente:
 
@@ -439,11 +451,12 @@ No se puede afirmar éxito ni fallo cuando:
 
 ## 5. Límites de esta preparación
 
-- No se abrió la app WinForms ni TRACE; no se comprobó visualmente la ventana
-  real ni el layout a distintos DPI.
-- No se ejecutó JUMP, no se llamó a su MCP y no se validó la plantilla
-  `jump-ejecucion.js` en escritorio; solo se revisó contra la documentación
-  pública local de JUMP y se verificó la sintaxis de los scripts offline.
+- La preparación offline inicial no abrió la app WinForms ni TRACE. La ronda
+  gráfica real posterior se ejecutó en Windows y se registró localmente en
+  `logs/jump-graphical.md` (registro local no publicado, fuera de este commit).
+- La ronda gráfica usó pasos conocidos de este caso; no fue una prueba ciega.
+- No se comprobó el layout a distintos DPI; la ventana se verificó en el
+  escritorio de la corrida.
 - El paquete de `fixture-gen` sirve para verificar `trace-mcp`; no sustituye
   una captura real de TRACE con UIA.
 - Los identificadores de paso esperados (`step-000003`, `step-000009`, etc.)
