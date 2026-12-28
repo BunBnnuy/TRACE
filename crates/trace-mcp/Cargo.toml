@@ -1,0 +1,24 @@
+[package]
+name = "trace-mcp"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "TRACE: servidor MCP stdio local y de solo lectura sobre un paquete de incidente exportado y seleccionado al iniciar"
+
+[dependencies]
+base64 = "0.22.1"
+rmcp = { version = "=3.17.1", default-features = false, features = ["server", "transport-io"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.55.1", default-features = false, features = ["io-std", "rt-multi-thread", "sync"] }
+trace-analysis = { path = "../trace-analysis" }
+trace-repro = { path = "../trace-repro" }
+
+[dev-dependencies]
+png = "=0.18.1"
+sha2 = "=0.11.3"
+trace-evidence = { path = "../trace-evidence" }
+trace-incident = { path = "../trace-incident" }
+
+[lints.rust]
+unsafe_code = "forbid"
