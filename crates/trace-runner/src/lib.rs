@@ -1,0 +1,92 @@
+//! # trace-runner - ejecución local restringida de análisis con Claude Code
+//! CLI (y evaluación bloqueada de Codex CLI y OpenCode) sobre entradas
+//! aprobadas de `trace-analysis`
+//!
+//! Biblioteca Rust independiente que consume una vista previa preparada por
+//! `trace-analysis` (base `adab967`) y define el camino seguro para ejecutar
+//! un análisis local con CLIs de agentes:
+//!
+//! 1. [`ApprovedAnalysis::approve`] toma posesión de una
+//!    [`trace_analysis::ModelInputPreview`], serializa el contexto aprobado y
+//!    **reverifica** cada fotografía seleccionada (SHA-256, cabecera PNG,
+//!    dimensiones y coherencia exacta con `observations.images` y
+//!    `evidence_index`).
+//! 2. [`ClaudeExecutable::select`] y [`CodexExecutable::select`] exigen una
+//!    ruta absoluta explícita a un ejecutable nativo PE/ELF/Mach-O, sin
+//!    scripts, `PATH`, enlaces ni shell.
+//! 3. [`ClaudeRunner::run`] es el **adaptador real habilitado**: usa un
+//!    directorio temporal vacío, hereda solo variables de perfil de usuario
+//!    (sin credenciales leídas por TRACE), comprueba con plazo y salida
+//!    acotados que `--help` anuncia las opciones restringidas
+//!    (`--tools ""`, `--restricted`, `--safe-mode`, `--strict-mcp-config`,
+//!    `--disable-slash-commands`, `--no-chrome`, `--no-session-persistence`,
+//!    `--permission-prompts none`, `--print`, `--input-format stream-json`,
+//!    `--output-format stream-json`, `--verbose`, `--json-schema`, `--model`
+//!    y `--effort`), envía el contexto aprobado y las imágenes reverificadas
+//!    en línea por `stdin` como `stream-json`, reverifica el SHA-256 del
+//!    ejecutable justo antes de lanzarlo, analiza `stdout` como NDJSON
+//!    acotado (exige un único `system/init` sin herramientas distintas de
+//!    `StructuredOutput` y `mcp_servers` vacío, ignora otros eventos y exige
+//!    un único `result` final) y valida la respuesta y sus citas con
+//!    `trace-analysis`.
+//! 4. [`CodexRunner::run`] sigue **bloqueado**: `codex-cli 0.180.0` no
+//!    documenta un modo sin herramientas y la salida local de
+//!    `codex features list` / `codex debug prompt-input` muestra herramientas
+//!    restantes aun desactivando las funciones indicadas. Devuelve siempre
+//!    [`RunnerError::RestrictedModeUnavailable`] antes de crear temporales o
+//!    lanzar procesos. OpenCode tampoco tiene un modo CLI documentado sin
+//!    herramientas y no se implementa adaptador.
+//! 5. El conducto de proceso es código de producción reutilizable entre
+//!    adaptadores: sin shell, con `CREATE_NO_WINDOW` y job object de Windows
+//!    (`win32job`, API segura) que termina el árbol de procesos al cancelar,
+//!    agotar el plazo, exceder límites o finalizar; con límites acotados de
+//!    tiempo y salida, y temporales limpiados también ante errores.
+//!
+//! ## Garantías de privacidad
+//!
+//! - Al proceso de Claude solo se envían por `stdin` el contexto aprobado y
+//!   las imágenes seleccionadas y reverificadas en línea; no se escriben
+//!   imágenes ni rutas del paquete en disco. [`ClaudeRunner`] no lee, copia ni
+//!   registra credenciales: solo pasa la lista blanca de variables de perfil
+//!   al proceso hijo para que el CLI use su propia sesión existente.
+//! - `stdout`/`stderr` se cuentan con cotas; nunca aparecen en errores,
+//!   metadatos ni registros. La respuesta estructurada se extrae acotada del
+//!   flujo NDJSON final y se valida antes de devolverla; el límite de
+//!   `stdout` es 1 MiB por defecto y 2 MiB máximo para acomodar la respuesta
+//!   repetida en `assistant`/`result` sin perder cotas duras.
+//! - [`RunnerError`] usa códigos y mensajes estáticos; no incluye contenido de
+//!   evidencia, respuestas, IDs inventados, rutas locales ni salida del
+//!   proceso.
+//! - [`RunOutcome`] implementa `Debug` mostrando solo [`RunMetadata`].
+//! - No se escribe ningún registro en disco.
+//!
+//! Véase `README.md` para la API completa, la lista blanca de entorno, la
+//! verificación local de opciones y las limitaciones detalladas.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod approval;
+mod claude;
+mod error;
+mod executable;
+mod plan;
+mod process;
+mod runner;
+mod workspace;
+
+pub mod limits;
+
+pub use approval::ApprovedAnalysis;
+pub use claude::{
+    claude_isolation_capability, ClaudeEffort, ClaudeIsolationCapability, ClaudeRunner,
+    CLAUDE_INHERITED_ENV_VARS, CLAUDE_REQUIRED_HELP_OPTIONS, CLAUDE_RESPONSE_JSON_SCHEMA,
+};
+pub use error::RunnerError;
+pub use executable::{ClaudeExecutable, CodexExecutable};
+pub use limits::*;
+pub use plan::{
+    codex_isolation_capability, IsolationCapability, BLOCKED_REASON, RESPONSE_JSON_SCHEMA,
+};
+pub use process::CancellationToken;
+pub use runner::{CodexRunner, RunMetadata, RunOutcome};

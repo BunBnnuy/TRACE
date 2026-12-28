@@ -1,0 +1,22 @@
+[package]
+name = "trace-runner"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "TRACE: ejecución local restringida y acotada de análisis con Claude Code CLI (y evaluación bloqueada de Codex/OpenCode) sobre entradas aprobadas de trace-analysis"
+
+[dependencies]
+png = "=0.18.1"
+serde_json = "1.0"
+sha2 = "=0.11.3"
+trace-analysis = { path = "../trace-analysis" }
+
+[target.'cfg(windows)'.dependencies]
+win32job = "=2.1.0"
+
+[dev-dependencies]
+trace-evidence = { path = "../trace-evidence" }
+trace-incident = { path = "../trace-incident" }
+
+[lints.rust]
+unsafe_code = "forbid"
