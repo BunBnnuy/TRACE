@@ -144,6 +144,12 @@ impl CliDiscoveryManager {
         Ok(report)
     }
 
+    /// Copia en memoria de las ubicaciones explícitas para el resolvedor de
+    /// proveedores del backend; nunca se serializa ni se registra.
+    pub(crate) fn explicit_locations_snapshot(&self) -> Vec<PathBuf> {
+        self.lock().explicit_locations.clone()
+    }
+
     #[cfg(test)]
     pub(crate) fn explicit_location_count(&self) -> usize {
         self.lock().explicit_locations.len()

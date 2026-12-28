@@ -223,6 +223,7 @@ export function makeIncidentExportResult(
   return {
     package_dir: `C:\\host\\salida\\${packageDirName}`,
     package_dir_name: packageDirName,
+    package_token: `analysis-package-test-${session.session_id}`,
     zip_path: `C:\\host\\salida\\${packageDirName}.zip`,
     zip_file_name: `${packageDirName}.zip`,
     zip_sha256: options.zipSha256 ?? ZIP_SHA,

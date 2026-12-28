@@ -8,6 +8,7 @@ import {
 import type { SavedApplicationLogs } from "../features/logs";
 import type { OpenedReviewBundle } from "../lib/review";
 import { IconAlert, IconCheck, IconFolder, IconRefresh, IconShield } from "./Icons";
+import { AnalysisSection } from "./AnalysisSection";
 import { IncidentExportSection } from "./IncidentExportSection";
 import { LogReviewPanel } from "./LogReviewPanel";
 
@@ -37,12 +38,14 @@ export function ReviewPage({
   const [sessionDirty, setSessionDirty] = useState(false);
   const [logsDirty, setLogsDirty] = useState(false);
   const [savedLogs, setSavedLogs] = useState<SavedApplicationLogs | null>(null);
+  const [analysisPackageToken, setAnalysisPackageToken] = useState<string | null>(null);
   const combinedDirty = sessionDirty || logsDirty;
 
   useEffect(() => {
     setSessionDirty(false);
     setLogsDirty(false);
     setSavedLogs(null);
+    setAnalysisPackageToken(null);
   }, [bundle?.token]);
 
   useEffect(() => {
@@ -149,7 +152,19 @@ export function ReviewPage({
             savedReview={savedReview}
             savedLogs={savedLogs}
             hasPendingReviewChanges={hasPendingReviewChanges || combinedDirty}
+            onExported={(result) => {
+              if (result.session_id === bundle.sessionId) {
+                setAnalysisPackageToken(result.package_token);
+              }
+            }}
           />
+          {analysisPackageToken ? (
+            <AnalysisSection
+              key={`analysis-${analysisPackageToken}`}
+              token={analysisPackageToken}
+              sessionId={bundle.sessionId}
+            />
+          ) : null}
         </>
       ) : (
         <section className="review-feature-grid" aria-label="Capacidades de la revisión local">

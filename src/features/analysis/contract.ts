@@ -181,6 +181,10 @@ export const ANALYSIS_FINDING_KINDS = [
 ] as const;
 export type AnalysisFindingKind = (typeof ANALYSIS_FINDING_KINDS)[number];
 
+/** Valores de esfuerzo opcionales admitidos por trace-runner para Claude. */
+export const ANALYSIS_EFFORT_VALUES = ["low", "medium", "high", "xhigh", "max"] as const;
+export type AnalysisEffort = (typeof ANALYSIS_EFFORT_VALUES)[number];
+
 /** Códigos públicos y estables de `AnalysisError::code()`. */
 export const ANALYSIS_ERROR_CODES = [
   "io_error",
@@ -219,6 +223,52 @@ export const ANALYSIS_ERROR_CODES = [
   "invalid_response",
   "unknown_evidence_id",
   "serialization_error",
+  "analysis_task_failed",
+  "invalid_analysis_token",
+  "analysis_session_mismatch",
+  "analysis_preview_missing",
+  "analysis_context_mismatch",
+  "analysis_busy",
+  "analysis_provider_unavailable",
+  "analysis_report_missing",
+  "invalid_executable_path",
+  "executable_not_regular",
+  "executable_not_native",
+  "executable_inspection_failed",
+  "executable_changed",
+  "invalid_limits",
+  "restricted_options_missing",
+  "restricted_mode_unavailable",
+  "invalid_model",
+  "invalid_effort",
+  "request_encoding_failed",
+  "stdin_too_large",
+  "context_too_large",
+  "selected_image_reverification_failed",
+  "approved_input_mismatch",
+  "temp_workspace_failed",
+  "temp_io_error",
+  "process_spawn_failed",
+  "process_wait_failed",
+  "process_timed_out",
+  "process_cancelled",
+  "process_output_limit_exceeded",
+  "process_failed",
+  "response_too_large",
+  "response_missing",
+  "response_not_regular",
+  "response_read_failed",
+  "response_envelope_invalid",
+  "invalid_provider_metadata",
+  "invalid_preview",
+  "report_too_large",
+  "invalid_package_directory",
+  "unsafe_destination",
+  "destination_already_exists",
+  "claude_not_detected",
+  "native_executable_not_found",
+  "provider_detection_failed",
+  "provider_not_supported",
 ] as const;
 export type AnalysisErrorCode = (typeof ANALYSIS_ERROR_CODES)[number];
 
@@ -255,6 +305,10 @@ export interface AnalysisProvider {
   description?: string;
   /** `true` externo, `false` local declarado, ausente si no consta. */
   externalProcessing?: boolean;
+  /** `false` si el anfitrión lo declara no disponible; ausente equivale a elegible. */
+  available?: boolean;
+  /** Código estático opcional del motivo de no disponibilidad. */
+  unavailableReason?: string;
 }
 
 /** Metadatos de `SelectedImage` sin bytes PNG. */
@@ -884,7 +938,7 @@ export function validateProviders(value: unknown): AnalysisProvider[] {
       obj,
       path,
       ["id", "name"],
-      ["description", "externalProcessing"],
+      ["description", "externalProcessing", "available", "unavailableReason"],
     );
     const id = expectString(obj.id, `${path}.id`);
     if (!isValidProviderId(id)) fail(`${path}.id`, "no es un identificador de proveedor válido");
@@ -905,6 +959,20 @@ export function validateProviders(value: unknown): AnalysisProvider[] {
         obj.externalProcessing,
         `${path}.externalProcessing`,
       );
+    }
+    if (hasDefined(obj, "available")) {
+      provider.available = expectBoolean(obj.available, `${path}.available`);
+    }
+    if (hasDefined(obj, "unavailableReason")) {
+      const reason = expectBoundedText(
+        obj.unavailableReason,
+        `${path}.unavailableReason`,
+        200,
+      );
+      if (CONTROL_CHARS_RE.test(reason)) {
+        fail(`${path}.unavailableReason`, "no puede contener caracteres de control");
+      }
+      if (reason.length > 0) provider.unavailableReason = reason;
     }
     return provider;
   });

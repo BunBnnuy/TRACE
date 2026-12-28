@@ -213,8 +213,15 @@ pub(crate) async fn save_review(
 pub(crate) fn close_review_bundle(
     state: State<'_, ReviewManager>,
     logs: State<'_, crate::logs::LogsManager>,
+    incident: State<'_, crate::incident::IncidentManager>,
+    analysis: State<'_, crate::analysis::AnalysisManager>,
     token: String,
 ) {
+    // Cambiar de sesión o cerrar el paquete cancela el trabajo activo y
+    // descarta vistas previas, informes y tokens de paquetes exportados.
+    analysis.inner().cancel_for_bundle(&token);
+    let removed_tokens = incident.inner().invalidate_bundle_exports(&token);
+    analysis.inner().invalidate_tokens(&removed_tokens);
     state.inner().remove(&token);
     logs.invalidate_session_token(&token);
 }

@@ -49,6 +49,7 @@ import {
   type OpenedReviewBundle,
 } from "./lib/review";
 import { filterWindows } from "./lib/windows";
+import { cancelAnalysis } from "./lib/analysis";
 import type {
   AppView,
   CompletedCapture,
@@ -454,6 +455,8 @@ function App() {
       if (view === "review") {
         if (!confirmDiscardReview()) return;
         setReviewDirty(false);
+        const activeToken = activeReviewTokenRef.current;
+        if (activeToken) void cancelAnalysis(activeToken);
       }
       setView(nextView);
     },
@@ -473,6 +476,7 @@ function App() {
         if (!opened) return;
         const previousToken = activeReviewTokenRef.current;
         if (previousToken && previousToken !== opened.token) {
+          void cancelAnalysis(previousToken);
           void closeReviewBundle(previousToken);
         }
         activeReviewTokenRef.current = opened.token;
@@ -585,7 +589,10 @@ function App() {
   useEffect(() => {
     return () => {
       const token = activeReviewTokenRef.current;
-      if (token) void closeReviewBundle(token);
+      if (token) {
+        void cancelAnalysis(token);
+        void closeReviewBundle(token);
+      }
     };
   }, []);
 

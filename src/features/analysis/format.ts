@@ -51,7 +51,67 @@ export const ANALYSIS_ERROR_MESSAGES: Record<AnalysisErrorCode, string> = {
   invalid_response: "La respuesta del análisis no cumple el esquema o los límites esperados.",
   unknown_evidence_id: "La respuesta del análisis cita evidencia que no existe en la vista previa.",
   serialization_error: "No se pudo serializar el contexto del análisis.",
+  analysis_task_failed: "La tarea nativa de análisis no pudo completarse. Inténtalo de nuevo.",
+  invalid_analysis_token: "El paquete exportado ya no está disponible para análisis. Exporta el incidente de nuevo.",
+  analysis_session_mismatch: "El paquete exportado pertenece a otra sesión.",
+  analysis_preview_missing: "Prepara y revisa la vista previa antes de solicitar el análisis.",
+  analysis_context_mismatch: "El texto confirmado o la selección no coinciden con la vista previa preparada. Vuelve a preparar la vista previa.",
+  analysis_busy: "Ya hay un análisis en curso. Espera o cancélalo antes de iniciar otro.",
+  analysis_provider_unavailable: "El proveedor seleccionado no está disponible para análisis en este equipo.",
+  analysis_report_missing: "Todavía no hay un informe generado para este análisis.",
+  invalid_executable_path: "La ruta del ejecutable de Claude no es válida.",
+  executable_not_regular: "El ejecutable de Claude no es un archivo regular seguro.",
+  executable_not_native: "El archivo elegido para Claude no es un ejecutable nativo compatible.",
+  executable_inspection_failed: "No se pudo inspeccionar el ejecutable de Claude.",
+  executable_changed: "El ejecutable de Claude cambió después de verificarlo. Vuelve a intentarlo.",
+  invalid_limits: "Los límites de ejecución del análisis no son válidos.",
+  restricted_options_missing: "El ejecutable de Claude no anuncia todas las opciones restringidas necesarias.",
+  restricted_mode_unavailable: "El proveedor no permite un modo restringido verificado sin herramientas.",
+  invalid_model: "El identificador de modelo no es válido.",
+  invalid_effort: "El nivel de esfuerzo no es uno de los valores admitidos.",
+  request_encoding_failed: "No se pudo preparar la solicitud del análisis.",
+  stdin_too_large: "El contexto y las imágenes seleccionadas superan el límite de envío al analizador.",
+  context_too_large: "El contexto aprobado supera el límite permitido.",
+  selected_image_reverification_failed: "Una imagen seleccionada no superó la verificación de integridad antes de enviarla.",
+  approved_input_mismatch: "La entrada aprobada no coincide con el contexto verificado.",
+  temp_workspace_failed: "No se pudo preparar el entorno temporal aislado del análisis.",
+  temp_io_error: "Falló una operación en el entorno temporal aislado del análisis.",
+  process_spawn_failed: "No se pudo iniciar el ejecutable de Claude.",
+  process_wait_failed: "Falló la espera del proceso de análisis.",
+  process_timed_out: "El análisis superó el tiempo máximo permitido y se detuvo.",
+  process_cancelled: "El análisis fue cancelado y el proceso se detuvo.",
+  process_output_limit_exceeded: "La salida del analizador superó el límite permitido y se detuvo.",
+  process_failed: "El analizador terminó con un error.",
+  response_too_large: "La respuesta del análisis supera el tamaño máximo permitido.",
+  response_missing: "El analizador no devolvió una respuesta final.",
+  response_not_regular: "La respuesta final del analizador no es un archivo regular seguro.",
+  response_read_failed: "No se pudo leer la respuesta del analizador.",
+  response_envelope_invalid: "La salida del analizador no cumple el formato estructurado esperado.",
+  invalid_provider_metadata: "Los metadatos del proveedor para el informe no son válidos.",
+  invalid_preview: "La vista previa no es coherente para generar el informe.",
+  report_too_large: "El informe generado supera el tamaño máximo permitido.",
+  invalid_package_directory: "La carpeta del paquete exportado no es válida para guardar el informe.",
+  unsafe_destination: "El destino del informe contiene un enlace o punto de reanálisis no permitido.",
+  destination_already_exists: "Ya existe un informe junto al paquete. No se sobrescribe nada.",
+  claude_not_detected: "No se detectó un ejecutable de Claude Code. Añádelo en Configuración o instálalo en PATH.",
+  native_executable_not_found: "Se encontró Claude, pero no un ejecutable nativo válido. Elige claude.exe en Configuración.",
+  provider_detection_failed: "No se pudo detectar el ejecutable de Claude con la configuración local.",
+  provider_not_supported: "Este proveedor no tiene un adaptador habilitado en TRACE.",
 };
+
+/** Motivos estáticos de indisponibilidad de proveedor traducidos en la UI. */
+export const PROVIDER_UNAVAILABLE_MESSAGES: Record<string, string> = {
+  claude_not_detected: ANALYSIS_ERROR_MESSAGES.claude_not_detected,
+  native_executable_not_found: ANALYSIS_ERROR_MESSAGES.native_executable_not_found,
+  provider_detection_failed: ANALYSIS_ERROR_MESSAGES.provider_detection_failed,
+  restricted_mode_unavailable: ANALYSIS_ERROR_MESSAGES.restricted_mode_unavailable,
+  provider_not_supported: ANALYSIS_ERROR_MESSAGES.provider_not_supported,
+};
+
+export function describeProviderUnavailable(reason: string | undefined): string {
+  if (!reason) return "No disponible en esta versión.";
+  return PROVIDER_UNAVAILABLE_MESSAGES[reason] ?? "No disponible en esta versión.";
+}
 
 export function describeAnalysisError(error: unknown, fallback: string): string {
   const code = extractAnalysisErrorCode(error);

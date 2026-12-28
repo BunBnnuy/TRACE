@@ -10,6 +10,7 @@ import type {
   SessionReviewDraft,
 } from "../features/review";
 import type { SavedApplicationLogs } from "../features/logs";
+import type { IncidentExportResult } from "../features/incident-export";
 import { chooseIncidentDestination, exportIncident } from "../lib/incident";
 import { loadReviewScreenshot } from "../lib/review";
 
@@ -19,6 +20,7 @@ interface IncidentExportSectionProps {
   savedReview: SessionReviewDraft | null;
   savedLogs: SavedApplicationLogs | null;
   hasPendingReviewChanges: boolean;
+  onExported?: (result: IncidentExportResult) => void;
 }
 
 /**
@@ -31,6 +33,7 @@ export function IncidentExportSection({
   savedReview,
   savedLogs,
   hasPendingReviewChanges,
+  onExported,
 }: IncidentExportSectionProps) {
   const thumbnailCacheRef = useRef(new Map<string, Promise<ReviewImageResource>>());
 
@@ -64,6 +67,7 @@ export function IncidentExportSection({
       loadScreenshotThumbnail={loadThumbnail}
       onChooseDestination={handleChooseDestination}
       onExportIncident={handleExportIncident}
+      onExported={onExported}
       heading="Exportar incidente"
       className="review-page__incident-export"
     />

@@ -18,6 +18,7 @@ use crate::error::RunnerError;
 const HEADER_PROBE_BYTES: usize = 4096;
 const REPARSE_POINT_ATTRIBUTE: u32 = 0x400;
 
+#[derive(Clone)]
 struct VerifiedNative {
     path: PathBuf,
     bytes: u64,
@@ -75,6 +76,7 @@ impl CodexExecutable {
 /// La ruta se canonicaliza y se guarda junto a su tamaño y SHA-256. No se
 /// ejecuta nada durante [`ClaudeExecutable::select`]; antes de cada proceso el
 /// runner reverifica el SHA-256 completo.
+#[derive(Clone)]
 pub struct ClaudeExecutable {
     inner: VerifiedNative,
 }

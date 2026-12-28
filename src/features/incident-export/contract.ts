@@ -184,6 +184,8 @@ export interface IncidentExportResult {
   /** Ruta local devuelta por el anfitrión; la interfaz no la muestra. */
   package_dir: string;
   package_dir_name: string;
+  /** Token opaco del paquete exportado para el análisis; nunca es una ruta. */
+  package_token: string;
   /** Ruta local del ZIP devuelta por el anfitrión; la interfaz no la muestra. */
   zip_path: string;
   zip_file_name: string;
@@ -479,6 +481,7 @@ export function validateIncidentExportResult(
   assertExactKeys(root, "resultado", [
     "package_dir",
     "package_dir_name",
+    "package_token",
     "zip_path",
     "zip_file_name",
     "zip_sha256",
@@ -490,6 +493,17 @@ export function validateIncidentExportResult(
 
   const package_dir = expectNonEmptyStringNoControl(root.package_dir, "package_dir", 4096);
   const zip_path = expectNonEmptyStringNoControl(root.zip_path, "zip_path", 4096);
+  const package_token = expectNonEmptyStringNoControl(
+    root.package_token,
+    "package_token",
+    120,
+  );
+  if (
+    !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(package_token) ||
+    package_token.includes("..")
+  ) {
+    fail("package_token", "debe ser un token opaco sin rutas");
+  }
   const package_dir_name = expectString(root.package_dir_name, "package_dir_name");
   const zip_file_name = expectString(root.zip_file_name, "zip_file_name");
   const zip_sha256 = expectSha256(root.zip_sha256, "zip_sha256");
@@ -695,6 +709,7 @@ export function validateIncidentExportResult(
   return {
     package_dir,
     package_dir_name,
+    package_token,
     zip_path,
     zip_file_name,
     zip_sha256,

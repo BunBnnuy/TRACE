@@ -1,0 +1,777 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use trace_analysis::{FindingKind, ModelResponse, ResponseFinding};
+use trace_cli::DiscoveryRequest;
+use trace_runner::{
+    ApprovedAnalysis, CancellationToken, ClaudeEffort, RunMetadata, RunOutcome, RunnerError,
+};
+
+use super::logic::{
+    claude_availability_with_request, open_package_view, prepare_preview,
+    provider_views_with_availability, resolve_claude_executable_with_request, run_analysis_core,
+    save_report, AnalysisExecutor, AnalysisManager, PrepareAnalysisSubmission,
+    RunAnalysisSubmission, ERROR_BUSY, ERROR_CONTEXT_MISMATCH, ERROR_PREVIEW_MISSING,
+    ERROR_PROVIDER_UNAVAILABLE, ERROR_REPORT_MISSING, ERROR_SESSION_MISMATCH,
+    REASON_CLAUDE_NOT_DETECTED, REASON_CODEX_BLOCKED, REASON_NATIVE_NOT_FOUND,
+    REASON_OPENCODE_UNSUPPORTED,
+};
+use crate::cli_discovery::CliDiscoveryManager;
+use crate::incident::logic::{ExportedPackageRef, IncidentManager};
+
+#[path = "../../../crates/trace-analysis/tests/common/mod.rs"]
+mod common;
+
+const SESSION_ID: &str = "TRACE-SINTETICA-02";
+
+fn make_package() -> (common::TempDir, PathBuf) {
+    let temp = common::TempDir::new("analysis-bridge");
+    let package_dir = common::base_v02_with_logs_export(
+        &temp,
+        &["shot-inicial", "shot-despues"],
+        &["entry-10-aaaaaaaaaaaaaaaa", "entry-12-cccccccccccccccc"],
+        "El botón debía guardar",
+        "El botón no guardó",
+    );
+    (temp, package_dir)
+}
+
+fn package_ref(token: &str, package_dir: &Path) -> ExportedPackageRef {
+    ExportedPackageRef {
+        token: token.to_owned(),
+        path: package_dir.to_path_buf(),
+        session_id: SESSION_ID.to_owned(),
+        bundle_token: "bundle-analysis-test".to_owned(),
+    }
+}
+
+fn prepare_submission(screens: &[&str], logs: &[&str]) -> PrepareAnalysisSubmission {
+    PrepareAnalysisSubmission {
+        session_id: SESSION_ID.to_owned(),
+        request: super::logic::AnalysisRequestPayload {
+            selected_screenshots: screens.iter().map(|value| (*value).to_owned()).collect(),
+            selected_log_entries: logs.iter().map(|value| (*value).to_owned()).collect(),
+        },
+    }
+}
+
+fn run_submission(context_json: &str) -> RunAnalysisSubmission {
+    RunAnalysisSubmission {
+        session_id: SESSION_ID.to_owned(),
+        provider_id: "claude_code".to_owned(),
+        request: super::logic::AnalysisRequestPayload {
+            selected_screenshots: vec!["shot-inicial".to_owned()],
+            selected_log_entries: vec!["entry-10-aaaaaaaaaaaaaaaa".to_owned()],
+        },
+        context_json: context_json.to_owned(),
+        model: None,
+        effort: None,
+    }
+}
+
+fn valid_response(evidence_id: &str) -> ModelResponse {
+    ModelResponse {
+        summary: "Resumen sintético del análisis".to_owned(),
+        findings: vec![ResponseFinding {
+            statement: "Hallazgo sintético respaldado por la captura".to_owned(),
+            kind: FindingKind::Observation,
+            evidence_ids: vec![evidence_id.to_owned()],
+        }],
+        limitations: vec!["Limitación sintética".to_owned()],
+    }
+}
+
+fn run_outcome(response: ModelResponse) -> RunOutcome {
+    RunOutcome {
+        response,
+        metadata: RunMetadata {
+            exit_code: Some(0),
+            elapsed_ms: 12,
+            stdout_bytes: 128,
+            stderr_bytes: 0,
+            response_bytes: 64,
+            selected_images: 1,
+            citations: 1,
+        },
+    }
+}
+
+struct ImmediateExecutor {
+    response: ModelResponse,
+    calls: AtomicUsize,
+    seen_model: Mutex<Option<String>>,
+    seen_effort: Mutex<Option<ClaudeEffort>>,
+}
+
+impl ImmediateExecutor {
+    fn new(response: ModelResponse) -> Self {
+        Self {
+            response,
+            calls: AtomicUsize::new(0),
+            seen_model: Mutex::new(None),
+            seen_effort: Mutex::new(None),
+        }
+    }
+}
+
+impl AnalysisExecutor for ImmediateExecutor {
+    fn execute(
+        &self,
+        _approved: ApprovedAnalysis,
+        model: Option<&str>,
+        effort: Option<ClaudeEffort>,
+        _cancel: &CancellationToken,
+    ) -> Result<RunOutcome, RunnerError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.seen_model.lock().unwrap() = model.map(str::to_owned);
+        *self.seen_effort.lock().unwrap() = effort;
+        Ok(run_outcome(self.response.clone()))
+    }
+}
+
+struct ErrorExecutor {
+    error: RunnerError,
+}
+
+impl AnalysisExecutor for ErrorExecutor {
+    fn execute(
+        &self,
+        _approved: ApprovedAnalysis,
+        _model: Option<&str>,
+        _effort: Option<ClaudeEffort>,
+        _cancel: &CancellationToken,
+    ) -> Result<RunOutcome, RunnerError> {
+        Err(self.error.clone())
+    }
+}
+
+struct BlockingExecutor {
+    started: Mutex<Option<Sender<()>>>,
+    release: Mutex<Receiver<()>>,
+    response: ModelResponse,
+}
+
+impl AnalysisExecutor for BlockingExecutor {
+    fn execute(
+        &self,
+        _approved: ApprovedAnalysis,
+        _model: Option<&str>,
+        _effort: Option<ClaudeEffort>,
+        _cancel: &CancellationToken,
+    ) -> Result<RunOutcome, RunnerError> {
+        if let Some(sender) = self.started.lock().unwrap().take() {
+            let _ = sender.send(());
+        }
+        self.release
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| RunnerError::ProcessWaitFailed)?;
+        Ok(run_outcome(self.response.clone()))
+    }
+}
+
+struct CancelExecutor {
+    started: Mutex<Option<Sender<()>>>,
+}
+
+impl AnalysisExecutor for CancelExecutor {
+    fn execute(
+        &self,
+        _approved: ApprovedAnalysis,
+        _model: Option<&str>,
+        _effort: Option<ClaudeEffort>,
+        cancel: &CancellationToken,
+    ) -> Result<RunOutcome, RunnerError> {
+        if let Some(sender) = self.started.lock().unwrap().take() {
+            let _ = sender.send(());
+        }
+        while !cancel.is_cancelled() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        Err(RunnerError::ProcessCancelled)
+    }
+}
+
+fn tree_snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .expect("leer directorio")
+            .map(|entry| entry.expect("entrada").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("ruta relativa")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(relative, fs::read(&path).expect("leer archivo"));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[test]
+fn exported_package_tokens_are_opaque_and_tied_to_bundle() {
+    let (_temp, package_dir) = make_package();
+    let incident = IncidentManager::default();
+    let token_a = incident.register_exported_package(&package_dir, SESSION_ID, "bundle-a");
+    let token_b = incident.register_exported_package(&package_dir, SESSION_ID, "bundle-b");
+    assert_ne!(token_a, token_b);
+    assert!(token_a.starts_with("analysis-package-"));
+    assert!(!token_a.contains(&package_dir.to_string_lossy().to_string()));
+
+    let resolved = incident.exported_package(&token_a).expect("token propio");
+    assert_eq!(resolved.path, package_dir);
+    assert_eq!(resolved.session_id, SESSION_ID);
+    assert_eq!(resolved.bundle_token, "bundle-a");
+    assert_eq!(
+        incident.exported_package("token-ajeno").unwrap_err(),
+        "invalid_analysis_token"
+    );
+    assert_eq!(
+        incident.exported_package("").unwrap_err(),
+        "invalid_analysis_token"
+    );
+
+    let removed = incident.invalidate_bundle_exports("bundle-a");
+    assert_eq!(removed, vec![token_a.clone()]);
+    assert_eq!(
+        incident.exported_package(&token_a).unwrap_err(),
+        "invalid_analysis_token"
+    );
+    assert!(incident.exported_package(&token_b).is_ok());
+}
+
+#[test]
+fn opens_package_catalogs_without_paths_or_image_bytes() {
+    let (_temp, package_dir) = make_package();
+    let package = package_ref("pkg-catalogs", &package_dir);
+    let view = open_package_view(&package).expect("catálogos del paquete");
+    assert_eq!(view.session_id, SESSION_ID);
+    assert_eq!(view.contract_version, "0.2");
+    assert_eq!(view.screenshots.len(), 2);
+    assert_eq!(view.log_entries.len(), 2);
+    assert_eq!(view.screenshots[0].screenshot_id, "shot-inicial");
+    assert!(view.screenshots[0].bytes > 0);
+    assert_eq!(view.log_entries[0].entry_id, "entry-10-aaaaaaaaaaaaaaaa");
+
+    let json = serde_json::to_string(&view).expect("serializar catálogos");
+    assert!(!json.contains(&package_dir.to_string_lossy().to_string()));
+    assert!(!json.contains("C:\\\\"));
+    assert!(!json.contains("bytes_base64"));
+    assert!(!json.contains("PNG"));
+}
+
+#[test]
+fn prepares_preview_without_png_bytes_and_rejects_foreign_session() {
+    let (_temp, package_dir) = make_package();
+    let package = package_ref("pkg-preview", &package_dir);
+    let manager = AnalysisManager::default();
+    let submission = prepare_submission(&["shot-inicial"], &["entry-10-aaaaaaaaaaaaaaaa"]);
+    let preview = prepare_preview(&manager, &package, &submission).expect("vista previa");
+    assert!(preview.context.is_object());
+    assert!(preview
+        .context_json
+        .starts_with("{\"schema\":\"trace-analysis-model-input\""));
+    assert_eq!(preview.selected_images.len(), 1);
+    assert_eq!(preview.selected_images[0].screenshot_id, "shot-inicial");
+
+    let value = serde_json::to_value(&preview).expect("serializar vista previa");
+    let image = value["selected_images"][0].as_object().expect("imagen");
+    assert!(!image.contains_key("bytes"));
+    let mut keys: Vec<&str> = image.keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            "evidence_id",
+            "height",
+            "media_type",
+            "package_path",
+            "screenshot_id",
+            "sha256",
+            "width"
+        ]
+    );
+    let text = value.to_string();
+    assert!(!text.contains("C:\\\\"));
+    assert!(!text.contains("iVBORw0KGgo"));
+    assert!(!text.contains("BASE64"));
+
+    let foreign = PrepareAnalysisSubmission {
+        session_id: "TRACE-OTRA-99".to_owned(),
+        request: submission.request.clone(),
+    };
+    assert_eq!(
+        prepare_preview(&manager, &package, &foreign).unwrap_err(),
+        ERROR_SESSION_MISMATCH
+    );
+    assert_eq!(
+        prepare_preview(
+            &manager,
+            &ExportedPackageRef {
+                token: "pkg-preview-2".to_owned(),
+                path: package_dir.clone(),
+                session_id: "TRACE-OTRA-99".to_owned(),
+                bundle_token: "bundle-2".to_owned(),
+            },
+            &submission
+        )
+        .unwrap_err(),
+        ERROR_SESSION_MISMATCH
+    );
+}
+
+#[test]
+fn altered_context_foreign_token_and_other_selection_are_rejected() {
+    let (_temp, package_dir) = make_package();
+    let package = package_ref("pkg-confirm", &package_dir);
+    let manager = AnalysisManager::default();
+    let submission = prepare_submission(&["shot-inicial"], &["entry-10-aaaaaaaaaaaaaaaa"]);
+    let preview = prepare_preview(&manager, &package, &submission).expect("vista previa");
+    let executor = ImmediateExecutor::new(valid_response("image:shot-inicial"));
+
+    let mut altered = run_submission(&preview.context_json);
+    altered.context_json.push(' ');
+    assert_eq!(
+        run_analysis_core(&manager, &package, &altered, &executor).unwrap_err(),
+        ERROR_CONTEXT_MISMATCH
+    );
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
+
+    let mut other_selection = run_submission(&preview.context_json);
+    other_selection.request.selected_log_entries.clear();
+    assert_eq!(
+        run_analysis_core(&manager, &package, &other_selection, &executor).unwrap_err(),
+        ERROR_CONTEXT_MISMATCH
+    );
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
+
+    let foreign_package = package_ref("pkg-ajeno", &package_dir);
+    assert_eq!(
+        run_analysis_core(
+            &manager,
+            &foreign_package,
+            &run_submission(&preview.context_json),
+            &executor
+        )
+        .unwrap_err(),
+        ERROR_PREVIEW_MISSING
+    );
+    assert_eq!(
+        run_analysis_core(
+            &manager,
+            &package,
+            &RunAnalysisSubmission {
+                session_id: "TRACE-OTRA-99".to_owned(),
+                ..run_submission(&preview.context_json)
+            },
+            &executor
+        )
+        .unwrap_err(),
+        ERROR_SESSION_MISMATCH
+    );
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
+
+    let success = run_analysis_core(
+        &manager,
+        &package,
+        &run_submission(&preview.context_json),
+        &executor,
+    )
+    .expect("ejecución confirmada exacta");
+    assert_eq!(success.response.summary, "Resumen sintético del análisis");
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*executor.seen_model.lock().unwrap(), None);
+    assert_eq!(*executor.seen_effort.lock().unwrap(), None);
+}
+
+#[test]
+fn success_generates_report_and_explicit_save_writes_beside_package() {
+    let (_temp, package_dir) = make_package();
+    let package = package_ref("pkg-success", &package_dir);
+    let manager = AnalysisManager::default();
+    let preview = prepare_preview(
+        &manager,
+        &package,
+        &prepare_submission(&["shot-inicial"], &["entry-10-aaaaaaaaaaaaaaaa"]),
+    )
+    .expect("vista previa");
+    let executor = ImmediateExecutor::new(valid_response("image:shot-inicial"));
+    let mut submission = run_submission(&preview.context_json);
+    submission.model = Some("sonnet".to_owned());
+    submission.effort = Some("high".to_owned());
+    let before = tree_snapshot(&package_dir);
+
+    let result = run_analysis_core(&manager, &package, &submission, &executor).expect("análisis");
+    assert_eq!(
+        *executor.seen_model.lock().unwrap(),
+        Some("sonnet".to_owned())
+    );
+    assert_eq!(
+        *executor.seen_effort.lock().unwrap(),
+        Some(ClaudeEffort::High)
+    );
+    assert!(result.report.available);
+    assert_eq!(result.report.session_id, SESSION_ID);
+    assert_eq!(result.report.markdown_file_name, "AI_ANALYSIS.md");
+    assert_eq!(result.report.json_file_name, "ai-analysis.json");
+    assert!(result.report.markdown_bytes > 0);
+    assert_eq!(tree_snapshot(&package_dir), before, "el paquete no cambia");
+
+    let published = save_report(&manager, &package).expect("guardar informe");
+    assert_eq!(
+        published.directory_name,
+        format!("trace-report-{SESSION_ID}")
+    );
+    assert_eq!(published.markdown_file_name, "AI_ANALYSIS.md");
+    assert_eq!(published.json_file_name, "ai-analysis.json");
+    assert!(published.markdown_bytes > 0);
+    assert!(published.json_bytes > 0);
+    let published_json = serde_json::to_string(&published).expect("serializar publicación");
+    assert!(!published_json.contains("C:\\\\"));
+    assert!(!published_json.contains(&package_dir.to_string_lossy().to_string()));
+
+    let report_dir = package_dir
+        .parent()
+        .expect("padre")
+        .join(&published.directory_name);
+    let markdown = fs::read_to_string(report_dir.join("AI_ANALYSIS.md")).expect("markdown");
+    let report_json = fs::read_to_string(report_dir.join("ai-analysis.json")).expect("json");
+    assert!(markdown.contains("Resumen sintético del análisis"));
+    assert!(markdown.contains("sonnet"));
+    assert!(report_json.contains("\"provider_id\": \"claude_code\""));
+    assert!(!markdown.contains("C:\\\\"));
+    assert!(!report_json.contains("C:\\\\"));
+    assert_eq!(
+        tree_snapshot(&package_dir),
+        before,
+        "el paquete original intacto"
+    );
+    assert!(!package_dir.join("AI_ANALYSIS.md").exists());
+
+    assert_eq!(
+        save_report(&manager, &package).unwrap_err(),
+        "destination_already_exists"
+    );
+    assert_eq!(
+        save_report(&AnalysisManager::default(), &package).unwrap_err(),
+        ERROR_REPORT_MISSING
+    );
+    assert_eq!(
+        save_report(
+            &manager,
+            &ExportedPackageRef {
+                token: package.token.clone(),
+                session_id: "TRACE-OTRA-99".to_owned(),
+                ..package.clone()
+            }
+        )
+        .unwrap_err(),
+        ERROR_REPORT_MISSING
+    );
+}
+
+#[test]
+fn concurrent_execution_is_rejected_and_slot_recovers() {
+    let (_temp, package_dir) = make_package();
+    let package = package_ref("pkg-busy", &package_dir);
+    let manager = AnalysisManager::default();
+    let preview = prepare_preview(
+        &manager,
+        &package,
+        &prepare_submission(&["shot-inicial"], &["entry-10-aaaaaaaaaaaaaaaa"]),
+    )
+    .expect("vista previa");
+    let submission = run_submission(&preview.context_json);
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let blocking = BlockingExecutor {
+        started: Mutex::new(Some(started_tx)),
+        release: Mutex::new(release_rx),
+        response: valid_response("image:shot-inicial"),
+    };
+    let thread_manager = manager.clone();
+    let thread_package = package.clone();
+    let thread_submission = submission.clone();
+    let handle = thread::spawn(move || {
+        run_analysis_core(
+            &thread_manager,
+            &thread_package,
+            &thread_submission,
+            &blocking,
+        )
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("primer análisis iniciado");
+
+    let second = ImmediateExecutor::new(valid_response("image:shot-inicial"));
+    assert_eq!(
+        run_analysis_core(&manager, &package, &submission, &second).unwrap_err(),
+        ERROR_BUSY
+    );
+    assert_eq!(second.calls.load(Ordering::SeqCst), 0);
+
+    release_tx.send(()).expect("liberar primer análisis");
+    let first = handle
+        .join()
+        .expect("hilo")
+        .expect("primer análisis válido");
+    assert_eq!(first.response.summary, "Resumen sintético del análisis");
+
+    let third = ImmediateExecutor::new(valid_response("image:shot-inicial"));
+    run_analysis_core(&manager, &package, &submission, &third).expect("slot liberado");
+    assert_eq!(third.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn cancellation_cancels_token_and_clears_active_slot() {
+    let (_temp, package_dir) = make_package();
+    let package = package_ref("pkg-cancel", &package_dir);
+    let manager = AnalysisManager::default();
+    let preview = prepare_preview(
+        &manager,
+        &package,
+        &prepare_submission(&["shot-inicial"], &["entry-10-aaaaaaaaaaaaaaaa"]),
+    )
+    .expect("vista previa");
+    let submission = run_submission(&preview.context_json);
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let cancelling = CancelExecutor {
+        started: Mutex::new(Some(started_tx)),
+    };
+    let thread_manager = manager.clone();
+    let thread_package = package.clone();
+    let thread_submission = submission.clone();
+    let handle = thread::spawn(move || {
+        run_analysis_core(
+            &thread_manager,
+            &thread_package,
+            &thread_submission,
+            &cancelling,
+        )
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("análisis en curso");
+    assert!(!manager.cancel_active("otro-token"));
+    assert!(manager.cancel_active(&package.token));
+    let error = handle.join().expect("hilo").unwrap_err();
+    assert_eq!(error, "process_cancelled");
+    assert!(!manager.cancel_active(&package.token), "sin trabajo activo");
+
+    let after = ImmediateExecutor::new(valid_response("image:shot-inicial"));
+    run_analysis_core(&manager, &package, &submission, &after).expect("reintento tras cancelar");
+    assert_eq!(after.calls.load(Ordering::SeqCst), 1);
+
+    let removed = vec![package.token.clone()];
+    manager.invalidate_tokens(&removed);
+    assert_eq!(
+        run_analysis_core(&manager, &package, &submission, &after).unwrap_err(),
+        ERROR_PREVIEW_MISSING
+    );
+    assert_eq!(
+        save_report(&manager, &package).unwrap_err(),
+        ERROR_REPORT_MISSING
+    );
+}
+
+#[test]
+fn errors_are_static_safe_codes_and_invalid_response_is_not_reported() {
+    let (_temp, package_dir) = make_package();
+    let package = package_ref("pkg-errors", &package_dir);
+    let manager = AnalysisManager::default();
+    let preview = prepare_preview(
+        &manager,
+        &package,
+        &prepare_submission(&["shot-inicial"], &["entry-10-aaaaaaaaaaaaaaaa"]),
+    )
+    .expect("vista previa");
+    let base = run_submission(&preview.context_json);
+
+    let executor = ImmediateExecutor::new(valid_response("image:shot-inicial"));
+    let mut codex = base.clone();
+    codex.provider_id = "codex".to_owned();
+    assert_eq!(
+        run_analysis_core(&manager, &package, &codex, &executor).unwrap_err(),
+        ERROR_PROVIDER_UNAVAILABLE
+    );
+    let mut opencode = base.clone();
+    opencode.provider_id = "opencode".to_owned();
+    assert_eq!(
+        run_analysis_core(&manager, &package, &opencode, &executor).unwrap_err(),
+        ERROR_PROVIDER_UNAVAILABLE
+    );
+    let mut bad_model = base.clone();
+    bad_model.model = Some("modelo con espacios".to_owned());
+    assert_eq!(
+        run_analysis_core(&manager, &package, &bad_model, &executor).unwrap_err(),
+        "invalid_model"
+    );
+    let mut bad_effort = base.clone();
+    bad_effort.effort = Some("ultra".to_owned());
+    assert_eq!(
+        run_analysis_core(&manager, &package, &bad_effort, &executor).unwrap_err(),
+        "invalid_effort"
+    );
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
+
+    let failing = ErrorExecutor {
+        error: RunnerError::RestrictedModeUnavailable,
+    };
+    assert_eq!(
+        run_analysis_core(&manager, &package, &base, &failing).unwrap_err(),
+        "restricted_mode_unavailable"
+    );
+    let failing = ErrorExecutor {
+        error: RunnerError::ProcessFailed { exit_code: Some(7) },
+    };
+    assert_eq!(
+        run_analysis_core(&manager, &package, &base, &failing).unwrap_err(),
+        "process_failed"
+    );
+
+    let invented = ImmediateExecutor::new(valid_response("event:step-999999"));
+    let error = run_analysis_core(&manager, &package, &base, &invented).unwrap_err();
+    assert_eq!(error, "unknown_evidence_id");
+    assert!(!error.contains("999999"));
+    assert!(!error.contains("Resumen"));
+    assert_eq!(
+        save_report(&manager, &package).unwrap_err(),
+        ERROR_REPORT_MISSING,
+        "una respuesta inválida no genera informe"
+    );
+}
+
+#[test]
+fn provider_availability_uses_trace_cli_and_native_header() {
+    let temp = common::TempDir::new("analysis-provider");
+    let analysis = AnalysisManager::default();
+    let cli = CliDiscoveryManager::default();
+    let request = DiscoveryRequest::with_environment(None, Some(".EXE;.CMD".into()), Vec::new());
+
+    assert_eq!(
+        claude_availability_with_request(&analysis, &cli, request.clone()).unwrap_err(),
+        REASON_CLAUDE_NOT_DETECTED
+    );
+
+    let shim_dir = temp.path().join("solo-shim");
+    fs::create_dir_all(&shim_dir).expect("carpeta shim");
+    fs::write(shim_dir.join("claude.cmd"), b"@echo off\r\n").expect("shim sintético");
+    analysis.remember_provider_locations(&[shim_dir]);
+    assert_eq!(
+        claude_availability_with_request(&analysis, &cli, request.clone()).unwrap_err(),
+        REASON_NATIVE_NOT_FOUND
+    );
+
+    let native_dir = temp.path().join("nativo");
+    fs::create_dir_all(&native_dir).expect("carpeta nativa");
+    let mut pe = vec![0u8; 128];
+    pe[0] = b'M';
+    pe[1] = b'Z';
+    pe[60..64].copy_from_slice(&64u32.to_le_bytes());
+    pe[64..68].copy_from_slice(b"PE\0\0");
+    fs::write(native_dir.join("claude.exe"), &pe).expect("PE sintético");
+    analysis.remember_provider_locations(std::slice::from_ref(&native_dir));
+    assert!(claude_availability_with_request(&analysis, &cli, request.clone()).is_ok());
+    assert!(resolve_claude_executable_with_request(&analysis, &cli, request.clone()).is_ok());
+
+    // El estado de detección de Configuración también alimenta la resolución.
+    let cli_with_explicit = CliDiscoveryManager::default();
+    cli_with_explicit
+        .add_explicit_locations(vec![native_dir])
+        .expect("ubicación explícita sintética");
+    let analysis_via_cli = AnalysisManager::default();
+    assert!(
+        claude_availability_with_request(&analysis_via_cli, &cli_with_explicit, request).is_ok()
+    );
+
+    let views = provider_views_with_availability(Ok(()));
+    assert_eq!(views.len(), 3);
+    assert_eq!(views[0].id, "claude_code");
+    assert!(views[0].available);
+    assert_eq!(views[0].external_processing, Some(true));
+    assert_eq!(views[0].unavailable_reason, None);
+    assert!(!views[1].available);
+    assert_eq!(views[1].unavailable_reason, Some(REASON_CODEX_BLOCKED));
+    assert!(!views[2].available);
+    assert_eq!(
+        views[2].unavailable_reason,
+        Some(REASON_OPENCODE_UNSUPPORTED)
+    );
+
+    let views = provider_views_with_availability(Err(REASON_CLAUDE_NOT_DETECTED));
+    assert!(!views[0].available);
+    assert_eq!(
+        views[0].unavailable_reason,
+        Some(REASON_CLAUDE_NOT_DETECTED)
+    );
+    let json = serde_json::to_string(&views).expect("serializar proveedores");
+    assert!(!json.contains("C:\\\\"));
+    assert!(json.contains("\"externalProcessing\":true"));
+    assert!(json.contains("\"unavailableReason\":\"claude_not_detected\""));
+}
+
+#[test]
+fn cancel_for_bundle_and_invalidate_clean_work() {
+    let (_temp, package_dir) = make_package();
+    let mut package = package_ref("pkg-bundle", &package_dir);
+    package.bundle_token = "bundle-clean".to_owned();
+    let manager = Arc::new(AnalysisManager::default());
+    let preview = prepare_preview(
+        &manager,
+        &package,
+        &prepare_submission(&["shot-inicial"], &["entry-10-aaaaaaaaaaaaaaaa"]),
+    )
+    .expect("vista previa");
+    let submission = run_submission(&preview.context_json);
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let cancelling = CancelExecutor {
+        started: Mutex::new(Some(started_tx)),
+    };
+    let handle = {
+        let manager = manager.clone();
+        let package = package.clone();
+        let submission = submission.clone();
+        thread::spawn(move || run_analysis_core(&manager, &package, &submission, &cancelling))
+    };
+    started_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("análisis iniciado");
+    assert!(!manager.cancel_for_bundle("otro-bundle"));
+    assert!(manager.cancel_for_bundle("bundle-clean"));
+    assert_eq!(
+        handle.join().expect("hilo").unwrap_err(),
+        "process_cancelled"
+    );
+
+    manager.invalidate_tokens(&[package.token.clone()]);
+    assert_eq!(
+        run_analysis_core(
+            &manager,
+            &package,
+            &submission,
+            &ImmediateExecutor::new(valid_response("image:shot-inicial"))
+        )
+        .unwrap_err(),
+        ERROR_PREVIEW_MISSING
+    );
+}

@@ -98,6 +98,55 @@ export async function invoke(command: string, args?: unknown) {
         return await config.openSavedLogs(args);
       }
       return config.savedLogs ? clone(config.savedLogs) : null;
+    case "open_analysis_package":
+      if (config.openAnalysisError !== undefined) throw config.openAnalysisError;
+      if (typeof config.openAnalysisPackage === "function") {
+        return await config.openAnalysisPackage(args);
+      }
+      if (config.analysisCatalog) return clone(config.analysisCatalog);
+      return {
+        session_id: String((args as any)?.token ?? "").replace(/^analysis-package-test-/, ""),
+        contract_version: "0.2",
+        screenshots: [],
+        log_entries: [],
+      };
+    case "get_analysis_providers":
+      if (config.providersError !== undefined) throw config.providersError;
+      if (typeof config.analysisProviders === "function") {
+        return await config.analysisProviders();
+      }
+      return clone(
+        config.providers ?? [
+          {
+            id: "claude_code",
+            name: "Claude Code",
+            description: "Proveedor externo simulado para la prueba.",
+            externalProcessing: true,
+            available: false,
+            unavailableReason: "claude_not_detected",
+          },
+        ],
+      );
+    case "prepare_analysis_preview":
+      if (typeof config.prepareAnalysis === "function") {
+        return await config.prepareAnalysis(args);
+      }
+      throw { code: "analysis_preview_missing" };
+    case "run_analysis":
+      if (typeof config.runAnalysis === "function") {
+        return await config.runAnalysis(args);
+      }
+      throw { code: "analysis_provider_unavailable" };
+    case "cancel_analysis":
+      if (typeof config.cancelAnalysis === "function") {
+        return await config.cancelAnalysis(args);
+      }
+      return null;
+    case "save_analysis_report":
+      if (typeof config.saveAnalysis === "function") {
+        return await config.saveAnalysis(args);
+      }
+      throw { code: "analysis_report_missing" };
     default:
       throw `Comando nativo no simulado en la prueba de integración: ${command}`;
   }

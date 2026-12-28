@@ -243,6 +243,7 @@ export function createExportResult(
   return {
     package_dir: `C:\\host\\destino\\${packageDirName}`,
     package_dir_name: packageDirName,
+    package_token: `analysis-package-test-${session.session_id}`,
     zip_path: `C:\\host\\destino\\${packageDirName}.zip`,
     zip_file_name: `${packageDirName}.zip`,
     zip_sha256: zipSha,

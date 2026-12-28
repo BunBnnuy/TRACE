@@ -10,6 +10,7 @@ import "./analysis.css";
 import { AnalysisResults } from "./AnalysisResults";
 import type { EvidenceNavigationMarker } from "./AnalysisEvidenceDetail";
 import {
+  ANALYSIS_EFFORT_VALUES,
   ANALYSIS_INPUT_SCHEMA,
   ANALYSIS_INPUT_SCHEMA_VERSION,
   MAX_CONTEXT_JSON_BYTES,
@@ -35,6 +36,7 @@ import {
   OMISSION_LABELS,
   describeAnalysisContractError,
   describeAnalysisError,
+  describeProviderUnavailable,
   formatBytes,
   formatDimensions,
   formatInteger,
@@ -183,6 +185,8 @@ function AnalysisPreviewWorkspace({
   const providerHelpId = useId();
   const providerTitleId = useId();
   const providerFieldId = useId();
+  const modelFieldId = useId();
+  const effortFieldId = useId();
   const selectionTitleId = useId();
   const imagesTitleId = useId();
   const logsTitleId = useId();
@@ -196,6 +200,8 @@ function AnalysisPreviewWorkspace({
   const [selectedScreenshotIds, setSelectedScreenshotIds] = useState<string[]>([]);
   const [selectedLogEntryIds, setSelectedLogEntryIds] = useState<string[]>([]);
   const [providerId, setProviderId] = useState("");
+  const [modelValue, setModelValue] = useState("");
+  const [effortValue, setEffortValue] = useState("");
   const [preparing, setPreparing] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [preview, setPreview] = useState<AnalysisPreviewData | null>(null);
@@ -255,8 +261,10 @@ function AnalysisPreviewWorkspace({
     selectedScreenshotIds.length > 0 || selectedLogEntryIds.length > 0;
   const isBusy = preparing || analyzing;
   const canConfirm = preview !== null && !isBusy;
+  const selectedProviderAvailable =
+    selectedProvider !== null && selectedProvider.available !== false;
   const canAnalyze =
-    preview !== null && selectedProvider !== null && confirmed && !isBusy;
+    preview !== null && selectedProviderAvailable && confirmed && !isBusy;
   const activeEvidence =
     preview && activeEvidenceId
       ? (preview.context.evidence_index.find(
@@ -358,7 +366,10 @@ function AnalysisPreviewWorkspace({
   function handleProviderChange(event: ChangeEvent<HTMLSelectElement>): void {
     const nextId = event.target.value;
     if (nextId === providerId) return;
-    if (nextId !== "" && !providers.some((provider) => provider.id === nextId)) return;
+    const nextProvider =
+      nextId === "" ? null : providers.find((provider) => provider.id === nextId) ?? null;
+    if (nextId !== "" && !nextProvider) return;
+    if (nextProvider && nextProvider.available === false) return;
     const hadState = isBusy || preview !== null || result !== null || confirmed;
     invalidateEverything(
       hadState
@@ -366,6 +377,40 @@ function AnalysisPreviewWorkspace({
         : null,
     );
     setProviderId(nextId);
+  }
+
+  function handleModelChange(event: ChangeEvent<HTMLInputElement>): void {
+    if (isBusy) return;
+    const next = event.target.value;
+    if (next === modelValue) return;
+    setModelValue(next);
+    if (preview !== null || result !== null || confirmed) {
+      setConfirmed(false);
+      setResult(null);
+      setAnalysisError(null);
+      setActiveEvidenceId(null);
+      setNavigation(null);
+      setNotice(
+        "Cambió el modelo opcional: se invalidaron la confirmación y los resultados. Revisa de nuevo y confirma.",
+      );
+    }
+  }
+
+  function handleEffortChange(event: ChangeEvent<HTMLSelectElement>): void {
+    if (isBusy) return;
+    const next = event.target.value;
+    if (next === effortValue) return;
+    setEffortValue(next);
+    if (preview !== null || result !== null || confirmed) {
+      setConfirmed(false);
+      setResult(null);
+      setAnalysisError(null);
+      setActiveEvidenceId(null);
+      setNavigation(null);
+      setNotice(
+        "Cambió el esfuerzo opcional: se invalidaron la confirmación y los resultados. Revisa de nuevo y confirma.",
+      );
+    }
   }
 
   function handleConfirmChange(event: ChangeEvent<HTMLInputElement>): void {
@@ -463,11 +508,14 @@ function AnalysisPreviewWorkspace({
     const previewSnapshot = preview;
     const providerSnapshot = selectedProvider;
     const request = buildCurrentRequest();
+    const trimmedModel = modelValue.trim();
     const submission = {
       sessionId,
       providerId: providerSnapshot.id,
       request: copyAnalysisRequest(request),
       contextJson: previewSnapshot.context_json,
+      ...(trimmedModel.length > 0 ? { model: trimmedModel } : {}),
+      ...(effortValue.length > 0 ? { effort: effortValue } : {}),
     };
     const { token, controller } = startWork();
     setAnalyzing(true);
@@ -621,6 +669,8 @@ function AnalysisPreviewWorkspace({
       "Prepara una vista previa para poder confirmar el texto exacto que se compartirá.";
   } else if (!selectedProvider) {
     runHelpMessage = "Elige un proveedor para poder solicitar el análisis.";
+  } else if (selectedProvider.available === false) {
+    runHelpMessage = `El proveedor ${selectedProvider.name} no está disponible en esta versión.`;
   } else if (!confirmed) {
     runHelpMessage =
       "Marca la confirmación para habilitar la solicitud. Aún no se ha enviado nada.";
@@ -710,8 +760,14 @@ function AnalysisPreviewWorkspace({
                   : "Selecciona un proveedor…"}
               </option>
               {providers.map((provider) => (
-                <option key={provider.id} value={provider.id}>
-                  {provider.name}
+                <option
+                  key={provider.id}
+                  value={provider.id}
+                  disabled={provider.available === false}
+                >
+                  {provider.available === false
+                    ? `${provider.name} — No disponible: ${describeProviderUnavailable(provider.unavailableReason)}`
+                    : provider.name}
                 </option>
               ))}
             </select>
@@ -734,6 +790,53 @@ function AnalysisPreviewWorkspace({
                 {selectedProvider.description}
               </p>
             ) : null}
+          </div>
+        </div>
+
+        <div className="trace-analysis__provider-grid trace-analysis__provider-options">
+          <div className="trace-analysis__field">
+            <label htmlFor={modelFieldId} className="trace-analysis__label">
+              Modelo (opcional)
+            </label>
+            <input
+              id={modelFieldId}
+              className="trace-analysis__select"
+              type="text"
+              value={modelValue}
+              onChange={handleModelChange}
+              disabled={isBusy}
+              maxLength={128}
+              spellCheck={false}
+              autoComplete="off"
+              placeholder="Predeterminado del proveedor"
+              data-role="model-input"
+            />
+            <p className="trace-analysis__field-help">
+              Alias o identificador del modelo; trace-runner valida el valor antes de ejecutar.
+            </p>
+          </div>
+          <div className="trace-analysis__field">
+            <label htmlFor={effortFieldId} className="trace-analysis__label">
+              Esfuerzo (opcional)
+            </label>
+            <select
+              id={effortFieldId}
+              className="trace-analysis__select"
+              value={effortValue}
+              onChange={handleEffortChange}
+              disabled={isBusy}
+              data-role="effort-select"
+            >
+              <option value="">Predeterminado del proveedor</option>
+              {ANALYSIS_EFFORT_VALUES.map((effort) => (
+                <option key={effort} value={effort}>
+                  {effort}
+                </option>
+              ))}
+            </select>
+            <p className="trace-analysis__field-help">
+              Nivel de esfuerzo opcional admitido por trace-runner para Claude Code.
+            </p>
           </div>
         </div>
 
