@@ -4,7 +4,6 @@ import { idleReplayState } from "../../src/lib/replay";
 import "../../src/styles.css";
 import { createV03BundlePayload } from "../review/fixtures";
 
-type AnyFunction = (...args: any[]) => any;
 type AnyRecord = Record<string, any>;
 const w = window as any;
 
