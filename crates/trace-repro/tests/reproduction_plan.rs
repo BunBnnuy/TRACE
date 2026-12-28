@@ -846,3 +846,80 @@ fn bounds_truncate_steps_text_sizes_and_waits_deterministically() {
         &plan_varying.to_markdown().unwrap(),
     );
 }
+
+#[test]
+fn plan_consumes_redacted_package_with_screenshot_redacted_and_derivative_hash() {
+    let temp = TempDir::new("redacted-plan");
+    let original = make_png(4, 3, [10, 20, 30]);
+    let png_b = make_png(4, 3, [40, 50, 60]);
+    let png_c = make_png(4, 3, [70, 80, 90]);
+    let original_sha = sha256_hex(&original);
+    let sha_b = sha256_hex(&png_b);
+    let sha_c = sha256_hex(&png_c);
+    let session = base_v02_session(&[&original_sha, &sha_b, &sha_c]);
+    let source_root = temp.path().join("origen-censurado");
+    let session_sha = write_v02_bundle(
+        &source_root,
+        &session,
+        &[
+            ("screenshots/01-inicial.png", &original),
+            ("screenshots/02-despues.png", &png_b),
+            ("screenshots/03-no-seleccionada.png", &png_c),
+        ],
+    );
+    write_review_json(
+        &source_root,
+        "TRACE-SINTETICA-02",
+        &session_sha,
+        "Esperado sintético",
+        "Observado sintético",
+        &[],
+    );
+
+    let request = trace_incident::IncidentExportRequest::new()
+        .with_screenshot(id("shot-inicial"))
+        .with_screenshot(id("shot-despues"))
+        .with_privacy_regions(
+            id("shot-inicial"),
+            [trace_incident::PrivacyRegion::new(1, 1, 2, 1)],
+        );
+    let package_dir = export_package(
+        &source_root,
+        &temp.path().join("salida-censurada"),
+        &request,
+    )
+    .package_dir;
+    let derivative =
+        std::fs::read(package_dir.join("screenshots/01-inicial.png")).expect("leer derivado");
+    let derivative_sha = sha256_hex(&derivative);
+    assert_ne!(derivative, original);
+    assert_ne!(derivative_sha, original_sha);
+
+    let plan = build_reproduction_plan(&package_dir).expect("plan sobre paquete censurado");
+    let uncertainty = plan
+        .uncertainties
+        .iter()
+        .find(|item| item.code == "screenshot_redacted")
+        .expect("incertidumbre screenshot_redacted");
+    assert_eq!(uncertainty.screenshot_id.as_deref(), Some("shot-inicial"));
+    assert!(uncertainty.event_index.is_none());
+    assert!(uncertainty.status.is_none());
+
+    let reference = plan
+        .reference_images
+        .iter()
+        .find(|image| image.screenshot_id == "shot-inicial")
+        .expect("captura de referencia censurada");
+    assert_eq!(reference.sha256, derivative_sha);
+    assert_eq!(reference.package_path, "screenshots/01-inicial.png");
+
+    let json = plan.to_json().expect("JSON del plan censurado");
+    let markdown = plan.to_markdown().expect("Markdown del plan censurado");
+    assert_bounded_output(&json, &markdown);
+    assert!(json.contains("\"code\": \"screenshot_redacted\""));
+    assert!(json.contains(&derivative_sha));
+    assert!(!json.contains(&original_sha));
+    assert!(markdown.contains("screenshot_redacted"));
+    assert!(markdown.contains(&derivative_sha));
+    assert!(!markdown.contains(&original_sha));
+}

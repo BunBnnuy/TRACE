@@ -149,31 +149,74 @@ export async function openReviewExportedBundle(): Promise<OpenedReviewBundle> {
   }
 }
 
-/** Carga una captura por ID validado; el backend verifica ruta, límites y SHA-256. */
-export async function loadReviewScreenshot(
+export interface ReviewScreenshotDetails {
+  dataUrl: string;
+  width?: number;
+  height?: number;
+  sha256?: string;
+  integrity?: "verified" | "unverified";
+}
+
+function parseScreenshotDetails(payload: unknown): ReviewScreenshotDetails {
+  if (
+    !isRecord(payload) ||
+    typeof payload.dataUrl !== "string" ||
+    !payload.dataUrl.startsWith("data:image/png;base64,")
+  ) {
+    throw new ReviewBridgeError("El motor nativo devolvió una captura inesperada.");
+  }
+  const details: ReviewScreenshotDetails = { dataUrl: payload.dataUrl };
+  if (payload.width !== undefined || payload.height !== undefined) {
+    if (
+      typeof payload.width !== "number" ||
+      typeof payload.height !== "number" ||
+      !Number.isInteger(payload.width) ||
+      !Number.isInteger(payload.height) ||
+      payload.width < 1 ||
+      payload.height < 1 ||
+      payload.width > 32_768 ||
+      payload.height > 32_768
+    ) {
+      throw new ReviewBridgeError("El motor nativo devolvió dimensiones inesperadas.");
+    }
+    details.width = payload.width;
+    details.height = payload.height;
+  }
+  if (typeof payload.sha256 === "string" && /^[0-9a-f]{64}$/.test(payload.sha256)) {
+    details.sha256 = payload.sha256;
+  }
+  if (payload.integrity === "verified" || payload.integrity === "unverified") {
+    details.integrity = payload.integrity;
+  }
+  return details;
+}
+
+/** Carga una captura por ID validado y devuelve también dimensiones verificadas. */
+export async function loadReviewScreenshotDetails(
   token: string,
   screenshotId: string,
-): Promise<string> {
+): Promise<ReviewScreenshotDetails> {
   requireTauri();
   try {
     const payload = await invoke<unknown>("load_review_screenshot", {
       token,
       screenshot: screenshotId,
     });
-    if (
-      !isRecord(payload) ||
-      typeof payload.dataUrl !== "string" ||
-      !payload.dataUrl.startsWith("data:image/png;base64,")
-    ) {
-      throw new ReviewBridgeError("El motor nativo devolvió una captura inesperada.");
-    }
-    return payload.dataUrl;
+    return parseScreenshotDetails(payload);
   } catch (error) {
     throw normalizeNativeError(
       error,
       "No se pudo cargar la captura o no superó la verificación de integridad.",
     );
   }
+}
+
+/** Carga una captura por ID validado; el backend verifica ruta, límites y SHA-256. */
+export async function loadReviewScreenshot(
+  token: string,
+  screenshotId: string,
+): Promise<string> {
+  return (await loadReviewScreenshotDetails(token, screenshotId)).dataUrl;
 }
 
 /** Guarda el borrador en review.json (separado de la sesión) y devuelve la versión normalizada. */

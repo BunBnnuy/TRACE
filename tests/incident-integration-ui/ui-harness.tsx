@@ -1502,6 +1502,180 @@ async function testSavedLogsBackendErrors(
   }
 }
 
+async function testPrivacyRegionsFlowAndExportError(rootElement: HTMLElement): Promise<void> {
+  const bundle = createV03BundlePayload();
+  const exportCalls: any[] = [];
+  let exportMode: "error" | "ok" = "error";
+  w.__TRACE_CALLS__ = [];
+  w.__TRACE_MOCK__ = baseConfig({
+    chooseBundle: bundle,
+    loadScreenshot: async () => ({
+      dataUrl: PNG_DATA_URL,
+      width: 4,
+      height: 4,
+      sha256: "ab".repeat(32),
+      integrity: "verified",
+    }),
+    chooseIncidentDestination: () => ({
+      destinationId: "destino-opaco-privacidad",
+      displayName: "Salida privacidad",
+    }),
+    exportIncident: async (args: any) => {
+      exportCalls.push(args);
+      if (exportMode === "error") {
+        throw { code: "privacy_redaction_failed" };
+      }
+      const base = createExportResult(
+        bundle.session,
+        args.submission.request.selected_screenshots,
+        [],
+      );
+      return {
+        ...base,
+        selected_screenshots: base.selected_screenshots.map((shot) => ({
+          ...shot,
+          sha256: args.submission.request.privacy_regions?.some(
+            (entry: any) =>
+              entry.screenshot_id === shot.screenshot_id && entry.regions.length > 0,
+          )
+            ? "99".repeat(32)
+            : shot.sha256,
+        })),
+      };
+    },
+  });
+  const root = await mountApp(rootElement);
+  try {
+    await openReviewPackage();
+    await chooseDestination();
+    selectScreenshot("captura-02");
+    await waitFor(
+      () =>
+        scopeText(incidentRoot().querySelector(".trace-incident-export__selection-count")).includes(
+          "1 captura seleccionada",
+        ),
+      "captura seleccionada para privacidad",
+    );
+    const editButton = incidentRoot().querySelector<HTMLButtonElement>(
+      'li[data-screenshot-id="captura-02"] [data-action="edit-privacy"]',
+    );
+    assert(editButton, "botón de regiones sensibles de la captura seleccionada");
+    editButton.click();
+    await waitFor(
+      () =>
+        incidentRoot().querySelector(
+          '[data-role="privacy-panel"] .trace-privacy [data-role="canvas"]',
+        ),
+      "editor de regiones sensibles integrado en el panel real",
+    );
+    const privacyEditor = incidentRoot().querySelector<HTMLElement>(
+      '[data-role="privacy-panel"] .trace-privacy',
+    );
+    assert(privacyEditor, "editor de privacidad visible");
+    const addRegion = privacyEditor.querySelector<HTMLButtonElement>(
+      '[data-action="add-region"]',
+    );
+    assert(addRegion, "botón añadir región");
+    addRegion.click();
+    await waitFor(
+      () =>
+        incidentRoot().querySelector(
+          'li[data-screenshot-id="captura-02"] [data-privacy-status="pending"]',
+        ),
+      "región marcada sin confirmar",
+    );
+    assert(exportButton().disabled, "exportación bloqueada con región sin confirmar");
+
+    const confirmCheckbox = privacyEditor.querySelector<HTMLInputElement>(
+      '[data-role="confirm-checkbox"]',
+    );
+    assert(confirmCheckbox, "casilla de confirmación de regiones");
+    confirmCheckbox.click();
+    await tick(20);
+    const confirmButton = privacyEditor.querySelector<HTMLButtonElement>(
+      '[data-action="confirm-regions"]',
+    );
+    assert(confirmButton && !confirmButton.disabled, "botón confirmar regiones habilitado");
+    confirmButton.click();
+    await waitFor(
+      () =>
+        incidentRoot().querySelector(
+          'li[data-screenshot-id="captura-02"] [data-privacy-status="confirmed"]',
+        ) && !exportButton().disabled,
+      "regiones confirmadas y exportación habilitada",
+    );
+
+    exportButton().click();
+    await waitFor(
+      () => incidentRoot().querySelector('[data-export-status="error"]'),
+      "error de privacidad mostrado en el flujo real",
+    );
+    const errorBox = incidentRoot().querySelector<HTMLElement>(
+      '[data-export-status="error"]',
+    );
+    assert(
+      errorBox?.getAttribute("data-error-code") === "privacy_redaction_failed",
+      "código estático privacy_redaction_failed",
+    );
+    assert(
+      scopeText(errorBox).includes(
+        "La exportación se bloqueó y no se incluyó el PNG original",
+      ),
+      "copy de bloqueo sin fallback al original",
+    );
+    assert(
+      !incidentRoot().querySelector('[data-export-status="success"]'),
+      "sin éxito tras error de privacidad",
+    );
+    assert(exportCalls.length === 1, "una llamada fallida al backend");
+    assert(
+      JSON.stringify(exportCalls[0].submission.request.privacy_regions) ===
+        JSON.stringify([
+          {
+            screenshot_id: "captura-02",
+            regions: [{ x: 1, y: 1, width: 1, height: 1 }],
+          },
+        ]),
+      "regiones confirmadas viajan al backend Tauri",
+    );
+
+    exportMode = "ok";
+    exportButton().click();
+    await waitFor(
+      () => incidentRoot().querySelector('[data-export-status="success"]'),
+      "exportación con derivado censurado exitosa",
+    );
+    const totalAfterRetry = exportCalls.length as number;
+    assert(totalAfterRetry === 2, "reintento de exportación");
+    assert(
+      JSON.stringify(exportCalls[1].submission.request.privacy_regions) ===
+        JSON.stringify([
+          {
+            screenshot_id: "captura-02",
+            regions: [{ x: 1, y: 1, width: 1, height: 1 }],
+          },
+        ]),
+      "regiones enviadas por ID en el reintento",
+    );
+    assert(
+      incidentRoot().querySelector(
+        '[data-export-status="success"] [data-privacy-applied="true"]',
+      ),
+      "resultado marca la captura con derivado censurado",
+    );
+    await waitFor(
+      () => document.querySelector(".analysis-section"),
+      "sección de análisis abierta tras exportar",
+    );
+    assert(
+      !JSON.stringify(exportCalls[1]).includes("C:\\\\"),
+      "sin rutas en la petición con regiones",
+    );
+  } finally {
+    await unmount(root, rootElement);
+  }
+}
+
 async function run(): Promise<void> {
   const rootElement = document.getElementById("root");
   assert(rootElement, "contenedor raíz de la prueba");
@@ -1528,6 +1702,10 @@ async function run(): Promise<void> {
     [
       "logs guardados: error de backend se muestra con código estático y permite reintento",
       testSavedLogsBackendErrors,
+    ],
+    [
+      "privacidad: regiones por PNG, confirmación, error bloqueante y análisis",
+      testPrivacyRegionsFlowAndExportError,
     ],
   ];
   for (const [name, test] of tests) {

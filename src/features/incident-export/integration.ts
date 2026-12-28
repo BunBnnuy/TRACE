@@ -36,6 +36,25 @@ import type {
 /** Cargador seguro de miniaturas: recibe exclusivamente un ID validado del catálogo. */
 export type IncidentThumbnailLoader = ScreenshotImageLoader;
 
+/** Captura completa autorizada para el editor de regiones sensibles. */
+export interface IncidentPrivacyScreenshot {
+  url: string;
+  width: number;
+  height: number;
+}
+
+/**
+ * Cargador del PNG completo para el editor de privacidad. Recibe solo un ID
+ * validado del catálogo y devuelve URL y dimensiones reales verificadas.
+ */
+export type IncidentPrivacyScreenshotLoader = (
+  screenshotId: string,
+) =>
+  | IncidentPrivacyScreenshot
+  | null
+  | undefined
+  | Promise<IncidentPrivacyScreenshot | null | undefined>;
+
 /**
  * Abre el selector nativo de carpeta en el anfitrión. Devuelve una selección
  * opaca o `null`/`undefined` si se cancela. Nunca recibe ni devuelve rutas.
@@ -93,6 +112,12 @@ export interface IncidentExportProps {
    * las capturas muestran el marcador «Sin vista previa».
    */
   loadScreenshotThumbnail?: IncidentThumbnailLoader;
+  /**
+   * Cargador del PNG completo y dimensiones reales para el editor de regiones
+   * sensibles. Si se omite se reutiliza `loadScreenshotThumbnail` con las
+   * dimensiones declaradas en el catálogo.
+   */
+  loadPrivacyScreenshot?: IncidentPrivacyScreenshotLoader;
   /** Abre el selector nativo de destino (selección opaca). */
   onChooseDestination: ChooseIncidentDestinationHandler;
   /** Exporta el incidente mediante el contrato tipado de `trace-incident`. */

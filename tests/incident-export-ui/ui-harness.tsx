@@ -1591,7 +1591,7 @@ async function testContractValidatorsAndScopedCss(): Promise<void> {
     "Documentos fijos del resumen",
   );
 
-  assert(INCIDENT_ERROR_CODES.length === 36, "36 códigos de error de IncidentError");
+  assert(INCIDENT_ERROR_CODES.length === 37, "37 códigos de error de IncidentError");
   for (const code of INCIDENT_ERROR_CODES) {
     const message = INCIDENT_ERROR_MESSAGES[code];
     assert(typeof message === "string" && message.length > 10, `Mensaje para ${code}`);
@@ -1769,6 +1769,48 @@ async function testContractValidatorsAndScopedCss(): Promise<void> {
         selectedScreenshotIds: ["cap-b", "cap-a"],
       }),
     "sha256",
+  );
+
+  const privacyRegions = [
+    {
+      screenshot_id: "cap-b",
+      regions: [{ x: 1, y: 1, width: 2, height: 2 }],
+    },
+  ];
+  const unredactedResult = makeIncidentExportResult(session, ["cap-b"]);
+  expectThrows(
+    () =>
+      validateIncidentExportResult(unredactedResult, {
+        session,
+        selectedScreenshotIds: ["cap-b"],
+        privacyRegions,
+      }),
+    "sha256",
+  );
+  const derivativeResult = clone(unredactedResult);
+  derivativeResult.selected_screenshots[0].sha256 = "99".repeat(32);
+  const validatedPrivacy = validateIncidentExportResult(derivativeResult, {
+    session,
+    selectedScreenshotIds: ["cap-b"],
+    privacyRegions,
+  });
+  assert(
+    validatedPrivacy.selected_screenshots[0]?.sha256 === "99".repeat(32),
+    "Resultado con derivado censurado acepta SHA-256 distinto al original",
+  );
+  expectThrows(
+    () =>
+      validateIncidentExportResult(derivativeResult, {
+        session,
+        selectedScreenshotIds: ["cap-b"],
+        privacyRegions: [
+          {
+            screenshot_id: "cap-a",
+            regions: [{ x: 1, y: 1, width: 2, height: 2 }],
+          },
+        ],
+      }),
+    "privacyRegions[0].screenshot_id",
   );
 
   const logEntryA = makeLogEntry("log-entry-a", {
@@ -1974,7 +2016,8 @@ async function testContractValidatorsAndScopedCss(): Promise<void> {
   assert(selectors.length >= 20, `CSS acotado cargado (${selectors.length} selectores)`);
   for (const selector of selectors) {
     assert(
-      selector.startsWith(".trace-incident-export"),
+      selector.startsWith(".trace-incident-export") ||
+        selector.startsWith(".trace-privacy"),
       `Selector CSS fuera de ámbito: ${selector}`,
     );
   }
@@ -2432,6 +2475,315 @@ async function testSavedLogsInvalidationStaleAndErrors(): Promise<void> {
   }
 }
 
+async function testPrivacyRegionsPerScreenshotInvalidationAndErrors(): Promise<void> {
+  const session = createV02Session();
+  const exportCalls: IncidentExportSubmission[] = [];
+  const privacyLoads: string[] = [];
+  let mode: "error" | "ok" = "error";
+  const onExportIncident: ExportIncidentHandler = (submission) => {
+    exportCalls.push(clone(submission));
+    if (mode === "error") {
+      throw { code: "privacy_redaction_failed" };
+    }
+    const base = makeIncidentExportResult(session, submission.request.selected_screenshots);
+    return {
+      ...base,
+      selected_screenshots: base.selected_screenshots.map((shot) => ({
+        ...shot,
+        sha256: submission.request.privacy_regions?.some(
+          (entry) => entry.screenshot_id === shot.screenshot_id && entry.regions.length > 0,
+        )
+          ? "99".repeat(32)
+          : shot.sha256,
+      })),
+    };
+  };
+  const mounted = await mountIncidentExport({
+    session,
+    loadScreenshotThumbnail: () => ({ url: PNG_DATA_URL }),
+    loadPrivacyScreenshot: (screenshotId) => {
+      privacyLoads.push(screenshotId);
+      return { url: PNG_DATA_URL, width: 4, height: 4 };
+    },
+    onChooseDestination: () => ({
+      destinationId: "destino-privacidad",
+      displayName: "Salida privacidad",
+    }),
+    onExportIncident,
+  });
+  try {
+    const row = (id: string) =>
+      requireElement<HTMLElement>(
+        mounted.container,
+        `li[data-screenshot-id="${id}"]`,
+        `Fila de captura ${id}`,
+      );
+    const panel = () =>
+      requireElement<HTMLElement>(mounted.container, '[data-role="privacy-panel"]');
+
+    destinationButton(mounted.container).click();
+    await waitFor(
+      () =>
+        destinationStatus(mounted.container).getAttribute("data-destination-selected") ===
+        "true",
+      "destino opaco elegido",
+    );
+    assert(
+      !row("cap-a").querySelector('[data-action="edit-privacy"]'),
+      "Una captura no seleccionada no ofrece editor de privacidad",
+    );
+    await setShotChecked(mounted.container, "cap-a", true);
+    await waitFor(
+      () => row("cap-a").querySelector('[data-action="edit-privacy"]'),
+      "botón de regiones sensibles en captura seleccionada",
+    );
+    assert(!exportButton(mounted.container).disabled, "exportar habilitado sin regiones");
+    requireElement<HTMLButtonElement>(row("cap-a"), '[data-action="edit-privacy"]').click();
+    await waitFor(
+      () =>
+        query<HTMLElement>(
+          mounted.container,
+          '[data-role="privacy-panel"] .trace-privacy [data-role="canvas"]',
+        ),
+      "editor de regiones sensibles cargado",
+    );
+    assert(
+      privacyLoads.length === 1 && privacyLoads[0] === "cap-a",
+      "el cargador completo recibe solo el ID del catálogo",
+    );
+
+    requireElement<HTMLButtonElement>(
+      panel(),
+      '.trace-privacy [data-action="add-region"]',
+    ).click();
+    await waitFor(
+      () => query<HTMLElement>(panel(), ".trace-privacy [data-role='regions-list'] li"),
+      "región marcada en la captura seleccionada",
+    );
+    await waitFor(
+      () => row("cap-a").querySelector('[data-privacy-status="pending"]'),
+      "estado pendiente de confirmación visible",
+    );
+    assert(
+      exportButton(mounted.container).disabled,
+      "exportación bloqueada con regiones sin confirmar",
+    );
+    assert(
+      scopeText(incidentRootOrContainer(mounted.container)).includes(
+        "regiones sensibles sin confirmar",
+      ),
+      "aviso de bloqueo por regiones sin confirmar",
+    );
+
+    const checkbox = requireElement<HTMLInputElement>(
+      panel(),
+      '[data-role="confirm-checkbox"]',
+    );
+    checkbox.click();
+    await tick(20);
+    requireElement<HTMLButtonElement>(
+      panel(),
+      '.trace-privacy [data-action="confirm-regions"]',
+    ).click();
+    await waitFor(
+      () =>
+        row("cap-a").querySelector('[data-privacy-status="confirmed"]') &&
+        scopeText(panel()).includes("Confirmación vigente"),
+      "región confirmada para la captura",
+    );
+    assert(!exportButton(mounted.container).disabled, "exportar habilitado tras confirmar");
+
+    exportButton(mounted.container).click();
+    await waitFor(
+      () => exportErrorNotice(mounted.container),
+      "error de privacidad del backend",
+    );
+    assert(
+      exportErrorNotice(mounted.container)?.getAttribute("data-error-code") ===
+        "privacy_redaction_failed",
+      "código estático de error de privacidad",
+    );
+    assert(
+      scopeText(exportErrorNotice(mounted.container)!).includes(
+        "La exportación se bloqueó y no se incluyó el PNG original",
+      ),
+      "copy seguro de bloqueo sin fallback al original",
+    );
+    assert(!successNotice(mounted.container), "sin éxito tras error de privacidad");
+    assert(exportCalls.length === 1, "una llamada fallida de exportación");
+
+    mode = "ok";
+    exportButton(mounted.container).click();
+    await waitFor(
+      () => successNotice(mounted.container),
+      "exportación con derivado censurado exitosa",
+    );
+    const totalAfterRetry = exportCalls.length as number;
+    assert(totalAfterRetry === 2, "reintento con derivado");
+    const request = exportCalls[1]!.request;
+    assert(
+      JSON.stringify(request.privacy_regions) ===
+        JSON.stringify([
+          {
+            screenshot_id: "cap-a",
+            regions: [{ x: 1, y: 1, width: 1, height: 1 }],
+          },
+        ]),
+      "la petición incluye las regiones confirmadas por captura",
+    );
+    assert(
+      JSON.stringify(request.selected_screenshots) === '["cap-a"]' &&
+        JSON.stringify(request.selected_log_entries) === "[]",
+      "selección explícita conservada junto a regiones",
+    );
+    const success = successNotice(mounted.container);
+    const appliedShot = requireElement<HTMLElement>(
+      success!,
+      '[data-privacy-applied="true"]',
+    );
+    assert(
+      scopeText(appliedShot).includes("derivado censurado sin metadatos"),
+      "resultado marca el derivado censurado",
+    );
+
+    // Editar tras confirmar invalida la confirmación y bloquea de nuevo.
+    requireElement<HTMLButtonElement>(
+      panel(),
+      '.trace-privacy [data-action="add-region"]',
+    ).click();
+    await waitFor(
+      () => row("cap-a").querySelector('[data-privacy-status="pending"]'),
+      "edición invalida la confirmación y vuelve a pendiente",
+    );
+    assert(exportButton(mounted.container).disabled, "edición bloquea exportación");
+    assert(
+      scopeText(requireElement<HTMLElement>(mounted.container, '[data-role="privacy-notice"]')).includes(
+        "invalidada",
+      ),
+      "aviso explícito de confirmación invalidada",
+    );
+    assert(!successNotice(mounted.container), "éxito anterior descartado al invalidar");
+
+    // Reconfirmar y después deseleccionar la captura invalida la selección.
+    const checkbox2 = requireElement<HTMLInputElement>(
+      panel(),
+      '[data-role="confirm-checkbox"]',
+    );
+    if (!checkbox2.checked) {
+      checkbox2.click();
+      await tick(20);
+    }
+    requireElement<HTMLButtonElement>(
+      panel(),
+      '.trace-privacy [data-action="confirm-regions"]',
+    ).click();
+    await waitFor(
+      () => row("cap-a").querySelector('[data-privacy-status="confirmed"]'),
+      "segunda confirmación vigente",
+    );
+    await setShotChecked(mounted.container, "cap-a", false);
+    await waitFor(
+      () => !query(mounted.container, '[data-role="privacy-panel"]'),
+      "editor cerrado al deseleccionar la captura",
+    );
+    assert(
+      scopeText(requireElement<HTMLElement>(mounted.container, '[data-role="privacy-notice"]')).includes(
+        "invalidaron",
+      ),
+      "aviso de invalidación por deselección",
+    );
+    assert(!exportButton(mounted.container).disabled, "exportar habilitado sin captura");
+    exportButton(mounted.container).click();
+    await waitFor(
+      () => successNotice(mounted.container),
+      "exportación sin selección tras invalidar",
+    );
+    const totalAfterInvalidating = exportCalls.length as number;
+    assert(totalAfterInvalidating === 3, "exportación tras invalidar selección");
+    const finalRequest = exportCalls[2]!.request;
+    assert(
+      !("privacy_regions" in finalRequest),
+      "una región obsoleta no se envía tras deseleccionar",
+    );
+    assert(
+      JSON.stringify(finalRequest.selected_screenshots) === "[]",
+      "selección vacía tras deseleccionar",
+    );
+  } finally {
+    await mounted.unmount();
+  }
+}
+
+function incidentRootOrContainer(container: ParentNode): HTMLElement {
+  return requireElement<HTMLElement>(container, ".trace-incident-export");
+}
+
+async function testPrivacyLoaderErrorBlocksUntilRetry(): Promise<void> {
+  const session = createV02Session();
+  let attempts = 0;
+  const mounted = await mountIncidentExport({
+    session,
+    loadScreenshotThumbnail: () => ({ url: PNG_DATA_URL }),
+    loadPrivacyScreenshot: async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("fallo sintético de carga");
+      return { url: PNG_DATA_URL, width: 4, height: 4 };
+    },
+    onChooseDestination: () => ({
+      destinationId: "destino-error-carga",
+      displayName: "Salida error carga",
+    }),
+    onExportIncident: () => makeIncidentExportResult(session, []),
+  });
+  try {
+    destinationButton(mounted.container).click();
+    await waitFor(
+      () =>
+        destinationStatus(mounted.container).getAttribute("data-destination-selected") ===
+        "true",
+      "destino elegido para error de carga",
+    );
+    await setShotChecked(mounted.container, "cap-a", true);
+    requireElement<HTMLButtonElement>(
+      mounted.container,
+      'li[data-screenshot-id="cap-a"] [data-action="edit-privacy"]',
+    ).click();
+    await waitFor(
+      () => query<HTMLElement>(mounted.container, '[data-role="privacy-load-error"]'),
+      "error de carga del editor de privacidad",
+    );
+    assert(
+      exportButton(mounted.container).disabled,
+      "error de privacidad bloquea la exportación",
+    );
+    assert(
+      scopeText(requireElement<HTMLElement>(mounted.container, '[data-role="privacy-block"]')).includes(
+        "Exportación bloqueada por privacidad",
+      ),
+      "aviso de bloqueo por error de privacidad",
+    );
+    requireElement<HTMLButtonElement>(
+      mounted.container,
+      '[data-action="retry-privacy"]',
+    ).click();
+    await waitFor(
+      () =>
+        query<HTMLElement>(
+          mounted.container,
+          '[data-role="privacy-panel"] .trace-privacy [data-role="canvas"]',
+        ),
+      "editor recuperado tras reintento",
+    );
+    await waitFor(
+      () => !exportButton(mounted.container).disabled,
+      "exportación rehabilitada tras cargar la captura",
+    );
+    assert(attempts === 2, "dos intentos de carga del PNG para privacidad");
+  } finally {
+    await mounted.unmount();
+  }
+}
+
 async function run(): Promise<void> {
   const tests: Array<[string, () => Promise<void>]> = [
     ["estado inicial, resumen de documentos y advertencia", testInitialSummaryAndWarning],
@@ -2452,6 +2804,14 @@ async function run(): Promise<void> {
     [
       "logs guardados: reemplazo, selección obsoleta, errores y cambio de sesión",
       testSavedLogsInvalidationStaleAndErrors,
+    ],
+    [
+      "privacidad: regiones por PNG, confirmación, error bloqueante e invalidación",
+      testPrivacyRegionsPerScreenshotInvalidationAndErrors,
+    ],
+    [
+      "privacidad: error de carga bloquea exportación hasta reintento",
+      testPrivacyLoaderErrorBlocksUntilRetry,
     ],
   ];
   for (const [name, test] of tests) {

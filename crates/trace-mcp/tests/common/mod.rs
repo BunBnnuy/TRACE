@@ -21,7 +21,9 @@ use trace_evidence::{
     CapturePolicy, Identifier, MarkerEvent, MarkerKind, RelativePngPath, Screenshot,
     ScreenshotEvent, Sha256Digest, TargetApplication, Timestamp, WindowsEnvironment,
 };
-use trace_incident::{export_incident_package, IncidentExportRequest, IncidentSource};
+use trace_incident::{
+    export_incident_package, IncidentExportRequest, IncidentSource, PrivacyRegion,
+};
 
 pub const SHOT_A: &str = "shot-inicial";
 pub const SHOT_B: &str = "shot-despues";
@@ -80,16 +82,22 @@ pub struct SyntheticFixture {
 
 impl SyntheticFixture {
     pub fn new() -> Self {
-        Self::build(false)
+        Self::build(false, false)
     }
 
     /// Variante sintética con una primera captura PNG ruidosa de más de 2 MiB
     /// para probar la omisión acotada del payload de imagen en línea.
     pub fn new_with_large_image() -> Self {
-        Self::build(true)
+        Self::build(true, false)
     }
 
-    fn build(large_first_image: bool) -> Self {
+    /// Variante sintética con regiones sensibles confirmadas en la primera
+    /// captura, exportada únicamente como derivado censurado.
+    pub fn new_redacted() -> Self {
+        Self::build(false, true)
+    }
+
+    fn build(large_first_image: bool, redact_first_image: bool) -> Self {
         let (png_a, first_size) = if large_first_image {
             let bytes = make_noise_png(1000, 900);
             (bytes, (1000, 900))
@@ -134,6 +142,9 @@ impl SyntheticFixture {
             .with_screenshot(id(SHOT_B))
             .with_log_entry(LOG_A)
             .with_log_entry(LOG_B);
+        if redact_first_image {
+            request = request.with_privacy_regions(id(SHOT_A), [PrivacyRegion::new(1, 1, 2, 1)]);
+        }
         let output_parent = temp.path().join("salida");
         fs::create_dir_all(&output_parent).expect("crear salida sintética");
         let source = IncidentSource::open(&source_root).expect("abrir origen sintético");

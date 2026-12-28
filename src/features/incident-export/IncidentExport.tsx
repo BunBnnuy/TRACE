@@ -21,8 +21,18 @@ import {
   validateIncidentDestination,
   validateIncidentExportResult,
   type IncidentDestinationSelection,
+  type IncidentExportRequest,
   type IncidentExportResult,
+  type IncidentScreenshotPrivacyRegions,
 } from "./contract";
+import {
+  MAX_REGIONS,
+  PrivacyRegionsEditor,
+  isPixelRegionInsideImage,
+  validatePrivacyScreenshot,
+  type PixelRegion,
+  type PrivacyRegionConfirmation,
+} from "../privacy";
 import { IconAlert, IconCheck, IconFolder, IconPackage, IconShield } from "./icons";
 import { IncidentThumbnail } from "./IncidentThumbnail";
 import type { IncidentExportProps, IncidentExportSubmission } from "./integration";
@@ -42,6 +52,55 @@ const DEFAULT_HEADING = "Exportar incidente";
 type ExportOutcome =
   | { kind: "success"; result: IncidentExportResult }
   | { kind: "error"; message: string; code: string | null };
+
+interface PrivacyScreenshotState {
+  regions: PixelRegion[];
+  confirmed: boolean;
+  resourceKey: string;
+}
+
+type PrivacyResourceState =
+  | { kind: "idle" }
+  | { kind: "loading"; screenshotId: string }
+  | {
+      kind: "ready";
+      screenshotId: string;
+      url: string;
+      width: number;
+      height: number;
+      resourceKey: string;
+    }
+  | { kind: "error"; screenshotId: string; message: string };
+
+function copyPixelRegion(region: PixelRegion): PixelRegion {
+  return {
+    x: region.x,
+    y: region.y,
+    width: region.width,
+    height: region.height,
+  };
+}
+
+function samePrivacySnapshot(
+  left: PrivacyScreenshotState | undefined,
+  right: { regions: PixelRegion[]; confirmed: boolean; resourceKey: string },
+): boolean {
+  if (!left) return false;
+  if (left.confirmed !== right.confirmed || left.resourceKey !== right.resourceKey) {
+    return false;
+  }
+  if (left.regions.length !== right.regions.length) return false;
+  return left.regions.every((region, index) => {
+    const other = right.regions[index];
+    return (
+      other !== undefined &&
+      region.x === other.x &&
+      region.y === other.y &&
+      region.width === other.width &&
+      region.height === other.height
+    );
+  });
+}
 
 function mergeClassNames(base: string, extra: string | undefined): string {
   return extra && extra.trim().length > 0 ? `${base} ${extra}` : base;
@@ -103,6 +162,7 @@ function IncidentExportWorkspace({
   hasPendingReviewChanges = false,
   savedLogs = null,
   loadScreenshotThumbnail,
+  loadPrivacyScreenshot,
   onChooseDestination,
   onExportIncident,
   onExported,
@@ -121,6 +181,7 @@ function IncidentExportWorkspace({
   const reviewErrorId = useId();
   const savedLogsErrorId = useId();
   const staleLogSelectionId = useId();
+  const privacyPendingId = useId();
   const baseId = useId();
 
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -134,9 +195,26 @@ function IncidentExportWorkspace({
   const [exporting, setExporting] = useState(false);
   const [outcome, setOutcome] = useState<ExportOutcome | null>(null);
 
+  const [privacyById, setPrivacyById] = useState<Record<string, PrivacyScreenshotState>>({});
+  const [privacyErrors, setPrivacyErrors] = useState<Record<string, string>>({});
+  const [activePrivacyId, setActivePrivacyId] = useState<string | null>(null);
+  const [privacyResource, setPrivacyResource] = useState<PrivacyResourceState>({ kind: "idle" });
+  const [privacyAttempt, setPrivacyAttempt] = useState(0);
+  const [privacyNotice, setPrivacyNotice] = useState<string | null>(null);
+
   const mountedRef = useRef(true);
   const destinationTokenRef = useRef(0);
   const exportTokenRef = useRef(0);
+  const privacyRequestRef = useRef(0);
+  const activePrivacyRef = useRef<string | null>(null);
+  const privacyByIdRef = useRef(privacyById);
+  privacyByIdRef.current = privacyById;
+  activePrivacyRef.current = activePrivacyId;
+  const privacyLoaderRef = useRef(loadPrivacyScreenshot);
+  privacyLoaderRef.current = loadPrivacyScreenshot;
+  const thumbnailLoaderRef = useRef(loadScreenshotThumbnail);
+  thumbnailLoaderRef.current = loadScreenshotThumbnail;
+  const certifiedResourceRef = useRef(new Map<string, { key: string; url: string }>());
 
   const sessionKey = useMemo(() => incidentSessionIdentity(session), [session]);
   const reviewState = useMemo(
@@ -185,6 +263,64 @@ function IncidentExportWorkspace({
     [session.screenshots, selectedIds],
   );
   const selectedSet = useMemo(() => new Set(selectedOrdered), [selectedOrdered]);
+  const activePrivacyScreenshot = useMemo(
+    () =>
+      activePrivacyId === null
+        ? null
+        : (session.screenshots.find((screenshot) => screenshot.id === activePrivacyId) ??
+          null),
+    [activePrivacyId, session.screenshots],
+  );
+  const activePrivacySelected =
+    activePrivacyScreenshot !== null && selectedSet.has(activePrivacyScreenshot.id);
+
+  const privacyPayload = useMemo<IncidentScreenshotPrivacyRegions[]>(() => {
+    const entries: IncidentScreenshotPrivacyRegions[] = [];
+    for (const screenshotId of selectedOrdered) {
+      const entry = privacyById[screenshotId];
+      if (!entry || entry.regions.length === 0 || !entry.confirmed) continue;
+      entries.push({
+        screenshot_id: screenshotId,
+        regions: entry.regions.map(copyPixelRegion),
+      });
+    }
+    return entries;
+  }, [privacyById, selectedOrdered]);
+  const privacyPendingIds = selectedOrdered.filter((screenshotId) => {
+    const entry = privacyById[screenshotId];
+    return Boolean(entry && entry.regions.length > 0 && !entry.confirmed);
+  });
+  const privacyErrorIds = Object.keys(privacyErrors)
+    .filter((screenshotId) => selectedSet.has(screenshotId))
+    .sort();
+  const stalePrivacyIds = Object.keys(privacyById).filter(
+    (screenshotId) => !selectedSet.has(screenshotId),
+  );
+  const privacySignature = useMemo(
+    () =>
+      JSON.stringify({
+        active: activePrivacyId,
+        resource:
+          privacyResource.kind === "ready"
+            ? privacyResource.resourceKey
+            : privacyResource.kind === "error"
+              ? `error:${privacyResource.message}`
+              : privacyResource.kind,
+        entries: privacyPayload,
+        pending: privacyPendingIds,
+        errors: privacyErrorIds.map((id) => [id, privacyErrors[id]]),
+        stale: stalePrivacyIds,
+      }),
+    [
+      activePrivacyId,
+      privacyErrorIds,
+      privacyErrors,
+      privacyPayload,
+      privacyPendingIds,
+      privacyResource,
+      stalePrivacyIds,
+    ],
+  );
 
   const contextKey = [
     sessionKey,
@@ -197,6 +333,7 @@ function IncidentExportWorkspace({
     reviewSignature,
     hasPendingReviewChanges ? "pending" : "saved",
     reviewState.error ?? "",
+    privacySignature,
   ].join("\u0000");
   const contextKeyRef = useRef(contextKey);
   contextKeyRef.current = contextKey;
@@ -219,8 +356,165 @@ function IncidentExportWorkspace({
     setOutcome(null);
   }, [contextKey]);
 
+  useEffect(() => {
+    const staleIds = Object.keys(privacyByIdRef.current).filter(
+      (screenshotId) => !selectedSet.has(screenshotId),
+    );
+    if (staleIds.length === 0) return;
+    setPrivacyById((current) => {
+      const next = { ...current };
+      for (const screenshotId of staleIds) delete next[screenshotId];
+      return next;
+    });
+    setPrivacyErrors((current) => {
+      const next = { ...current };
+      for (const screenshotId of staleIds) delete next[screenshotId];
+      return next;
+    });
+    setPrivacyNotice(
+      "Se invalidaron las regiones sensibles de capturas que ya no están seleccionadas.",
+    );
+  }, [selectedSet]);
+
+  useEffect(() => {
+    if (activePrivacyId !== null && !selectedSet.has(activePrivacyId)) {
+      setActivePrivacyId(null);
+      setPrivacyResource({ kind: "idle" });
+    }
+  }, [activePrivacyId, selectedSet]);
+
+  useEffect(() => {
+    if (!activePrivacyScreenshot || !activePrivacySelected) {
+      setPrivacyResource({ kind: "idle" });
+      return;
+    }
+    const screenshot = activePrivacyScreenshot;
+    const screenshotId = screenshot.id;
+    const token = ++privacyRequestRef.current;
+    let cancelled = false;
+    setPrivacyResource({ kind: "loading", screenshotId });
+    const fullLoader = privacyLoaderRef.current;
+    const thumbnailLoader = thumbnailLoaderRef.current;
+    const pending = fullLoader
+      ? Promise.resolve().then(() => fullLoader(screenshotId))
+      : thumbnailLoader
+        ? Promise.resolve()
+            .then(() => thumbnailLoader(screenshotId))
+            .then((resource) =>
+              resource
+                ? {
+                    url: resource.url,
+                    width: screenshot.width ?? 0,
+                    height: screenshot.height ?? 0,
+                  }
+                : null,
+            )
+        : Promise.resolve(null);
+    pending
+      .then((resource) => {
+        if (cancelled || token !== privacyRequestRef.current) return;
+        if (resource === null || resource === undefined) {
+          setPrivacyResource({
+            kind: "error",
+            screenshotId,
+            message:
+              "La captura no está disponible para editar sus regiones sensibles. La exportación de esta captura queda bloqueada hasta reintentar o quitar la selección.",
+          });
+          setPrivacyErrors((current) => ({
+            ...current,
+            [screenshotId]:
+              "No se pudo cargar la captura para editar sus regiones sensibles. La exportación queda bloqueada hasta reintentar o quitar la captura.",
+          }));
+          return;
+        }
+        try {
+          const validated = validatePrivacyScreenshot({
+            id: screenshotId,
+            imageUrl: resource.url,
+            width: resource.width,
+            height: resource.height,
+          });
+          if (
+            (screenshot.width !== undefined && validated.width !== screenshot.width) ||
+            (screenshot.height !== undefined && validated.height !== screenshot.height)
+          ) {
+            throw new Error("dimensiones no coincidentes");
+          }
+          const resourceKey = `${validated.id}:${validated.width}x${validated.height}`;
+          const previous = certifiedResourceRef.current.get(screenshotId);
+          const existing = privacyByIdRef.current[screenshotId];
+          const changed =
+            (previous !== undefined &&
+              (previous.key !== resourceKey || previous.url !== validated.imageUrl)) ||
+            (existing !== undefined && existing.resourceKey !== resourceKey);
+          if (changed) {
+            setPrivacyById((current) => {
+              if (!(screenshotId in current)) return current;
+              const next = { ...current };
+              delete next[screenshotId];
+              return next;
+            });
+            setPrivacyNotice(
+              `La captura ${screenshotId} cambió respecto a la selección anterior; las regiones confirmadas se invalidaron y debes volver a marcarlas y confirmarlas.`,
+            );
+          }
+          certifiedResourceRef.current.set(screenshotId, {
+            key: resourceKey,
+            url: validated.imageUrl,
+          });
+          setPrivacyErrors((current) => {
+            if (!(screenshotId in current)) return current;
+            const next = { ...current };
+            delete next[screenshotId];
+            return next;
+          });
+          setPrivacyResource({
+            kind: "ready",
+            screenshotId,
+            url: validated.imageUrl,
+            width: validated.width,
+            height: validated.height,
+            resourceKey,
+          });
+        } catch {
+          setPrivacyResource({
+            kind: "error",
+            screenshotId,
+            message:
+              "La captura recibida no cumple el contrato local de trace-privacy. La exportación de esta captura queda bloqueada.",
+          });
+          setPrivacyErrors((current) => ({
+            ...current,
+            [screenshotId]:
+              "La captura no cumple el contrato local de trace-privacy; no se pueden confirmar regiones y la exportación queda bloqueada.",
+          }));
+        }
+      })
+      .catch(() => {
+        if (cancelled || token !== privacyRequestRef.current) return;
+        setPrivacyResource({
+          kind: "error",
+          screenshotId,
+          message:
+            "No se pudo cargar la captura para editar sus regiones sensibles. La exportación de esta captura queda bloqueada hasta reintentar o quitar la selección.",
+        });
+        setPrivacyErrors((current) => ({
+          ...current,
+          [screenshotId]:
+            "No se pudo cargar la captura para editar sus regiones sensibles. La exportación queda bloqueada hasta reintentar o quitar la captura.",
+        }));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activePrivacyScreenshot, activePrivacySelected, privacyAttempt]);
+
   const isPending = hasPendingReviewChanges === true;
   const reviewError = reviewState.error;
+  const hasPrivacyBlock =
+    privacyErrorIds.length > 0 ||
+    privacyPendingIds.length > 0 ||
+    stalePrivacyIds.length > 0;
   const canExport =
     !exporting &&
     !choosingDestination &&
@@ -228,7 +522,8 @@ function IncidentExportWorkspace({
     !isPending &&
     reviewError === null &&
     savedLogsError === null &&
-    !staleLogSelection;
+    !staleLogSelection &&
+    !hasPrivacyBlock;
 
   let exportHelpMessage: string;
   if (isPending) {
@@ -242,6 +537,13 @@ function IncidentExportWorkspace({
   } else if (staleLogSelection) {
     exportHelpMessage =
       "Exportación bloqueada: la selección de logs está obsoleta porque cambiaron la sesión o logs.json. Vuelve a seleccionar entradas o quita la selección.";
+  } else if (privacyErrorIds.length > 0) {
+    exportHelpMessage = `Exportación bloqueada: hay un error de privacidad en ${privacyErrorIds.join(", ")}. Corrige o quita la captura; nunca se sustituye por el PNG original.`;
+  } else if (privacyPendingIds.length > 0) {
+    exportHelpMessage = `Exportación bloqueada: hay regiones sensibles marcadas sin confirmar en ${privacyPendingIds.join(", ")}. Confírmalas o elimínalas antes de exportar para no incluir el original.`;
+  } else if (stalePrivacyIds.length > 0) {
+    exportHelpMessage =
+      "Exportación bloqueada: hay regiones sensibles asociadas a capturas que ya no están seleccionadas. Quita la selección obsoleta antes de exportar.";
   } else if (choosingDestination) {
     exportHelpMessage = "Esperando a que el anfitrión devuelva el destino elegido…";
   } else if (!destination) {
@@ -275,6 +577,7 @@ function IncidentExportWorkspace({
     reviewError ? reviewErrorId : null,
     savedLogsError ? savedLogsErrorId : null,
     staleLogSelection ? staleLogSelectionId : null,
+    privacyErrorIds.length > 0 || privacyPendingIds.length > 0 ? privacyPendingId : null,
   ]
     .filter((value): value is string => value !== null)
     .join(" ");
@@ -295,9 +598,212 @@ function IncidentExportWorkspace({
     reviewChipTone = "neutral";
   }
 
+  function clearPrivacyForScreenshot(screenshotId: string, message?: string): void {
+    const hadState =
+      screenshotId in privacyByIdRef.current ||
+      screenshotId in privacyErrors ||
+      activePrivacyRef.current === screenshotId;
+    certifiedResourceRef.current.delete(screenshotId);
+    setPrivacyById((current) => {
+      if (!(screenshotId in current)) return current;
+      const next = { ...current };
+      delete next[screenshotId];
+      return next;
+    });
+    setPrivacyErrors((current) => {
+      if (!(screenshotId in current)) return current;
+      const next = { ...current };
+      delete next[screenshotId];
+      return next;
+    });
+    if (activePrivacyRef.current === screenshotId) {
+      privacyRequestRef.current += 1;
+      setActivePrivacyId(null);
+      setPrivacyResource({ kind: "idle" });
+    }
+    if (message && hadState) setPrivacyNotice(message);
+  }
+
+  function clearAllPrivacySelection(message?: string): void {
+    const hadState =
+      Object.keys(privacyByIdRef.current).length > 0 ||
+      Object.keys(privacyErrors).length > 0 ||
+      activePrivacyRef.current !== null;
+    certifiedResourceRef.current.clear();
+    privacyRequestRef.current += 1;
+    setPrivacyById({});
+    setPrivacyErrors({});
+    setActivePrivacyId(null);
+    setPrivacyResource({ kind: "idle" });
+    if (message && hadState) setPrivacyNotice(message);
+  }
+
+  function handleOpenPrivacyEditor(screenshotId: string): void {
+    if (exporting || !selectedSet.has(screenshotId)) return;
+    if (activePrivacyId === screenshotId) return;
+    setPrivacyNotice(null);
+    privacyRequestRef.current += 1;
+    setActivePrivacyId(screenshotId);
+    setPrivacyResource({ kind: "idle" });
+  }
+
+  function handleClosePrivacyEditor(): void {
+    privacyRequestRef.current += 1;
+    setActivePrivacyId(null);
+    setPrivacyResource({ kind: "idle" });
+  }
+
+  function handleRetryPrivacy(): void {
+    if (activePrivacyId === null) return;
+    setPrivacyAttempt((value) => value + 1);
+  }
+
+  function handleEditorStateChange(
+    screenshotId: string,
+    snapshot: { screenshotId: string; regions: PixelRegion[]; confirmed: boolean },
+  ): void {
+    if (activePrivacyRef.current !== screenshotId) return;
+    if (snapshot.screenshotId !== screenshotId) return;
+    if (
+      privacyResource.kind !== "ready" ||
+      privacyResource.screenshotId !== screenshotId ||
+      privacyResource.resourceKey.length === 0
+    ) {
+      return;
+    }
+    const entries = snapshot.regions.map(copyPixelRegion);
+    if (entries.length === 0 && !snapshot.confirmed) {
+      const previous = privacyByIdRef.current[screenshotId];
+      if (previous) {
+        setPrivacyById((current) => {
+          if (!(screenshotId in current)) return current;
+          const next = { ...current };
+          delete next[screenshotId];
+          return next;
+        });
+        if (previous.confirmed) {
+          setPrivacyNotice(
+            `La confirmación de regiones sensibles de ${screenshotId} quedó invalidada; vuelve a confirmarla antes de exportar.`,
+          );
+        }
+      }
+      return;
+    }
+    const nextEntry: PrivacyScreenshotState = {
+      regions: entries,
+      confirmed: snapshot.confirmed,
+      resourceKey: privacyResource.resourceKey,
+    };
+    const previous = privacyByIdRef.current[screenshotId];
+    if (samePrivacySnapshot(previous, nextEntry)) return;
+    setPrivacyById((current) => ({ ...current, [screenshotId]: nextEntry }));
+    if (previous?.confirmed && !nextEntry.confirmed) {
+      setPrivacyNotice(
+        `La confirmación de regiones sensibles de ${screenshotId} quedó invalidada; vuelve a confirmarla antes de exportar.`,
+      );
+    }
+  }
+
+  function handleConfirmPrivacyRegions(
+    screenshotId: string,
+    confirmation: PrivacyRegionConfirmation,
+  ): void {
+    try {
+      if (
+        activePrivacyRef.current !== screenshotId ||
+        privacyResource.kind !== "ready" ||
+        privacyResource.screenshotId !== screenshotId
+      ) {
+        throw new Error("captura activa no disponible");
+      }
+      if (!selectedSet.has(screenshotId)) {
+        throw new Error("captura no seleccionada");
+      }
+      if (confirmation.screenshotId !== screenshotId) {
+        throw new Error("identificador de captura no coincidente");
+      }
+      if (
+        confirmation.imageWidth !== privacyResource.width ||
+        confirmation.imageHeight !== privacyResource.height
+      ) {
+        throw new Error("dimensiones no coincidentes");
+      }
+      const catalogShot = session.screenshots.find(
+        (screenshot) => screenshot.id === screenshotId,
+      );
+      if (!catalogShot) {
+        throw new Error("captura fuera del catálogo");
+      }
+      if (
+        (catalogShot.width !== undefined &&
+          catalogShot.width !== confirmation.imageWidth) ||
+        (catalogShot.height !== undefined &&
+          catalogShot.height !== confirmation.imageHeight)
+      ) {
+        throw new Error("dimensiones distintas al catálogo");
+      }
+      if (
+        !Array.isArray(confirmation.regions) ||
+        confirmation.regions.length > MAX_REGIONS
+      ) {
+        throw new Error("número de regiones fuera de límite");
+      }
+      const regions = confirmation.regions.map((region) => {
+        if (
+          !region ||
+          typeof region !== "object" ||
+          !isPixelRegionInsideImage(
+            region,
+            privacyResource.width,
+            privacyResource.height,
+          )
+        ) {
+          throw new Error("región fuera de la imagen");
+        }
+        return copyPixelRegion(region);
+      });
+      setPrivacyById((current) => ({
+        ...current,
+        [screenshotId]: {
+          regions,
+          confirmed: true,
+          resourceKey: privacyResource.resourceKey,
+        },
+      }));
+      setPrivacyErrors((current) => {
+        if (!(screenshotId in current)) return current;
+        const next = { ...current };
+        delete next[screenshotId];
+        return next;
+      });
+      setPrivacyNotice(null);
+    } catch {
+      setPrivacyById((current) => {
+        const entry = current[screenshotId];
+        if (!entry) return current;
+        return {
+          ...current,
+          [screenshotId]: { ...entry, confirmed: false },
+        };
+      });
+      setPrivacyErrors((current) => ({
+        ...current,
+        [screenshotId]:
+          "No se pudieron confirmar las regiones sensibles de esta captura. La exportación queda bloqueada hasta corregir el error o quitar la captura.",
+      }));
+      throw new Error("No se pudieron confirmar las regiones sensibles.");
+    }
+  }
+
   const handleToggleScreenshot = (id: string, checked: boolean) => {
     if (exporting) return;
     if (!session.screenshots.some((screenshot) => screenshot.id === id)) return;
+    if (!checked) {
+      clearPrivacyForScreenshot(
+        id,
+        "Se invalidaron las regiones sensibles de la captura deseleccionada.",
+      );
+    }
     setSelectedIds((previous) => {
       const current = orderedSelectedScreenshotIds(session.screenshots, previous);
       if (checked) {
@@ -319,6 +825,9 @@ function IncidentExportWorkspace({
 
   const handleClearSelection = () => {
     if (exporting) return;
+    clearAllPrivacySelection(
+      "Se invalidaron las regiones sensibles al quitar la selección de capturas.",
+    );
     setSelectedIds([]);
   };
 
@@ -397,17 +906,28 @@ function IncidentExportWorkspace({
       reviewError ||
       savedLogsError ||
       staleLogSelection ||
+      hasPrivacyBlock ||
       !destination
     ) {
       return;
     }
+    const privacySnapshot: IncidentScreenshotPrivacyRegions[] = privacyPayload.map(
+      (entry) => ({
+        screenshot_id: entry.screenshot_id,
+        regions: entry.regions.map(copyPixelRegion),
+      }),
+    );
+    const request: IncidentExportRequest = {
+      selected_screenshots: [...selectedOrdered],
+      selected_log_entries: [...selectedLogIdsOrdered],
+    };
+    if (privacySnapshot.length > 0) {
+      request.privacy_regions = privacySnapshot;
+    }
     const submission: IncidentExportSubmission = {
       sessionId: session.session_id,
       destinationId: destination.destinationId,
-      request: {
-        selected_screenshots: [...selectedOrdered],
-        selected_log_entries: [...selectedLogIdsOrdered],
-      },
+      request,
       review: reviewState.review ? copyReviewDraft(reviewState.review) : null,
     };
     const requestContext = contextKey;
@@ -430,6 +950,7 @@ function IncidentExportWorkspace({
           session,
           selectedScreenshotIds: selectedOrdered,
           selectedLogEntries: selectedLogEntriesOrdered,
+          privacyRegions: privacySnapshot,
         });
       } catch {
         setOutcome({
@@ -471,9 +992,37 @@ function IncidentExportWorkspace({
     }
   }
 
+  function privacyStatusFor(screenshotId: string): { code: string; label: string } {
+    if (privacyErrors[screenshotId]) {
+      return { code: "error", label: "Error de privacidad" };
+    }
+    const entry = privacyById[screenshotId];
+    if (entry && entry.regions.length > 0) {
+      if (entry.confirmed) {
+        return {
+          code: "confirmed",
+          label: `${entry.regions.length} ${
+            entry.regions.length === 1 ? "región confirmada" : "regiones confirmadas"
+          }`,
+        };
+      }
+      return {
+        code: "pending",
+        label: `${entry.regions.length} ${
+          entry.regions.length === 1 ? "región sin confirmar" : "regiones sin confirmar"
+        }`,
+      };
+    }
+    if (entry?.confirmed) {
+      return { code: "confirmed", label: "Sin regiones (confirmado)" };
+    }
+    return { code: "none", label: "Sin regiones sensibles" };
+  }
+
   const rootClassName = mergeClassNames("trace-incident-export", className);
   const packageDirName = `${INCIDENT_PACKAGE_PREFIX}${session.session_id}`;
   const zipFileName = `${packageDirName}${INCIDENT_ZIP_SUFFIX}`;
+  const redactedResultIds = new Set(privacyPayload.map((entry) => entry.screenshot_id));
 
   return (
     <section
@@ -595,6 +1144,7 @@ function IncidentExportWorkspace({
                 screenshot.width !== undefined && screenshot.height !== undefined
                   ? `${screenshot.width}×${screenshot.height} px`
                   : null;
+              const privacyStatus = privacyStatusFor(screenshot.id);
               return (
                 <li
                   key={screenshot.id}
@@ -644,11 +1194,151 @@ function IncidentExportWorkspace({
                       </span>
                     </figcaption>
                   </figure>
+                  {selected ? (
+                    <div className="trace-incident-export__shot-privacy">
+                      <button
+                        type="button"
+                        className="trace-incident-export__btn trace-incident-export__btn--outline trace-incident-export__btn--compact"
+                        onClick={() => handleOpenPrivacyEditor(screenshot.id)}
+                        disabled={exporting}
+                        aria-pressed={activePrivacyId === screenshot.id}
+                        aria-label={`Regiones sensibles de ${screenshot.id}`}
+                        data-action="edit-privacy"
+                      >
+                        <IconShield size={13} />
+                        <span>
+                          {activePrivacyId === screenshot.id
+                            ? "Editando regiones sensibles"
+                            : "Regiones sensibles"}
+                        </span>
+                      </button>
+                      <span
+                        className={`trace-incident-export__privacy-status trace-incident-export__privacy-status--${privacyStatus.code}`}
+                        data-privacy-status={privacyStatus.code}
+                      >
+                        {privacyStatus.label}
+                      </span>
+                    </div>
+                  ) : null}
                 </li>
               );
             })}
           </ul>
         )}
+
+        {privacyNotice ? (
+          <p
+            className="trace-incident-export__notice trace-incident-export__notice--warning"
+            role="status"
+            data-role="privacy-notice"
+          >
+            <IconAlert size={15} />
+            <span>{privacyNotice}</span>
+          </p>
+        ) : null}
+
+        {privacyErrorIds.length > 0 || privacyPendingIds.length > 0 ? (
+          <div
+            id={privacyPendingId}
+            className="trace-incident-export__notice trace-incident-export__notice--warning"
+            role="alert"
+            data-role="privacy-block"
+          >
+            <IconAlert size={15} />
+            <span>
+              {privacyErrorIds.length > 0
+                ? `Exportación bloqueada por privacidad en ${privacyErrorIds.join(", ")}: corrige el error o quita la captura seleccionada. Nunca se sustituye por el PNG original.`
+                : `Exportación bloqueada: hay regiones sensibles sin confirmar en ${privacyPendingIds.join(", ")}. Confírmalas o elimínalas antes de exportar.`}
+            </span>
+          </div>
+        ) : null}
+
+        {activePrivacyScreenshot && activePrivacySelected ? (
+          <section
+            className="trace-incident-export__privacy-panel"
+            data-role="privacy-panel"
+            data-screenshot-id={activePrivacyScreenshot.id}
+            aria-label={`Regiones sensibles de la captura ${activePrivacyScreenshot.id}`}
+          >
+            <div className="trace-incident-export__privacy-panel-head">
+              <div>
+                <h4 className="trace-incident-export__subtitle">
+                  Regiones sensibles ·{" "}
+                  <code className="trace-incident-export__mono">
+                    {activePrivacyScreenshot.id}
+                  </code>
+                </h4>
+                <p className="trace-incident-export__field-help">
+                  Marca, previsualiza y confirma las zonas sensibles de esta captura. El
+                  original no se modifica; si confirmas regiones, el paquete incluirá solo
+                  el derivado censurado sin metadatos que genere trace-privacy.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="trace-incident-export__btn trace-incident-export__btn--outline trace-incident-export__btn--compact"
+                onClick={handleClosePrivacyEditor}
+                data-action="close-privacy"
+              >
+                Cerrar editor
+              </button>
+            </div>
+            {privacyResource.kind === "loading" ? (
+              <p
+                className="trace-incident-export__privacy-loading"
+                role="status"
+                data-role="privacy-loading"
+              >
+                <span
+                  className="trace-incident-export__spinner trace-incident-export__spinner--small"
+                  aria-hidden="true"
+                />
+                Cargando captura verificada para editar sus regiones sensibles…
+              </p>
+            ) : null}
+            {privacyResource.kind === "error" ? (
+              <div
+                className="trace-incident-export__alert"
+                role="alert"
+                data-role="privacy-load-error"
+              >
+                <IconAlert size={15} />
+                <span>{privacyResource.message}</span>
+                <button
+                  type="button"
+                  className="trace-incident-export__btn trace-incident-export__btn--outline trace-incident-export__btn--compact"
+                  onClick={handleRetryPrivacy}
+                  data-action="retry-privacy"
+                >
+                  Reintentar
+                </button>
+              </div>
+            ) : null}
+            {privacyResource.kind === "ready" &&
+            privacyResource.screenshotId === activePrivacyScreenshot.id ? (
+              <PrivacyRegionsEditor
+                key={`${activePrivacyScreenshot.id}:${privacyResource.resourceKey}`}
+                screenshot={{
+                  id: activePrivacyScreenshot.id,
+                  imageUrl: privacyResource.url,
+                  width: privacyResource.width,
+                  height: privacyResource.height,
+                }}
+                suggestions={[]}
+                initialRegions={privacyById[activePrivacyScreenshot.id]?.regions}
+                initiallyConfirmed={privacyById[activePrivacyScreenshot.id]?.confirmed}
+                onConfirmRegions={(confirmation) =>
+                  handleConfirmPrivacyRegions(activePrivacyScreenshot.id, confirmation)
+                }
+                onStateChange={(snapshot) =>
+                  handleEditorStateChange(activePrivacyScreenshot.id, snapshot)
+                }
+                heading={`Regiones sensibles · ${activePrivacyScreenshot.id}`}
+                className="trace-incident-export__privacy-editor"
+              />
+            ) : null}
+          </section>
+        ) : null}
       </section>
 
       <section
@@ -919,8 +1609,10 @@ function IncidentExportWorkspace({
                 </ul>
               )}
               <p className="trace-incident-export__field-help">
-                Solo se leen y copian los PNG marcados. Ninguna captura no seleccionada se
-                incluye en el paquete.
+                Solo se leen los PNG marcados. Ninguna captura no seleccionada se incluye en
+                el paquete. Si una captura seleccionada tiene regiones sensibles confirmadas,
+                el paquete, el manifiesto, el ZIP y la vista previa de análisis usan
+                únicamente el derivado censurado sin metadatos de trace-privacy.
               </p>
             </div>
 
@@ -1047,9 +1739,12 @@ function IncidentExportWorkspace({
         </div>
         <ul className="trace-incident-export__warning-list">
           <li>
-            <strong>Metadatos en PNG:</strong> las capturas seleccionadas se copian con sus
-            bytes originales y pueden conservar metadatos internos (por ejemplo, chunks de
-            texto u otra información incrustada).
+            <strong>Metadatos en PNG:</strong> sin regiones sensibles confirmadas, las
+            capturas seleccionadas se copian con sus bytes originales y pueden conservar
+            metadatos internos (por ejemplo, chunks de texto u otra información incrustada).
+            Cuando confirmas regiones sensibles, el paquete incluye únicamente el derivado
+            censurado sin metadatos que genera trace-privacy; si la censura falla, la
+            exportación se bloquea y nunca se sustituye por el PNG original.
           </li>
           <li>
             <strong>Texto libre:</strong> el paquete incluye texto de la sesión y de la
@@ -1259,7 +1954,12 @@ function IncidentExportWorkspace({
               {outcome.result.selected_screenshots.length > 0 ? (
                 <ul className="trace-incident-export__result-shots">
                   {outcome.result.selected_screenshots.map((screenshot) => (
-                    <li key={screenshot.screenshot_id}>
+                    <li
+                      key={screenshot.screenshot_id}
+                      data-privacy-applied={
+                        redactedResultIds.has(screenshot.screenshot_id) ? "true" : undefined
+                      }
+                    >
                       <code className="trace-incident-export__mono">
                         {screenshot.screenshot_id}
                       </code>
@@ -1269,6 +1969,9 @@ function IncidentExportWorkspace({
                       </code>
                       <span className="trace-incident-export__muted">
                         {` · ${screenshot.width}×${screenshot.height} px`}
+                        {redactedResultIds.has(screenshot.screenshot_id)
+                          ? " · derivado censurado sin metadatos"
+                          : ""}
                       </span>
                     </li>
                   ))}

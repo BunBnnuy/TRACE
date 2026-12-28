@@ -55,13 +55,26 @@ function copySubmissionForBackend(submission: IncidentExportSubmission) {
         })),
       }
     : null;
+  const request: Record<string, unknown> = {
+    selected_screenshots: [...submission.request.selected_screenshots],
+    selected_log_entries: [...submission.request.selected_log_entries],
+  };
+  const privacyRegions = submission.request.privacy_regions;
+  if (privacyRegions && privacyRegions.length > 0) {
+    request.privacy_regions = privacyRegions.map((entry) => ({
+      screenshot_id: entry.screenshot_id,
+      regions: entry.regions.map((region) => ({
+        x: region.x,
+        y: region.y,
+        width: region.width,
+        height: region.height,
+      })),
+    }));
+  }
   return {
     sessionId: submission.sessionId,
     destinationId: submission.destinationId,
-    request: {
-      selected_screenshots: [...submission.request.selected_screenshots],
-      selected_log_entries: [...submission.request.selected_log_entries],
-    },
+    request,
     review,
   };
 }

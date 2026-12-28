@@ -49,3 +49,7 @@ La prueba headless limpia su directorio temporal y devuelve código distinto de
 - Cambio de sesión con logs pendientes: confirmación de descarte, cancelación
   que conserva el bloqueo, y apertura confirmada que reinicia los paneles y el
   estado sucio con la nueva sesión.
+- Privacidad en el flujo real de revisión: captura seleccionada, editor
+  integrado, región confirmada, envío de `privacy_regions` al backend,
+  bloqueo con `privacy_redaction_failed`, reintento con derivado censurado y
+  apertura de la sección de análisis tras exportar.

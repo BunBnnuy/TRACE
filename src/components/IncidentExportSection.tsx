@@ -2,6 +2,7 @@ import { useCallback, useRef } from "react";
 import {
   IncidentExport,
   type ExportIncidentHandler,
+  type IncidentPrivacyScreenshotLoader,
 } from "../features/incident-export";
 import type {
   ReviewableSession,
@@ -12,7 +13,10 @@ import type {
 import type { SavedApplicationLogs } from "../features/logs";
 import type { IncidentExportResult } from "../features/incident-export";
 import { chooseIncidentDestination, exportIncident } from "../lib/incident";
-import { loadReviewScreenshot } from "../lib/review";
+import {
+  loadReviewScreenshotDetails,
+  type ReviewScreenshotDetails,
+} from "../lib/review";
 
 interface IncidentExportSectionProps {
   token: string;
@@ -35,27 +39,47 @@ export function IncidentExportSection({
   hasPendingReviewChanges,
   onExported,
 }: IncidentExportSectionProps) {
-  const thumbnailCacheRef = useRef(new Map<string, Promise<ReviewImageResource>>());
+  const screenshotCacheRef = useRef(new Map<string, Promise<ReviewScreenshotDetails>>());
 
   const handleChooseDestination = useCallback(() => chooseIncidentDestination(), []);
   const handleExportIncident = useCallback<ExportIncidentHandler>(
     (submission) => exportIncident(token, submission),
     [token],
   );
-  const loadThumbnail = useCallback<ScreenshotImageLoader>(
-    (screenshotId) => {
-      const existing = thumbnailCacheRef.current.get(screenshotId);
+  const loadDetails = useCallback(
+    (screenshotId: string): Promise<ReviewScreenshotDetails> => {
+      const existing = screenshotCacheRef.current.get(screenshotId);
       if (existing) return existing;
-      const pending = loadReviewScreenshot(token, screenshotId).then((url) => ({ url }));
-      thumbnailCacheRef.current.set(screenshotId, pending);
+      const pending = loadReviewScreenshotDetails(token, screenshotId);
+      screenshotCacheRef.current.set(screenshotId, pending);
       void pending.catch(() => {
-        if (thumbnailCacheRef.current.get(screenshotId) === pending) {
-          thumbnailCacheRef.current.delete(screenshotId);
+        if (screenshotCacheRef.current.get(screenshotId) === pending) {
+          screenshotCacheRef.current.delete(screenshotId);
         }
       });
       return pending;
     },
     [token],
+  );
+  const loadThumbnail = useCallback<ScreenshotImageLoader>(
+    async (screenshotId): Promise<ReviewImageResource> => {
+      const details = await loadDetails(screenshotId);
+      return { url: details.dataUrl };
+    },
+    [loadDetails],
+  );
+  const loadPrivacyScreenshot = useCallback<IncidentPrivacyScreenshotLoader>(
+    async (screenshotId) => {
+      const details = await loadDetails(screenshotId);
+      const catalog = session.screenshots.find((shot) => shot.id === screenshotId);
+      const width = details.width ?? catalog?.width;
+      const height = details.height ?? catalog?.height;
+      if (width === undefined || height === undefined) {
+        throw new Error("La captura no declara dimensiones verificadas.");
+      }
+      return { url: details.dataUrl, width, height };
+    },
+    [loadDetails, session.screenshots],
   );
 
   return (
@@ -65,6 +89,7 @@ export function IncidentExportSection({
       savedLogs={savedLogs}
       hasPendingReviewChanges={hasPendingReviewChanges}
       loadScreenshotThumbnail={loadThumbnail}
+      loadPrivacyScreenshot={loadPrivacyScreenshot}
       onChooseDestination={handleChooseDestination}
       onExportIncident={handleExportIncident}
       onExported={onExported}

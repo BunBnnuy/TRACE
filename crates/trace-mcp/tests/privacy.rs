@@ -343,3 +343,108 @@ fn oversized_authorized_image_keeps_metadata_and_omits_payload_within_limits() {
     assert!(finished.status.success(), "stderr: {}", finished.stderr);
     assert!(finished.stderr.is_empty());
 }
+
+#[test]
+fn redacted_package_is_consumed_as_derivative_and_preserves_screenshot_redacted() {
+    let fixture = SyntheticFixture::new_redacted();
+    let derivative = std::fs::read(fixture.package_dir.join("screenshots/01-inicial.png"))
+        .expect("leer derivado censurado del paquete");
+    let original_sha = common::sha256_hex(&fixture.png_a);
+    let derivative_sha = common::sha256_hex(&derivative);
+    assert_ne!(derivative, fixture.png_a);
+    assert_ne!(derivative_sha, original_sha);
+
+    // Sin autorización explícita, la incertidumbre no revela el ID de captura.
+    let mut client = StdioClient::spawn(&fixture.run_args());
+    client.initialize();
+    let summary = tool_structured(&client.call_tool("trace_summary", json!({})));
+    let summary_uncertainty = summary["package"]["uncertainties"]
+        .as_array()
+        .expect("incertidumbres de resumen")
+        .iter()
+        .find(|item| item["code"] == "screenshot_redacted")
+        .expect("screenshot_redacted en resumen");
+    assert!(summary_uncertainty["screenshot_id"].is_null());
+    let plan = tool_structured(&client.call_tool("trace_reproduction_plan", json!({})));
+    let plan_uncertainty = plan["uncertainties"]
+        .as_array()
+        .expect("incertidumbres del plan")
+        .iter()
+        .find(|item| item["code"] == "screenshot_redacted")
+        .expect("screenshot_redacted en plan");
+    assert!(plan_uncertainty["screenshot_id"].is_null());
+    let unauthorized = client.call_tool(
+        "trace_evidence",
+        json!({"evidence_id": format!("image:{SHOT_A}")}),
+    );
+    assert_eq!(tool_error_code(&unauthorized), "authorization_required");
+    assert!(!unauthorized.to_string().contains(&original_sha));
+    let finished = client.finish();
+    assert!(finished.status.success(), "stderr: {}", finished.stderr);
+    assert!(finished.stderr.is_empty());
+
+    // Con autorización explícita, MCP expone únicamente el derivado y su hash.
+    let mut client = StdioClient::spawn(&fixture.authorized_args());
+    client.initialize();
+    let summary_response = client.call_tool("trace_summary", json!({}));
+    let summary = tool_structured(&summary_response);
+    let summary_uncertainty = summary["package"]["uncertainties"]
+        .as_array()
+        .expect("incertidumbres de resumen")
+        .iter()
+        .find(|item| item["code"] == "screenshot_redacted")
+        .expect("screenshot_redacted en resumen autorizado");
+    assert_eq!(summary_uncertainty["screenshot_id"], json!(SHOT_A));
+    assert_eq!(
+        summary["images"]["items"][0]["sha256"],
+        json!(derivative_sha)
+    );
+
+    let plan_response = client.call_tool("trace_reproduction_plan", json!({}));
+    let plan = tool_structured(&plan_response);
+    let plan_uncertainty = plan["uncertainties"]
+        .as_array()
+        .expect("incertidumbres del plan")
+        .iter()
+        .find(|item| item["code"] == "screenshot_redacted")
+        .expect("screenshot_redacted en plan autorizado");
+    assert_eq!(plan_uncertainty["screenshot_id"], json!(SHOT_A));
+    assert_eq!(plan["reference_images"][0]["sha256"], json!(derivative_sha));
+
+    let final_check = tool_structured(
+        &client.call_tool("trace_reproduction_plan", json!({"section": "final_check"})),
+    );
+    assert!(final_check["uncertainties"]
+        .as_array()
+        .expect("incertidumbres de final_check")
+        .iter()
+        .any(|item| {
+            item["code"] == "screenshot_redacted" && item["screenshot_id"] == json!(SHOT_A)
+        }));
+
+    let image_response = client.call_tool(
+        "trace_evidence",
+        json!({"evidence_id": format!("image:{SHOT_A}")}),
+    );
+    let result = &image_response["result"];
+    assert_eq!(result["isError"], json!(false));
+    let value = &result["structuredContent"];
+    assert_eq!(value["image"]["sha256"], json!(derivative_sha));
+    assert_eq!(value["image"]["inline_payload_included"], json!(true));
+    assert_eq!(value["image"]["bytes"], json!(derivative.len()));
+    let content = result["content"].as_array().expect("content");
+    assert_eq!(content[1]["type"], json!("image"));
+    let decoded = STANDARD
+        .decode(content[1]["data"].as_str().expect("base64"))
+        .expect("base64 válido");
+    assert_eq!(decoded, derivative);
+    assert_ne!(decoded, fixture.png_a);
+
+    for response in [&summary_response, &plan_response, &image_response] {
+        assert!(!response.to_string().contains(&original_sha));
+    }
+
+    let finished = client.finish();
+    assert!(finished.status.success(), "stderr: {}", finished.stderr);
+    assert!(finished.stderr.is_empty());
+}

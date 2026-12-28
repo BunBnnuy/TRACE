@@ -1114,3 +1114,74 @@
     opacity: 0.65;
   }
 }
+
+/* Privacidad por captura ---------------------------------------------------- */
+
+.trace-incident-export__shot-privacy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.trace-incident-export__privacy-status {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  padding: 2px 8px;
+  border: 1px solid var(--ti-line);
+  border-radius: 999px;
+  background: var(--ti-surface-soft);
+  color: var(--ti-muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.trace-incident-export__privacy-status--confirmed {
+  border-color: var(--ti-success);
+  background: var(--ti-success-bg);
+  color: var(--ti-success);
+}
+
+.trace-incident-export__privacy-status--pending {
+  border-color: var(--ti-warning-line);
+  background: var(--ti-warning-bg);
+  color: var(--ti-warning);
+}
+
+.trace-incident-export__privacy-status--error {
+  border-color: var(--ti-danger-line);
+  background: var(--ti-danger-bg);
+  color: var(--ti-danger);
+}
+
+.trace-incident-export__privacy-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 14px;
+  padding: 14px;
+  border: 1px solid var(--ti-line-strong);
+  border-radius: var(--ti-radius-md);
+  background: var(--ti-surface-soft);
+}
+
+.trace-incident-export__privacy-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+.trace-incident-export__privacy-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ti-muted);
+}
+
+.trace-incident-export__privacy-editor {
+  margin-top: 4px;
+}

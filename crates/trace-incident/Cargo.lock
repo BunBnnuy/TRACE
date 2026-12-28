@@ -260,6 +260,7 @@ dependencies = [
  "sha2",
  "trace-evidence",
  "trace-logs",
+ "trace-privacy",
 ]
 
 [[package]]
@@ -268,6 +269,14 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "trace-privacy"
+version = "0.1.0"
+dependencies = [
+ "png",
+ "sha2",
 ]
 
 [[package]]

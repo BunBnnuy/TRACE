@@ -9,6 +9,8 @@
 export { PrivacyRegionsEditor } from "./PrivacyRegionsEditor";
 export type {
   ConfirmPrivacyRegionsHandler,
+  PrivacyEditorSnapshot,
+  PrivacyEditorStateHandler,
   PrivacyRegionsEditorProps,
 } from "./integration";
 

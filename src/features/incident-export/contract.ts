@@ -14,6 +14,7 @@
  */
 
 import type { ReviewableSession } from "../review/contract";
+import type { PixelRegion } from "../privacy/contract";
 import { LOG_LEVELS, type LogLevel, type LogPreviewEntry } from "../logs/contract";
 
 export const MAX_SELECTED_SCREENSHOTS = 500;
@@ -77,6 +78,7 @@ export const INCIDENT_ERROR_CODES = [
   "png_dimensions_mismatch",
   "png_sha256_mismatch",
   "png_decode_limit_exceeded",
+  "privacy_redaction_failed",
   "invalid_output_parent",
   "output_already_exists",
   "output_inside_source",
@@ -133,6 +135,8 @@ export const INCIDENT_ERROR_MESSAGES: Record<IncidentErrorCode, string> = {
     "El SHA-256 de un PNG seleccionado no coincide con el catálogo de la sesión.",
   png_decode_limit_exceeded:
     "Un PNG seleccionado supera el límite de memoria de decodificación.",
+  privacy_redaction_failed:
+    "No se pudieron aplicar las regiones sensibles confirmadas. La exportación se bloqueó y no se incluyó el PNG original ni un paquete parcial.",
   invalid_output_parent: "El destino elegido no es una carpeta local válida.",
   output_already_exists:
     "Ya existe un paquete o ZIP con el nombre de esta sesión en el destino. Elige otro destino; no se sobrescribe nada.",
@@ -149,6 +153,14 @@ export interface IncidentDestinationSelection {
   displayName?: string;
 }
 
+/** Regiones sensibles confirmadas para una captura seleccionada. */
+export interface IncidentScreenshotPrivacyRegions {
+  /** ID de la captura seleccionada del catálogo. */
+  screenshot_id: string;
+  /** Rectángulos en píxeles con límites semiabiertos. */
+  regions: PixelRegion[];
+}
+
 /** Solicitud de exportación equivalente a `IncidentExportRequest` de Rust. */
 export interface IncidentExportRequest {
   /** IDs de capturas del catálogo seleccionados explícitamente, en orden de catálogo. */
@@ -158,6 +170,11 @@ export interface IncidentExportRequest {
    * en el orden guardado. Vacío desactiva la exportación de logs.
    */
   selected_log_entries: string[];
+  /**
+   * Regiones sensibles confirmadas por captura seleccionada. Se omite cuando
+   * no hay regiones para conservar la forma compatible anterior.
+   */
+  privacy_regions?: IncidentScreenshotPrivacyRegions[];
 }
 
 /** Metadatos de una captura validada incluida en el paquete. */
@@ -467,6 +484,12 @@ export interface IncidentExportResultExpectation {
    * Si se omite se asume selección vacía (paquete sin logs).
    */
   selectedLogEntries?: readonly LogPreviewEntry[];
+  /**
+   * Regiones sensibles confirmadas para la exportación. Las capturas con
+   * regiones no vacías deben devolver el SHA-256 del derivado censurado, nunca
+   * el SHA-256 original del catálogo.
+   */
+  privacyRegions?: readonly IncidentScreenshotPrivacyRegions[];
 }
 
 /**
@@ -626,6 +649,37 @@ export function validateIncidentExportResult(
       }
       selectedSet.add(id);
     }
+    const redactedIds = new Set<string>();
+    for (let index = 0; index < (expected.privacyRegions ?? []).length; index += 1) {
+      const entry = expected.privacyRegions![index];
+      const path = `privacyRegions[${index}]`;
+      if (!entry || typeof entry !== "object") {
+        fail(path, "entrada de regiones sensibles inválida");
+      }
+      const screenshotId = expectIdentifier(entry.screenshot_id, `${path}.screenshot_id`);
+      if (!selectedSet.has(screenshotId)) {
+        fail(`${path}.screenshot_id`, "referencia una captura no seleccionada");
+      }
+      if (!Array.isArray(entry.regions)) {
+        fail(`${path}.regions`, "debe ser una lista de regiones");
+      }
+      for (let regionIndex = 0; regionIndex < entry.regions.length; regionIndex += 1) {
+        const region = entry.regions[regionIndex];
+        if (
+          !region ||
+          !Number.isInteger(region.x) ||
+          !Number.isInteger(region.y) ||
+          !Number.isInteger(region.width) ||
+          !Number.isInteger(region.height) ||
+          region.width < 1 ||
+          region.height < 1
+        ) {
+          fail(`${path}.regions[${regionIndex}]`, "región sensible inválida");
+        }
+      }
+      if (entry.regions.length > 0) redactedIds.add(screenshotId);
+    }
+
     const catalogSelection = expected.session.screenshots.filter((screenshot) =>
       selectedSet.has(screenshot.id),
     );
@@ -648,7 +702,17 @@ export function validateIncidentExportResult(
       if (catalogShot.height !== undefined && exported.height !== catalogShot.height) {
         fail(`${path}.height`, "no coincide con las dimensiones del catálogo");
       }
-      if (catalogShot.sha256 !== undefined && exported.sha256 !== catalogShot.sha256) {
+      if (redactedIds.has(catalogShot.id)) {
+        if (
+          catalogShot.sha256 !== undefined &&
+          exported.sha256 === catalogShot.sha256
+        ) {
+          fail(
+            `${path}.sha256`,
+            "no puede ser el SHA-256 original cuando hay regiones sensibles confirmadas",
+          );
+        }
+      } else if (catalogShot.sha256 !== undefined && exported.sha256 !== catalogShot.sha256) {
         fail(`${path}.sha256`, "no coincide con el SHA-256 del catálogo");
       }
     }

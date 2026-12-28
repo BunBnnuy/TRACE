@@ -15,10 +15,21 @@
  */
 
 import type {
+  PixelRegion,
   PrivacyRegionConfirmation,
   PrivacyScreenshot,
   PrivacySuggestedRegion,
 } from "./contract";
+
+/** Estado interno resumido que el editor notifica al anfitrión. */
+export interface PrivacyEditorSnapshot {
+  screenshotId: string;
+  regions: PixelRegion[];
+  confirmed: boolean;
+}
+
+/** Notifica cambios de regiones o de vigencia de la confirmación. */
+export type PrivacyEditorStateHandler = (snapshot: PrivacyEditorSnapshot) => void;
 
 /**
  * Entrega las regiones confirmadas en píxeles de la imagen. El anfitrión puede
@@ -39,6 +50,12 @@ export interface PrivacyRegionsEditorProps {
   suggestions?: readonly PrivacySuggestedRegion[];
   /** Callback invocado solo tras la confirmación explícita del usuario. */
   onConfirmRegions: ConfirmPrivacyRegionsHandler;
+  /** Regiones iniciales opcionales al remontar el editor para una captura. */
+  initialRegions?: readonly PixelRegion[];
+  /** Indica si las regiones iniciales ya tenían una confirmación vigente. */
+  initiallyConfirmed?: boolean;
+  /** Notificación opcional de cambios internos para invalidar estado del anfitrión. */
+  onStateChange?: PrivacyEditorStateHandler;
   /** Título visible; por defecto «Regiones sensibles de la captura». */
   heading?: string;
   /** Clase CSS adicional para la raíz `.trace-privacy`. */

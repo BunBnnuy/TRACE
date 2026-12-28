@@ -775,3 +775,70 @@ fn cancel_for_bundle_and_invalidate_clean_work() {
         ERROR_PREVIEW_MISSING
     );
 }
+
+#[test]
+fn analysis_preview_uses_only_censored_derivative_from_exported_package() {
+    use trace_incident::{
+        export_incident_package, IncidentExportRequest, IncidentSource, PrivacyRegion,
+    };
+
+    let temp = common::TempDir::new("analysis-privacy");
+    let source_root = temp.path().join("origen");
+    let output_parent = temp.path().join("salida");
+    fs::create_dir_all(&output_parent).unwrap();
+    let original = common::make_png(4, 3, [20, 40, 60]);
+    let other = common::make_png(4, 3, [30, 50, 70]);
+    let skipped = common::make_png(4, 3, [40, 60, 80]);
+    let sha_a = common::sha256_hex(&original);
+    let sha_b = common::sha256_hex(&other);
+    let sha_c = common::sha256_hex(&skipped);
+    let session = common::base_v02_session(&[&sha_a, &sha_b, &sha_c]);
+    common::write_v02_bundle(
+        &source_root,
+        &session,
+        &[
+            ("screenshots/01-inicial.png", &original),
+            ("screenshots/02-despues.png", &other),
+            ("screenshots/03-no-seleccionada.png", &skipped),
+        ],
+    );
+    let source = IncidentSource::open(&source_root).unwrap();
+    let request = IncidentExportRequest::new()
+        .with_screenshot(common::id("shot-inicial"))
+        .with_privacy_regions(common::id("shot-inicial"), [PrivacyRegion::new(1, 1, 2, 1)]);
+    let export = export_incident_package(&source, &request, &output_parent).unwrap();
+    assert_ne!(export.selected_screenshots[0].sha256, sha_a);
+    assert_eq!(
+        fs::read(source_root.join("screenshots/01-inicial.png")).unwrap(),
+        original,
+        "original intacto"
+    );
+
+    let package = package_ref("pkg-privacy", &export.package_dir);
+    let view = open_package_view(&package).expect("catálogos del paquete censurado");
+    assert_eq!(view.screenshots.len(), 1);
+    assert_eq!(
+        view.screenshots[0].sha256,
+        export.selected_screenshots[0].sha256
+    );
+    assert!(view.screenshots[0].bytes > 0);
+    let manager = AnalysisManager::default();
+    let preview = prepare_preview(
+        &manager,
+        &package,
+        &prepare_submission(&["shot-inicial"], &[]),
+    )
+    .expect("vista previa del derivado");
+    assert_eq!(preview.selected_images.len(), 1);
+    assert_eq!(
+        preview.selected_images[0].sha256,
+        export.selected_screenshots[0].sha256
+    );
+    assert!(preview
+        .context_json
+        .contains(&export.selected_screenshots[0].sha256));
+    assert!(!preview.context_json.contains(&sha_a));
+    assert!(!preview.selected_images[0]
+        .package_path
+        .contains("02-despues"));
+}

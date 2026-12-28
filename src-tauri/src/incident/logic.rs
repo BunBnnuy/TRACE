@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use trace_evidence::Identifier;
 use trace_incident::{
-    export_incident_package, IncidentExportRequest, IncidentSource, ReviewAnnotations,
+    export_incident_package, IncidentExportRequest, IncidentSource, PrivacyRegion,
+    ReviewAnnotations,
 };
 
 use crate::review::{OpenedBundleRef, ReviewDraft, ReviewManager};
@@ -41,6 +42,24 @@ pub(crate) struct DestinationSelection {
     pub(crate) display_name: Option<String>,
 }
 
+/// Región sensible confirmada en píxeles de la captura.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PrivacyRegionPayload {
+    pub(crate) x: u32,
+    pub(crate) y: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+/// Regiones sensibles confirmadas para una captura seleccionada.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ScreenshotPrivacyRegionsPayload {
+    pub(crate) screenshot_id: String,
+    pub(crate) regions: Vec<PrivacyRegionPayload>,
+}
+
 /// Petición de exportación equivalente a `IncidentExportRequest` en snake_case.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +69,10 @@ pub(crate) struct IncidentExportRequestPayload {
     /// exportación sin logs.
     #[serde(default)]
     pub(crate) selected_log_entries: Vec<String>,
+    /// Regiones sensibles confirmadas por ID de captura seleccionada. Vacío
+    /// conserva los PNG originales validados sin censura.
+    #[serde(default)]
+    pub(crate) privacy_regions: Vec<ScreenshotPrivacyRegionsPayload>,
 }
 
 /// Envío tipado desde `IncidentExport` al backend real.
@@ -295,6 +318,7 @@ pub(crate) fn export_incident_for_tokens(
     let request = build_export_request(
         &submission.request.selected_screenshots,
         &submission.request.selected_log_entries,
+        &submission.request.privacy_regions,
     )?;
     let export = export_incident_package(&source, &request, &output_parent)
         .map_err(|error| error.code().to_owned())?;
@@ -400,12 +424,22 @@ fn review_matches_persisted(draft: &ReviewDraft, persisted: &ReviewAnnotations) 
 fn build_export_request(
     selected_screenshots: &[String],
     selected_log_entries: &[String],
+    privacy_regions: &[ScreenshotPrivacyRegionsPayload],
 ) -> Result<IncidentExportRequest, String> {
     let mut request = IncidentExportRequest::new();
     for raw_id in selected_screenshots {
         let identifier = Identifier::new(raw_id.clone())
             .map_err(|_| ERROR_UNKNOWN_SELECTED_SCREENSHOT.to_owned())?;
         request = request.with_screenshot(identifier);
+    }
+    for entry in privacy_regions {
+        let identifier = Identifier::new(entry.screenshot_id.clone())
+            .map_err(|_| ERROR_UNKNOWN_SELECTED_SCREENSHOT.to_owned())?;
+        let regions = entry
+            .regions
+            .iter()
+            .map(|region| PrivacyRegion::new(region.x, region.y, region.width, region.height));
+        request = request.with_privacy_regions(identifier, regions);
     }
     request = request.with_log_entries(selected_log_entries.iter().cloned());
     Ok(request)

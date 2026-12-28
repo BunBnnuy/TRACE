@@ -1,3 +1,6 @@
+#[path = "../../trace-privacy/tests/common/mod.rs"]
+mod privacy_common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1529,4 +1532,176 @@ fn rejects_session_with_unsafe_or_log_only_shapes_and_duplicate_paths_are_safe()
         .filter(|entry| entry["path"].as_str().unwrap().ends_with(".png"))
         .count();
     assert_eq!(png_entries, 1);
+}
+
+#[test]
+fn privacy_regions_export_only_censored_derivative_and_fail_closed() {
+    use trace_incident::PrivacyRegion;
+
+    let temp = TempDir::new("privacy-regions");
+    let source_root = temp.path().join("origen");
+    let output_parent = temp.path().join("salida");
+    let invalid_output = temp.path().join("salida-invalida");
+    fs::create_dir_all(&output_parent).unwrap();
+    fs::create_dir_all(&invalid_output).unwrap();
+
+    let mut pattern = Vec::new();
+    for y in 0..6u32 {
+        for x in 0..8u32 {
+            if (x + y) % 2 == 0 {
+                pattern.extend_from_slice(&[255, 0, 200]);
+            } else {
+                pattern.extend_from_slice(&[0, 255, 80]);
+            }
+        }
+    }
+    let original_png = privacy_common::encode_png_with_metadata(
+        8,
+        6,
+        png::ColorType::Rgb,
+        png::BitDepth::Eight,
+        &pattern,
+    );
+    assert!(privacy_common::chunk_types(&original_png).contains(b"tEXt"));
+    let other1 = make_png(4, 3, [1, 2, 3]);
+    let other2 = make_png(4, 3, [4, 5, 6]);
+    let shas = [
+        sha256_hex(&original_png),
+        sha256_hex(&other1),
+        sha256_hex(&other2),
+    ];
+    let mut session = make_v02_session(&[&shas[0], &shas[1], &shas[2]]);
+    session.screenshots[0].width = Some(8);
+    session.screenshots[0].height = Some(6);
+    write_good_bundle(&source_root, [&original_png, &other1, &other2], &session);
+    let originals_before = read_tree(&source_root);
+
+    let source = IncidentSource::open(&source_root).unwrap();
+    let region = PrivacyRegion::new(1, 1, 3, 2);
+    let request = IncidentExportRequest::new()
+        .with_screenshot(id("shot-inicial"))
+        .with_privacy_regions(id("shot-inicial"), [region]);
+    let export = export_incident_package(&source, &request, &output_parent).unwrap();
+
+    let files = read_tree(&export.package_dir);
+    let derivative = files
+        .get("screenshots/01-inicial.png")
+        .expect("derivado censurado");
+    assert_ne!(derivative, &original_png);
+    let derivative_sha = sha256_hex(derivative);
+    assert_eq!(export.selected_screenshots[0].sha256, derivative_sha);
+    assert_ne!(export.selected_screenshots[0].sha256, shas[0]);
+
+    // Píxeles: dentro de la región relleno opaco negro; fuera patrón intacto.
+    let decoded = privacy_common::decode_rgba8(derivative);
+    assert_eq!((decoded.width, decoded.height), (8, 6));
+    for y in 0..6u32 {
+        for x in 0..8u32 {
+            let index = ((y * 8 + x) * 4) as usize;
+            let pixel = [
+                decoded.data[index],
+                decoded.data[index + 1],
+                decoded.data[index + 2],
+                decoded.data[index + 3],
+            ];
+            let inside = (1..4).contains(&x) && (1..3).contains(&y);
+            if inside {
+                assert_eq!(pixel, [0, 0, 0, 255], "relleno opaco en ({x},{y})");
+            } else {
+                let source_index = ((y * 8 + x) * 3) as usize;
+                assert_eq!(
+                    pixel,
+                    [
+                        pattern[source_index],
+                        pattern[source_index + 1],
+                        pattern[source_index + 2],
+                        255
+                    ],
+                    "píxel original conservado en ({x},{y})"
+                );
+            }
+        }
+    }
+    privacy_common::assert_no_auxiliary_chunks(derivative);
+    for forbidden in [
+        b"metadato-sintetico".as_slice(),
+        b"datos-sinteticos".as_slice(),
+        b"trace-privacy-test".as_slice(),
+    ] {
+        assert!(!derivative
+            .windows(forbidden.len())
+            .any(|window| window == forbidden));
+    }
+
+    // Manifiesto, steps, documentos y ZIP usan exclusivamente el derivado.
+    let manifest: Value =
+        serde_json::from_str(&read_text(&export.package_dir.join("manifest.json"))).unwrap();
+    let png_entry = manifest["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"] == "screenshots/01-inicial.png")
+        .unwrap();
+    assert_eq!(png_entry["sha256"], derivative_sha);
+    assert_eq!(png_entry["bytes"].as_u64(), Some(derivative.len() as u64));
+    let steps_text = read_text(&export.package_dir.join("steps.json"));
+    let steps: Value = serde_json::from_str(&steps_text).unwrap();
+    assert_eq!(steps["selected_screenshots"][0]["sha256"], derivative_sha);
+    assert_eq!(steps["selected_screenshots"][0]["width"], 8);
+    assert_eq!(steps["selected_screenshots"][0]["height"], 6);
+    let bug_report = read_text(&export.package_dir.join("BUG_REPORT.md"));
+    let reproduction = read_text(&export.package_dir.join("REPRODUCTION.md"));
+    let zip_entries = parse_zip(&fs::read(&export.zip_path).unwrap());
+    assert_eq!(zip_entries, files);
+    for text in [&bug_report, &reproduction, &steps_text] {
+        assert!(text.contains(&derivative_sha));
+        assert!(
+            !text.contains(&shas[0]),
+            "no debe referenciar el hash original"
+        );
+    }
+    assert!(bug_report.contains("derivado censurado"));
+    assert!(bug_report.contains("screenshot_redacted"));
+    assert_no_host_paths(
+        &files,
+        &[
+            &source_root.to_string_lossy(),
+            &output_parent.to_string_lossy(),
+        ],
+    );
+
+    // Originales intactos.
+    assert_eq!(read_tree(&source_root), originals_before);
+
+    // Error de redacción: bloquea sin publicar salida ni sustituir por original.
+    let bad_request = IncidentExportRequest::new()
+        .with_screenshot(id("shot-inicial"))
+        .with_privacy_regions(id("shot-inicial"), [PrivacyRegion::new(7, 1, 2, 1)]);
+    let error = export_incident_package(&source, &bad_request, &invalid_output)
+        .expect_err("región fuera de imagen debe bloquear");
+    assert_failed_export_clean(&invalid_output, error, "privacy_redaction_failed");
+    assert_eq!(read_tree(&source_root), originals_before);
+
+    // Regiones asociadas a captura no seleccionada o duplicadas se rechazan.
+    let unselected = IncidentExportRequest::new()
+        .with_screenshot(id("shot-inicial"))
+        .with_privacy_regions(id("shot-no-seleccionada"), [region]);
+    assert_eq!(
+        export_incident_package(&source, &unselected, &invalid_output)
+            .unwrap_err()
+            .code(),
+        "unknown_selected_screenshot"
+    );
+    let duplicate = IncidentExportRequest::new()
+        .with_screenshot(id("shot-inicial"))
+        .with_privacy_regions(id("shot-inicial"), [region])
+        .with_privacy_regions(id("shot-inicial"), [region]);
+    assert_eq!(
+        export_incident_package(&source, &duplicate, &invalid_output)
+            .unwrap_err()
+            .code(),
+        "duplicate_selected_screenshot"
+    );
+    assert_eq!(read_tree(&source_root), originals_before);
+    assert!(fs::read_dir(&invalid_output).unwrap().next().is_none());
 }

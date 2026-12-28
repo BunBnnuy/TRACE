@@ -20,7 +20,11 @@
 //!   cualquier runtime externo requiere un adaptador del anfitrión.
 //! - [`MANIFEST_FILE`]: inventario con tipo, tamaño y SHA-256 de cada archivo.
 //! - PNG explícitamente seleccionados, leídos, decodificados y comprobados
-//!   contra su catálogo, además del ZIP determinista del paquete.
+//!   contra su catálogo, además del ZIP determinista del paquete. Si la
+//!   solicitud aporta regiones sensibles confirmadas para una captura, se
+//!   incluye únicamente el derivado censurado sin metadatos generado con
+//!   `trace-privacy`; un error bloquea la exportación sin sustituirlo por el
+//!   original.
 //! - Opcionalmente, [`FILTERED_LOGS_FILE`] y [`LOG_REFERENCES_FILE`] con solo
 //!   las entradas de `logs.json` seleccionadas explícitamente, re-saneadas,
 //!   con correlación temporal no causal e incertidumbre.
@@ -57,7 +61,9 @@
 //!   solicitud lo pide, `logs.json` para validar y exportar solo las entradas
 //!   elegidas (nunca archivos de log originales, rutas ni líneas crudas).
 //! - No sobrescribe originales ni salidas existentes: falla si el paquete o el
-//!   ZIP ya existen y publica el resultado de forma atómica.
+//!   ZIP ya existen y publica el resultado de forma atómica. Tampoco modifica
+//!   los PNG del origen al aplicar regiones sensibles: el derivado censurado
+//!   solo vive en la salida nueva.
 //! - No admite rutas absolutas en los artefactos generados; las rutas locales
 //!   solo existen como argumentos y valores de retorno del anfitrión.
 //! - No inventa compatibilidad directa con JUMP ni incluye un flujo JUMP.
@@ -88,7 +94,7 @@ mod zip;
 pub use error::IncidentError;
 pub use export::{
     export_incident_package, ExportedLogEntry, ExportedScreenshot, IncidentExport,
-    IncidentExportRequest,
+    IncidentExportRequest, ScreenshotPrivacyRegions,
 };
 pub use limits::{
     AGENT_INSTRUCTIONS_FILE, BUG_REPORT_FILE, FILTERED_LOGS_FILE, LOGS_SCHEMA, LOGS_SCHEMA_VERSION,
@@ -102,3 +108,4 @@ pub use limits::{
 pub use review::{BugMarker, ReviewAnnotations};
 pub use session::IncidentSession;
 pub use source::IncidentSource;
+pub use trace_privacy::PixelRect as PrivacyRegion;

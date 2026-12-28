@@ -102,6 +102,14 @@ pub enum IncidentError {
     PngSha256Mismatch,
     /// El PNG requiere más memoria de decodificación que el límite duro.
     PngDecodeLimitExceeded,
+    /// No se pudo generar el derivado censurado de una captura seleccionada.
+    ///
+    /// La exportación se bloquea de forma cerrada: nunca se sustituye por el
+    /// PNG original ni se publica un paquete parcial.
+    PrivacyRedactionFailed {
+        /// Código estático de `trace-privacy` que motivó el bloqueo.
+        reason: &'static str,
+    },
     /// El directorio de salida no existe o no es un directorio local regular.
     InvalidOutputParent,
     /// El directorio o ZIP de salida ya existe; no se sobrescribe nada.
@@ -149,6 +157,7 @@ impl IncidentError {
             Self::PngDimensionsMismatch => "png_dimensions_mismatch",
             Self::PngSha256Mismatch => "png_sha256_mismatch",
             Self::PngDecodeLimitExceeded => "png_decode_limit_exceeded",
+            Self::PrivacyRedactionFailed { .. } => "privacy_redaction_failed",
             Self::InvalidOutputParent => "invalid_output_parent",
             Self::OutputAlreadyExists => "output_already_exists",
             Self::OutputInsideSource => "output_inside_source",
@@ -256,6 +265,12 @@ impl fmt::Display for IncidentError {
             }
             Self::PngDecodeLimitExceeded => {
                 f.write_str("el PNG supera el límite de decodificación permitido")
+            }
+            Self::PrivacyRedactionFailed { reason } => {
+                write!(
+                    f,
+                    "no se pudo censurar una captura seleccionada (motivo: {reason}); la exportación se bloqueó sin sustituirla por el original"
+                )
             }
             Self::InvalidOutputParent => {
                 f.write_str("el directorio de salida no es un directorio local regular")

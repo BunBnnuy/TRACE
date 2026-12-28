@@ -3,6 +3,7 @@
 use std::io::Cursor;
 
 use trace_evidence::{Screenshot, MAX_IMAGE_DIMENSION};
+use trace_privacy::{redact_png, PixelRect};
 
 use crate::digest::sha256_hex;
 use crate::error::IncidentError;
@@ -20,6 +21,10 @@ pub(crate) struct VerifiedScreenshot {
     pub(crate) catalog_dimensions_declared: bool,
     pub(crate) catalog_sha256_declared: bool,
     pub(crate) bytes: Vec<u8>,
+    pub(crate) redacted: bool,
+    pub(crate) redaction_regions: Vec<PixelRect>,
+    #[allow(dead_code)]
+    pub(crate) redaction_covered_pixels: u64,
 }
 
 /// Lee un PNG seleccionado dentro de `root`, lo decodifica por completo y
@@ -102,5 +107,44 @@ pub(crate) fn verify_selected_screenshot(
         catalog_dimensions_declared,
         catalog_sha256_declared,
         bytes,
+        redacted: false,
+        redaction_regions: Vec::new(),
+        redaction_covered_pixels: 0,
     })
+}
+
+/// Aplica las regiones confirmadas con `trace-privacy` y sustituye los bytes y
+/// el SHA-256 incluidos por los del derivado censurado sin metadatos.
+///
+/// Ante cualquier error de `trace-privacy` devuelve
+/// `IncidentError::PrivacyRedactionFailed`; nunca conserva el PNG original
+/// como si la censura se hubiera aplicado.
+pub(crate) fn redact_verified_screenshot(
+    mut screenshot: VerifiedScreenshot,
+    regions: &[PixelRect],
+) -> Result<VerifiedScreenshot, IncidentError> {
+    if regions.is_empty() {
+        return Ok(screenshot);
+    }
+    let result = redact_png(&screenshot.bytes, regions).map_err(|error| {
+        IncidentError::PrivacyRedactionFailed {
+            reason: error.code(),
+        }
+    })?;
+    if result.bytes.len() > MAX_SCREENSHOT_BYTES {
+        return Err(IncidentError::PrivacyRedactionFailed {
+            reason: "output_too_large",
+        });
+    }
+    if result.report.width != screenshot.width || result.report.height != screenshot.height {
+        return Err(IncidentError::PrivacyRedactionFailed {
+            reason: "dimensions_changed",
+        });
+    }
+    screenshot.bytes = result.bytes;
+    screenshot.sha256 = result.report.output_sha256;
+    screenshot.redacted = true;
+    screenshot.redaction_regions = regions.to_vec();
+    screenshot.redaction_covered_pixels = result.report.summary.covered_pixels;
+    Ok(screenshot)
 }

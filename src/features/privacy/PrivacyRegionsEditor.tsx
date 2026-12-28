@@ -15,6 +15,7 @@ import {
   clientToImagePoint,
   createRegionConfirmation,
   imageRectFromPoints,
+  isPixelRegionInsideImage,
   normalizePrivacySuggestions,
   pixelRectsEqual,
   validatePrivacyScreenshot,
@@ -45,6 +46,7 @@ import {
 } from "./icons";
 import type {
   ConfirmPrivacyRegionsHandler,
+  PrivacyEditorStateHandler,
   PrivacyRegionsEditorProps,
 } from "./integration";
 import {
@@ -119,14 +121,38 @@ function mergeClassNames(base: string, extra: string | undefined): string {
   return extra && extra.trim().length > 0 ? `${base} ${extra}` : base;
 }
 
-function createInitialState(): EditorState {
+function createInitialState(
+  screenshot: PrivacyScreenshot,
+  initialRegions: readonly PixelRegion[] | undefined,
+  initiallyConfirmed: boolean,
+): EditorState {
+  const regions: EditableRegion[] = [];
+  let allValid = true;
+  if (initialRegions) {
+    for (const rect of initialRegions) {
+      if (
+        regions.length >= MAX_REGIONS ||
+        !isPixelRegionInsideImage(rect, screenshot.width, screenshot.height)
+      ) {
+        allValid = false;
+        continue;
+      }
+      regions.push({
+        id: `region-${regions.length + 1}`,
+        rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+        source: "manual",
+        suggestionKey: null,
+      });
+    }
+  }
+  const confirmed = initiallyConfirmed && allValid;
   return {
-    regions: [],
-    selectedId: null,
+    regions,
+    selectedId: regions.length > 0 ? regions[regions.length - 1]!.id : null,
     history: [],
-    nextId: 1,
-    checked: false,
-    confirmed: false,
+    nextId: regions.length + 1,
+    checked: confirmed,
+    confirmed,
     notice: null,
     confirmError: null,
   };
@@ -275,6 +301,9 @@ interface WorkspaceProps {
   suggestions: readonly NormalizedPrivacySuggestion[];
   ignoredSuggestions: number;
   onConfirmRegions: ConfirmPrivacyRegionsHandler;
+  onStateChange?: PrivacyEditorStateHandler;
+  initialRegions?: readonly PixelRegion[];
+  initiallyConfirmed?: boolean;
   heading: string;
   className?: string;
 }
@@ -284,6 +313,9 @@ function PrivacyRegionsWorkspace({
   suggestions,
   ignoredSuggestions,
   onConfirmRegions,
+  onStateChange,
+  initialRegions,
+  initiallyConfirmed = false,
   heading,
   className,
 }: WorkspaceProps) {
@@ -298,11 +330,25 @@ function PrivacyRegionsWorkspace({
   const confirmationCheckboxId = `${baseId}-confirm-checkbox`;
   const confirmHelpId = `${baseId}-confirm-help`;
 
-  const [state, setState] = useState<EditorState>(createInitialState);
+  const [state, setState] = useState<EditorState>(() =>
+    createInitialState(screenshot, initialRegions, initiallyConfirmed),
+  );
   const [draft, setDraft] = useState<DragDraft | null>(null);
   const dragRef = useRef<ActiveDrag | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const onStateChangeRef = useRef(onStateChange);
+  onStateChangeRef.current = onStateChange;
   const dragging = draft !== null;
+
+  useEffect(() => {
+    const callback = onStateChangeRef.current;
+    if (!callback) return;
+    callback({
+      screenshotId: screenshot.id,
+      regions: state.regions.map((region) => ({ ...region.rect })),
+      confirmed: state.confirmed,
+    });
+  }, [state.regions, state.confirmed, screenshot.id]);
 
   useEffect(() => {
     if (!dragging) return;
@@ -1226,6 +1272,9 @@ export function PrivacyRegionsEditor({
   screenshot,
   suggestions = [],
   onConfirmRegions,
+  initialRegions,
+  initiallyConfirmed,
+  onStateChange,
   heading = DEFAULT_HEADING,
   className,
 }: PrivacyRegionsEditorProps) {
@@ -1269,6 +1318,9 @@ export function PrivacyRegionsEditor({
       suggestions={validation.suggestions}
       ignoredSuggestions={validation.ignoredSuggestions}
       onConfirmRegions={onConfirmRegions}
+      onStateChange={onStateChange}
+      initialRegions={initialRegions}
+      initiallyConfirmed={initiallyConfirmed}
       heading={displayHeading}
       className={className}
     />

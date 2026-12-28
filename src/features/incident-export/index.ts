@@ -13,6 +13,8 @@ export type {
   ExportIncidentHandler,
   IncidentExportProps,
   IncidentExportSubmission,
+  IncidentPrivacyScreenshot,
+  IncidentPrivacyScreenshotLoader,
   IncidentThumbnailLoader,
 } from "./integration";
 
@@ -59,6 +61,7 @@ export type {
   IncidentExportResultExpectation,
   IncidentExportedLogEntry,
   IncidentExportedScreenshot,
+  IncidentScreenshotPrivacyRegions,
 } from "./contract";
 
 export {

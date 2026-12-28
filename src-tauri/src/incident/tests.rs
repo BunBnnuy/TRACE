@@ -21,7 +21,7 @@ use trace_evidence::{
 
 use super::logic::{
     export_incident_for_tokens, IncidentExportRequestPayload, IncidentExportSubmission,
-    IncidentExportView, IncidentManager,
+    IncidentExportView, IncidentManager, PrivacyRegionPayload, ScreenshotPrivacyRegionsPayload,
 };
 use crate::logs::{
     install_selection_blocking, preview_application_logs_blocking,
@@ -407,6 +407,7 @@ fn submission_with_logs(
                 .iter()
                 .map(|value| (*value).to_owned())
                 .collect(),
+            privacy_regions: Vec::new(),
         },
         review,
     }
@@ -1280,6 +1281,37 @@ fn accepts_frontend_submission_shape_and_rejects_extra_path_fields() {
     let legacy: IncidentExportSubmission =
         serde_json::from_value(without_log_selection).expect("forma sin logs compatible");
     assert!(legacy.request.selected_log_entries.is_empty());
+    assert!(legacy.request.privacy_regions.is_empty());
+
+    let with_privacy = json!({
+        "sessionId": V02_SESSION_ID,
+        "destinationId": "destino-opaco-sintetico",
+        "request": {
+            "selected_screenshots": ["captura-01"],
+            "selected_log_entries": [],
+            "privacy_regions": [{
+                "screenshot_id": "captura-01",
+                "regions": [{ "x": 1, "y": 1, "width": 2, "height": 2 }]
+            }]
+        },
+        "review": null
+    });
+    let parsed_privacy: IncidentExportSubmission =
+        serde_json::from_value(with_privacy).expect("forma con regiones sensibles");
+    assert_eq!(parsed_privacy.request.privacy_regions.len(), 1);
+    assert_eq!(
+        parsed_privacy.request.privacy_regions[0].screenshot_id,
+        "captura-01"
+    );
+    assert_eq!(
+        parsed_privacy.request.privacy_regions[0].regions[0],
+        PrivacyRegionPayload {
+            x: 1,
+            y: 1,
+            width: 2,
+            height: 2,
+        }
+    );
     let review = parsed.review.expect("revisión deserializada");
     assert_eq!(review.expected, "Esperado sintético");
     assert_eq!(review.bug_markers.len(), 1);
@@ -1972,4 +2004,90 @@ fn joint_logs_backend_saved_entries_export_through_incident_bridge() {
     assert!(!fresh_filtered.contains(&chosen));
     assert!(fresh_filtered.contains("Segunda seleccion guardada"));
     assert!(!fresh_files.contains_key("logs.json"));
+}
+
+#[test]
+fn privacy_regions_export_derivative_and_block_on_privacy_error() {
+    let temp = TempRoot::new("privacy-bridge");
+    let root = v02_bundle(&temp.path, "bundle-privacy");
+    let original = read_tree(&root);
+    let review_manager = ReviewManager::default();
+    let opened = insert_bundle_for_test(&review_manager, &root).expect("abrir v0.2");
+    let bundle_token = opened.token;
+    let destination = temp.path.join("destino-privacidad");
+    fs::create_dir_all(&destination).expect("crear destino");
+    let incident_manager = IncidentManager::default();
+    let selection = incident_manager
+        .register_destination(&destination)
+        .expect("registrar destino");
+
+    let mut redacted = submission(
+        V02_SESSION_ID,
+        &selection.destination_id,
+        &["captura-01"],
+        None,
+    );
+    redacted.request.privacy_regions = vec![ScreenshotPrivacyRegionsPayload {
+        screenshot_id: "captura-01".to_owned(),
+        regions: vec![PrivacyRegionPayload {
+            x: 1,
+            y: 1,
+            width: 2,
+            height: 2,
+        }],
+    }];
+    let result =
+        export_incident_for_tokens(&review_manager, &incident_manager, &bundle_token, &redacted)
+            .expect("exportar con regiones sensibles");
+    let files = read_tree(Path::new(&result.package_dir));
+    let derivative = files
+        .get("screenshots/01-inicial.png")
+        .expect("derivado censurado en paquete");
+    assert_ne!(derivative, &original["screenshots/01-inicial.png"]);
+    let derivative_sha = sha256_hex(derivative);
+    assert_eq!(result.selected_screenshots[0].sha256, derivative_sha);
+    verify_manifest_and_zip(&result, &files);
+
+    let manifest: Value = serde_json::from_slice(&files["manifest.json"]).expect("manifest.json");
+    let entry = manifest["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["path"] == "screenshots/01-inicial.png")
+        .unwrap();
+    assert_eq!(entry["sha256"], derivative_sha);
+    assert_eq!(entry["bytes"].as_u64(), Some(derivative.len() as u64));
+    let steps: Value = serde_json::from_slice(&files["steps.json"]).expect("steps.json");
+    assert_eq!(steps["selected_screenshots"][0]["sha256"], derivative_sha);
+    assert_eq!(read_tree(&root), original, "originales intactos");
+
+    let bad_destination = temp.path.join("destino-error-privacidad");
+    fs::create_dir_all(&bad_destination).expect("crear destino de error");
+    let bad_selection = incident_manager
+        .register_destination(&bad_destination)
+        .expect("registrar destino de error");
+    let mut invalid = submission(
+        V02_SESSION_ID,
+        &bad_selection.destination_id,
+        &["captura-01"],
+        None,
+    );
+    invalid.request.privacy_regions = vec![ScreenshotPrivacyRegionsPayload {
+        screenshot_id: "captura-01".to_owned(),
+        regions: vec![PrivacyRegionPayload {
+            x: 4,
+            y: 0,
+            width: 1,
+            height: 1,
+        }],
+    }];
+    let error =
+        export_incident_for_tokens(&review_manager, &incident_manager, &bundle_token, &invalid)
+            .expect_err("región inválida bloquea la exportación");
+    assert_eq!(error, "privacy_redaction_failed");
+    assert!(
+        fs::read_dir(&bad_destination).unwrap().next().is_none(),
+        "sin salida parcial ni fallback al original"
+    );
+    assert_eq!(read_tree(&root), original);
 }

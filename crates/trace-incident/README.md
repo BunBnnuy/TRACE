@@ -17,6 +17,10 @@ exportar una selección explícita de entradas guardadas en `logs.json`.
   rutas de archivos fuente.
 - No declara ni inventa compatibilidad directa con JUMP: `steps.json` es un
   esquema declarativo propio que un anfitrión o adaptador debe validar.
+- Integra `trace-privacy`: si la solicitud aporta regiones sensibles
+  confirmadas para una captura seleccionada, el paquete, el manifiesto, el
+  ZIP y la vista previa de análisis usan únicamente el derivado censurado sin
+  metadatos; un error bloquea la exportación sin sustituirlo por el original.
 
 ## Paquete generado
 
@@ -58,7 +62,11 @@ trace-incident-S.zip
 - PNG: solo los identificadores seleccionados explícitamente, copiados en su
   misma ruta relativa validada y previamente leídos, decodificados y
   comprobados contra el catálogo. Si dos entradas del catálogo comparten ruta
-  y ambas se seleccionan, el archivo se incluye una sola vez.
+  y ambas se seleccionan, el archivo se incluye una sola vez. Cuando hay
+  regiones sensibles confirmadas para una captura, en esa ruta solo se escribe
+  el derivado censurado sin metadatos generado por `trace-privacy` y los
+  tamaños, SHA-256, `steps.json`, Markdown y manifiesto se recalculan sobre el
+  derivado; el PNG original no se modifica ni se incluye.
 - ZIP: entradas ordenadas, sin compresión (`STORE`), fechas DOS fijas y CRC32
   propio; los mismos bytes de entrada producen el mismo ZIP. No incluye
   rutas absolutas ni temporales.
@@ -152,7 +160,13 @@ fn exportar() -> Result<(), IncidentError> {
 #### `IncidentExportRequest`
 
 - `new()`, `with_screenshot(Identifier)`, `with_screenshots(iter)`,
-  `with_log_entry(impl Into<String>)`, `with_log_entries(iter)`.
+  `with_privacy_regions(Identifier, regiones)` (alias
+  `with_redaction_regions`), `with_log_entry(impl Into<String>)`,
+  `with_log_entries(iter)`.
+- `privacy_regions: Vec<ScreenshotPrivacyRegions>` asocia regiones confirmadas
+  en píxeles (`PrivacyRegion`, reexportación de `trace_privacy::PixelRect`) a
+  capturas seleccionadas. Una entrada para una captura no seleccionada, una
+  duplicada o un fallo de `trace-privacy` bloquean la exportación.
 - `selected_screenshots` es la **selección explícita** de PNG. Una lista vacía
   es válida y genera un paquete sin PNG. No se incorpora ninguna captura por
   defecto. Rechaza más de 500 capturas, identificadores duplicados o
@@ -174,7 +188,9 @@ fn exportar() -> Result<(), IncidentError> {
   `trace-incident-<session_id>/` ni `trace-incident-<session_id>.zip`; si
   alguno existe devuelve `OutputAlreadyExists` sin modificar nada.
 - Valida todos los PNG seleccionados antes de publicar la salida. Un error de
-  validación no deja paquete ni ZIP parciales.
+  validación no deja paquete ni ZIP parciales. Si `trace-privacy` falla al
+  generar un derivado, devuelve `privacy_redaction_failed` y tampoco publica
+  nada: nunca recurre al PNG original ni continúa con el paquete a medias.
 - Escribe en un directorio temporal propio, publica el directorio final y
   después el ZIP; si falla la publicación del ZIP retira el directorio recién
   creado.
@@ -269,7 +285,8 @@ secretos. Códigos principales:
 `too_many_selected_screenshots`, `duplicate_selected_screenshot`,
 `unknown_selected_screenshot`, `total_screenshot_bytes_exceeded`,
 `invalid_png`, `png_dimensions_mismatch`, `png_sha256_mismatch`,
-`png_decode_limit_exceeded`, `invalid_output_parent`, `output_already_exists`,
+`png_decode_limit_exceeded`, `privacy_redaction_failed`, `invalid_output_parent`,
+`output_already_exists`,
 `output_inside_source`, `serialization_error`, `zip_limit_exceeded`.
 
 Para `logs.json`, los errores de lectura segura reutilizan `unsafe_source_path`,
@@ -369,7 +386,8 @@ principales:
   valores canónicos de `trace-evidence`, incluidos los no vinculados y
   degradados. Nunca se atribuye una captura o control que el contrato no
   atribuya.
-- `uncertainty` enumera códigos estables: `after_capture_not_linked`,
+- `uncertainty` enumera códigos estables: `screenshot_redacted`,
+  `after_capture_not_linked`,
   `uia_observation_degraded`, `no_review_annotations`,
   `missing_tester_expectation`, `missing_tester_observation`,
   `no_selected_screenshots`, `screenshot_without_catalog_dimensions`,
@@ -399,6 +417,11 @@ principales:
   Los textos libres de la evidencia se conservan como datos escapados; si un
   texto de sesión válido menciona una ruta, sigue siendo contenido de dato, no
   una ruta resuelta por el exportador.
+- **Privacidad por captura**: las regiones se aplican en memoria con
+  `trace-privacy` sobre los bytes validados; el derivado es un PNG nuevo sin
+  chunks auxiliares y reemplaza al original exclusivamente en la salida nueva.
+  Un error de censura es bloqueante y nunca se convierte en una copia del
+  original.
 - **Selección explícita y mínima**: solo se leen los PNG seleccionados. Sin
   selección de logs no se lee ni copia `logs.json`; con selección solo se lee
   `logs.json` (nunca archivos de log originales) y solo se exportan las

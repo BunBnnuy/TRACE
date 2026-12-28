@@ -43,3 +43,9 @@ comprobación falla.
   invalida selección obsoleta y bloquea la exportación, alertas por logs de
   otra sesión o mal formados, errores de backend tipados y rechazo de
   resultados cuyo `selected_log_entries` no coincide con la selección.
+- Privacidad por PNG seleccionado: apertura de `PrivacyRegionsEditor` solo
+  para capturas seleccionadas, marcado y confirmación de regiones, bloqueo con
+  regiones pendientes o error de carga, envío de `privacy_regions` por ID,
+  rechazo de resultados que devuelven el SHA-256 original, error estático
+  `privacy_redaction_failed` sin fallback, invalidación al editar o
+  deseleccionar y reintento de carga.

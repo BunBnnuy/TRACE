@@ -1,6 +1,6 @@
 //! Exportación local, portable y sin sobrescritura del paquete de incidente.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,7 @@ use crate::limits::{
     STEPS_FILE,
 };
 use crate::logs::load_selected_logs;
-use crate::png::{verify_selected_screenshot, VerifiedScreenshot};
+use crate::png::{redact_verified_screenshot, verify_selected_screenshot, VerifiedScreenshot};
 use crate::render::{
     build_log_uncertainties, build_uncertainties, render_agent_instructions, render_bug_report,
     render_filtered_logs_json, render_log_references, render_manifest, render_reproduction,
@@ -29,8 +29,33 @@ use crate::zip::build_zip;
 
 static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Regiones sensibles confirmadas para una captura seleccionada.
+///
+/// Cada rectángulo está en píxeles de la imagen con origen arriba a la
+/// izquierda y límites semiabiertos `[x, x + width) × [y, y + height)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenshotPrivacyRegions {
+    /// Identificador de la captura seleccionada a la que pertenecen.
+    pub screenshot_id: Identifier,
+    /// Regiones confirmadas por el usuario en píxeles de la imagen.
+    pub regions: Vec<trace_privacy::PixelRect>,
+}
+
+impl ScreenshotPrivacyRegions {
+    /// Crea una entrada de regiones confirmadas para una captura.
+    pub fn new(
+        screenshot_id: Identifier,
+        regions: impl IntoIterator<Item = trace_privacy::PixelRect>,
+    ) -> Self {
+        Self {
+            screenshot_id,
+            regions: regions.into_iter().collect(),
+        }
+    }
+}
+
 /// Solicitud de exportación con selección explícita de capturas y, de forma
-/// opcional, de entradas guardadas de `logs.json`.
+/// opcional, de entradas guardadas de `logs.json` y regiones sensibles por PNG.
 ///
 /// La selección vacía de capturas es válida y produce un paquete sin PNG. La
 /// selección vacía de entradas de log es válida y mantiene el comportamiento
@@ -38,6 +63,12 @@ static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// incorporan las capturas y entradas cuyos identificadores aparezcan aquí; el
 /// resto del catálogo, de `logs.json` y cualquier otro archivo del origen se
 /// ignoran.
+///
+/// Cuando una captura seleccionada tiene regiones confirmadas no vacías, el
+/// paquete, el manifiesto, el ZIP y la vista previa de análisis usan
+/// únicamente el derivado censurado sin metadatos generado por `trace-privacy`;
+/// el PNG original nunca se modifica ni se sustituye por el original ante un
+/// error.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IncidentExportRequest {
     /// Identificadores de capturas del catálogo seleccionados explícitamente.
@@ -45,6 +76,8 @@ pub struct IncidentExportRequest {
     /// Identificadores opacos de entradas de `logs.json` seleccionadas
     /// explícitamente. Vacío desactiva la exportación de logs.
     pub selected_log_entries: Vec<String>,
+    /// Regiones sensibles confirmadas por ID de captura seleccionada.
+    pub privacy_regions: Vec<ScreenshotPrivacyRegions>,
 }
 
 impl IncidentExportRequest {
@@ -86,6 +119,31 @@ impl IncidentExportRequest {
         self.selected_log_entries
             .extend(entry_ids.into_iter().map(Into::into));
         self
+    }
+
+    /// Añade regiones sensibles confirmadas para una captura seleccionada.
+    ///
+    /// Las regiones se validan al exportar contra las dimensiones reales del
+    /// PNG y deben pertenecer a una captura incluida en `selected_screenshots`.
+    pub fn with_privacy_regions<I, R>(mut self, screenshot_id: Identifier, regions: I) -> Self
+    where
+        I: IntoIterator<Item = R>,
+        R: Into<trace_privacy::PixelRect>,
+    {
+        self.privacy_regions.push(ScreenshotPrivacyRegions {
+            screenshot_id,
+            regions: regions.into_iter().map(Into::into).collect(),
+        });
+        self
+    }
+
+    /// Alias explícito de [`Self::with_privacy_regions`] para el anfitrión.
+    pub fn with_redaction_regions<I, R>(self, screenshot_id: Identifier, regions: I) -> Self
+    where
+        I: IntoIterator<Item = R>,
+        R: Into<trace_privacy::PixelRect>,
+    {
+        self.with_privacy_regions(screenshot_id, regions)
     }
 }
 
@@ -201,6 +259,18 @@ pub fn export_incident_package(
             return Err(IncidentError::UnknownSelectedScreenshot);
         }
     }
+    let mut privacy_by_id: HashMap<&str, &[trace_privacy::PixelRect]> = HashMap::new();
+    for entry in &request.privacy_regions {
+        if !selected_ids.contains(entry.screenshot_id.as_str()) {
+            return Err(IncidentError::UnknownSelectedScreenshot);
+        }
+        if privacy_by_id
+            .insert(entry.screenshot_id.as_str(), entry.regions.as_slice())
+            .is_some()
+        {
+            return Err(IncidentError::DuplicateSelectedScreenshot);
+        }
+    }
 
     let selected_logs = if request.selected_log_entries.is_empty() {
         None
@@ -241,6 +311,11 @@ pub fn export_incident_package(
             continue;
         }
         let validated = verify_selected_screenshot(source.root(), screenshot)?;
+        let regions = privacy_by_id
+            .get(screenshot.id.as_str())
+            .copied()
+            .unwrap_or(&[]);
+        let validated = redact_verified_screenshot(validated, regions)?;
         total_bytes = total_bytes.checked_add(validated.bytes.len()).ok_or(
             IncidentError::TotalScreenshotBytesExceeded {
                 max: MAX_TOTAL_SCREENSHOT_BYTES,

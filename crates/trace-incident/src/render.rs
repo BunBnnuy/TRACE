@@ -41,6 +41,9 @@ pub(crate) enum Uncertainty {
     ScreenshotWithoutCatalogSha256 {
         screenshot_id: String,
     },
+    ScreenshotRedacted {
+        screenshot_id: String,
+    },
     LogsNotReanalyzedFromOriginals,
     LogCorrelationNotCausality,
     LogCorrelationTie {
@@ -70,6 +73,7 @@ impl Uncertainty {
                 "screenshot_without_catalog_dimensions"
             }
             Self::ScreenshotWithoutCatalogSha256 { .. } => "screenshot_without_catalog_sha256",
+            Self::ScreenshotRedacted { .. } => "screenshot_redacted",
             Self::LogsNotReanalyzedFromOriginals => "logs_not_reanalyzed_from_originals",
             Self::LogCorrelationNotCausality => "log_correlation_not_causality",
             Self::LogCorrelationTie { .. } => "log_correlation_tie",
@@ -114,6 +118,9 @@ impl Uncertainty {
             Self::ScreenshotWithoutCatalogSha256 { screenshot_id } => format!(
                 "La captura `{screenshot_id}` no declaraba SHA-256 en el catálogo; el paquete incluye el SHA-256 calculado al validar el PNG."
             ),
+            Self::ScreenshotRedacted { screenshot_id } => format!(
+                "La captura `{screenshot_id}` se incluyó únicamente como derivado censurado con relleno opaco y sin metadatos generado por `trace-privacy`; el PNG original no se incluyó en el paquete."
+            ),
             Self::LogsNotReanalyzedFromOriginals => {
                 "Las entradas provienen de la selección guardada en logs.json; no se releyeron los archivos de log originales ni se pueden verificar omisiones ajenas a esa selección."
                     .to_owned()
@@ -157,7 +164,8 @@ impl Uncertainty {
                 status,
             } => (Some(*event_index), None, None, Some(*status)),
             Self::ScreenshotWithoutCatalogDimensions { screenshot_id }
-            | Self::ScreenshotWithoutCatalogSha256 { screenshot_id } => {
+            | Self::ScreenshotWithoutCatalogSha256 { screenshot_id }
+            | Self::ScreenshotRedacted { screenshot_id } => {
                 (None, Some(screenshot_id.clone()), None, None)
             }
             Self::LogCorrelationTie { entry_id }
@@ -253,6 +261,11 @@ pub(crate) fn build_uncertainties(
         }
         if !screenshot.catalog_sha256_declared {
             uncertainties.push(Uncertainty::ScreenshotWithoutCatalogSha256 {
+                screenshot_id: screenshot.screenshot_id.clone(),
+            });
+        }
+        if screenshot.redacted {
+            uncertainties.push(Uncertainty::ScreenshotRedacted {
                 screenshot_id: screenshot.screenshot_id.clone(),
             });
         }
@@ -390,9 +403,9 @@ pub(crate) fn render_bug_report(
         out.push_str("No se seleccionaron capturas PNG para este paquete.\n");
     } else {
         out.push_str(
-            "Cada PNG fue leído del origen, decodificado por completo, comprobado contra dimensiones y SHA-256 declarados (si existían) y verificado frente al catálogo.\n\n",
+            "Cada PNG fue leído del origen, decodificado por completo, comprobado contra dimensiones y SHA-256 declarados (si existían) y verificado frente al catálogo. Las capturas con regiones sensibles confirmadas se incluyen únicamente como derivado censurado con relleno opaco, sin metadatos y sin los píxeles originales cubiertos; el PNG original no se modifica ni se incluye.\n\n",
         );
-        out.push_str("| ID | Ruta relativa en el paquete | Dimensiones | SHA-256 | Metadatos del catálogo |\n");
+        out.push_str("| ID | Ruta relativa en el paquete | Dimensiones | SHA-256 incluido | Metadatos del catálogo |\n");
         out.push_str("| --- | --- | --- | --- | --- |\n");
         for screenshot in selected {
             let dimensions = if screenshot.catalog_dimensions_declared {
@@ -401,20 +414,29 @@ pub(crate) fn render_bug_report(
                 "no declaradas; validadas del PNG"
             };
             let digest = if screenshot.catalog_sha256_declared {
-                "declarado y coincidente"
+                "SHA-256 del original declarado y coincidente"
             } else {
-                "no declarado; calculado del PNG"
+                "SHA-256 del original no declarado; calculado del PNG"
+            };
+            let included = if screenshot.redacted {
+                format!(
+                    "derivado censurado por trace-privacy ({} regiones, sin metadatos); original validado y no incluido",
+                    screenshot.redaction_regions.len()
+                )
+            } else {
+                "original validado".to_owned()
             };
             let _ = writeln!(
                 out,
-                "| `{}` | `{}` | {}×{} px | `{}` | dimensiones: {}; SHA-256: {} |",
+                "| `{}` | `{}` | {}×{} px | `{}` | dimensiones: {}; {}; incluido: {} |",
                 screenshot.screenshot_id,
                 screenshot.path,
                 screenshot.width,
                 screenshot.height,
                 screenshot.sha256,
                 dimensions,
-                digest
+                digest,
+                included
             );
         }
     }
@@ -462,9 +484,14 @@ fn render_observation(
                     .as_deref()
                     .map(|caption| format!(" Leyenda (dato): {}.", escape_inline(caption)))
                     .unwrap_or_default();
+                let derivative = if screenshot.redacted {
+                    ", derivado censurado sin metadatos"
+                } else {
+                    ""
+                };
                 let _ = writeln!(
                     out,
-                    "- **Evento #{}**{id_suffix} — `{time}` — Captura `{}` seleccionada e incluida como `{}` ({}×{} px, SHA-256 `{}`).{caption}",
+                    "- **Evento #{}**{id_suffix} — `{time}` — Captura `{}` seleccionada e incluida como `{}` ({}×{} px, SHA-256 `{}`{derivative}).{caption}",
                     event.index, screenshot_id, screenshot.path, screenshot.width, screenshot.height, screenshot.sha256
                 );
             } else {
@@ -699,9 +726,14 @@ pub(crate) fn render_reproduction(
                         .as_deref()
                         .map(escape_inline)
                         .unwrap_or_else(|| format!("Captura {screenshot_id}"));
+                    let derivative = if screenshot.redacted {
+                        ", derivado censurado sin metadatos"
+                    } else {
+                        ""
+                    };
                     let _ = writeln!(
                         out,
-                        "- **Captura seleccionada e incluida:** `{}` ({}×{} px, SHA-256 `{}`).",
+                        "- **Captura seleccionada e incluida:** `{}` ({}×{} px, SHA-256 `{}`{derivative}).",
                         screenshot.path, screenshot.width, screenshot.height, screenshot.sha256
                     );
                     if let Some(caption) = &screenshot.caption {
@@ -845,9 +877,14 @@ pub(crate) fn render_reproduction(
                 .as_deref()
                 .map(escape_inline)
                 .unwrap_or_else(|| format!("Captura {}", screenshot.screenshot_id));
+            let derivative = if screenshot.redacted {
+                ", derivado censurado sin metadatos"
+            } else {
+                ""
+            };
             let _ = writeln!(
                 out,
-                "- `{}` — `{}` ({}×{} px, SHA-256 `{}`)",
+                "- `{}` — `{}` ({}×{} px, SHA-256 `{}`{derivative})",
                 screenshot.screenshot_id,
                 screenshot.path,
                 screenshot.width,
@@ -910,7 +947,7 @@ pub(crate) fn render_agent_instructions(facts: &SessionFacts, has_logs: bool) ->
     out.push_str("- `BUG_REPORT.md`: observaciones de la sesión, anotaciones del tester e incertidumbre por separado.\n");
     out.push_str("- `REPRODUCTION.md`: guía declarativa de reproducción con coordenadas relativas al objetivo.\n");
     out.push_str("- `steps.json`: pasos declarativos versionados para consumo por agentes u otro runtime mediante adaptación; no es un script ejecutable.\n");
-    out.push_str("- `manifest.json`: inventario de archivos, tamaños y SHA-256.\n");
+    out.push_str("- `manifest.json`: inventario de archivos, tamaños y SHA-256. Si una captura tiene regiones sensibles confirmadas, el PNG incluido es únicamente el derivado censurado sin metadatos; verifica su SHA-256 también en `steps.json` y `REPRODUCTION.md`.\n");
     if has_logs {
         out.push_str("- PNG seleccionados: solo las capturas explícitamente incluidas.\n");
         out.push_str("- `filtered-logs.json` y `LOG_REFERENCES.md`: solo entradas seleccionadas explícitamente de `logs.json`, re-saneadas; sin líneas originales ni rutas de archivos fuente. La correlación temporal no atribuye causalidad.\n\n");
