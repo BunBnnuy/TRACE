@@ -1,6 +1,12 @@
 import { createRoot, type Root } from "react-dom/client";
 import App from "../../src/App";
 import "../../src/styles.css";
+import type {
+  LogPreview,
+  LogPreviewQuery,
+  SavedApplicationLogs,
+} from "../../src/features/logs";
+import { createExactPreview } from "../log-preview/fixtures";
 import {
   createExportResult,
   createV02BundlePayload,
@@ -8,6 +14,7 @@ import {
   V02_BUNDLE_TOKEN,
   V02_SESSION_ID,
   V03_BUNDLE_TOKEN,
+  V03_SESSION_ID,
   ZIP_SHA,
 } from "./fixtures";
 
@@ -169,9 +176,76 @@ async function openReviewPackage(): Promise<void> {
   await waitFor(() => document.querySelector(".review-page"), "página de revisión");
   await clickButton("Abrir paquete local", document.querySelector(".review-page")!);
   await waitFor(
-    () => document.querySelector(".trace-incident-export") && document.querySelector(".trace-review"),
-    "revisión y exportación de incidente montadas",
+    () =>
+      document.querySelector(".trace-incident-export") &&
+      document.querySelector(".trace-review") &&
+      document.querySelector(".trace-logs-review"),
+    "revisión, logs y exportación de incidente montados",
   );
+}
+
+function logRoot(): HTMLElement {
+  const root = document.querySelector<HTMLElement>(
+    ".trace-logs-review:not(.trace-logs-review__saved-shell)",
+  );
+  assert(root, "panel de logs de aplicación visible");
+  return root;
+}
+
+function logText(): string {
+  return Array.from(document.querySelectorAll(".trace-logs-review"))
+    .map((node) => scopeText(node))
+    .join(" ");
+}
+
+function logEntryCheckbox(entryId: string): HTMLInputElement {
+  const checkbox = logRoot().querySelector<HTMLInputElement>(
+    `input[aria-label="Adjuntar entrada ${entryId}"]`,
+  );
+  assert(checkbox, `casilla de entrada de log ${entryId}`);
+  return checkbox;
+}
+
+function cloneValue<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function previewForQuery(
+  base: LogPreview,
+  query: LogPreviewQuery,
+  prefix: string,
+): LogPreview {
+  const preview = cloneValue(base);
+  preview.session_id = query.sessionId;
+  preview.policy.filters.minimum_level = query.minimumLevel;
+  if (query.proximityWindowMs === undefined) {
+    delete preview.policy.proximity_window_ms;
+  } else {
+    preview.policy.proximity_window_ms = query.proximityWindowMs;
+  }
+  const mapping = new Map<string, string>();
+  preview.entries = preview.entries.map((entry, index) => {
+    const id = `${prefix}-${index + 1}`;
+    mapping.set(entry.entry_id, id);
+    return { ...entry, entry_id: id };
+  });
+  preview.uncertainties = preview.uncertainties.map((uncertainty) => {
+    if (!uncertainty.entry_id || !mapping.has(uncertainty.entry_id)) return uncertainty;
+    return { ...uncertainty, entry_id: mapping.get(uncertainty.entry_id) };
+  });
+  return preview;
+}
+
+function savedLogsFromPreview(
+  preview: LogPreview,
+  entries: LogPreview["entries"],
+): SavedApplicationLogs {
+  return {
+    savedVersion: "1",
+    sessionId: preview.session_id,
+    policy: cloneValue(preview.policy),
+    entries: cloneValue(entries),
+  };
 }
 
 async function chooseDestination(): Promise<void> {
@@ -611,6 +685,378 @@ async function testSafeErrorsAndInvalidDestination(rootElement: HTMLElement): Pr
   }
 }
 
+async function testCombinedPanelsPendingAndUnblock(rootElement: HTMLElement): Promise<void> {
+  const bundle = createV02BundlePayload();
+  let savedLogs: SavedApplicationLogs | null = null;
+  let previewCounter = 0;
+  const storedPreviews = new Map<string, LogPreview>();
+  w.__TRACE_CALLS__ = [];
+  w.__TRACE_MOCK__ = baseConfig({
+    chooseBundle: bundle,
+    loadScreenshot: async () => ({ dataUrl: PNG_DATA_URL }),
+    saveReview: async (args: any) => args.review,
+    chooseIncidentDestination: () => ({
+      destinationId: "destino-combinado-v02",
+      displayName: "Salida combinada",
+    }),
+    exportIncident: async (args: any) =>
+      createExportResult(bundle.session, args.submission.request.selected_screenshots),
+    openSavedLogs: () => savedLogs,
+    chooseLogSources: () => ({ selectionId: "selection-combinada-1", count: 1 }),
+    previewLogs: (args: any) => {
+      previewCounter += 1;
+      const previewId = `preview-combinada-${previewCounter}`;
+      const preview = previewForQuery(createExactPreview(), args.request, "entry");
+      storedPreviews.set(previewId, preview);
+      return { previewId, preview };
+    },
+    saveLogs: (args: any) => {
+      const preview = storedPreviews.get(args.request.previewId);
+      assert(preview, "vista previa vigente para guardar logs");
+      const chosen = new Set<string>(args.request.entryIds);
+      savedLogs = savedLogsFromPreview(
+        preview,
+        preview.entries.filter((entry) => chosen.has(entry.entry_id)),
+      );
+      return savedLogs;
+    },
+  });
+  const root = await mountApp(rootElement);
+  try {
+    await openReviewPackage();
+    await waitFor(
+      () =>
+        logText().includes(
+          "Todavía no hay ninguna selección guardada en logs.json.",
+        ),
+      "panel de logs cargado en la sesión abierta",
+    );
+    await waitFor(
+      () => callsFor("open_saved_application_logs").length === 1,
+      "reapertura de logs.json solicitada",
+    );
+
+    const pageText = scopeText(document.querySelector(".review-page"));
+    assert(document.querySelector(".trace-review"), "panel de revisión de sesión visible");
+    assert(document.querySelector(".trace-logs-review"), "panel de logs visible");
+    assert(document.querySelector(".trace-incident-export"), "panel de exportación visible");
+    assert(pageText.includes("Revisión de sesión"), "título de revisión de sesión visible");
+    assert(pageText.includes("Revisión de logs de aplicación"), "título de logs visible");
+    assert(pageText.includes("Exportar incidente"), "título de exportación visible");
+    assert(pageText.includes("El paquete no incluye logs"), "exclusión de logs anunciada");
+
+    await chooseDestination();
+    await waitFor(() => !exportButton().disabled, "exportación habilitada sin cambios pendientes");
+    assert(
+      scopeText(incidentRoot()).includes("Ninguna captura seleccionada"),
+      "ninguna captura se selecciona por defecto",
+    );
+
+    setNativeValue(reviewTextareas()[0], "Nota pendiente combinada");
+    await waitFor(
+      () =>
+        scopeText(document.querySelector(".trace-review__status")).includes(
+          "Cambios sin guardar",
+        ),
+      "nota pendiente marcada",
+    );
+    await waitFor(
+      () =>
+        exportButton().disabled &&
+        incidentRoot().querySelector(".trace-incident-export__notice--warning"),
+      "exportación bloqueada por nota pendiente",
+    );
+    await waitFor(
+      () => document.querySelector(".app-nav__dirty"),
+      "indicador global sucio por nota",
+    );
+    exportButton().click();
+    await tick(40);
+    assert(callsFor("export_incident").length === 0, "no se exporta con nota pendiente");
+    await clickButton("Descartar cambios", document.querySelector(".trace-review")!);
+    await waitFor(
+      () =>
+        !exportButton().disabled &&
+        !incidentRoot().querySelector(".trace-incident-export__notice--warning"),
+      "exportación desbloqueada al descartar nota",
+    );
+    await waitFor(
+      () => !document.querySelector(".app-nav__dirty"),
+      "indicador global limpio tras descartar nota",
+    );
+    assert(
+      reviewTextareas()[0].value === "Esperado persistido",
+      "descarte restaura la nota guardada",
+    );
+
+    setNativeValue(reviewTextareas()[0], "Nota guardada combinada");
+    await waitFor(
+      () =>
+        scopeText(document.querySelector(".trace-review__status")).includes(
+          "Cambios sin guardar",
+        ),
+      "segunda nota pendiente",
+    );
+    await waitFor(() => exportButton().disabled, "exportación bloqueada por segunda nota");
+    await clickButton("Guardar revisión", document.querySelector(".trace-review")!);
+    await waitFor(
+      () =>
+        scopeText(document.querySelector(".trace-review__status")).includes(
+          "Revisión guardada",
+        ),
+      "nota guardada",
+    );
+    await waitFor(
+      () => !exportButton().disabled,
+      "exportación desbloqueada al guardar nota",
+    );
+    assert(callsFor("save_review").length === 1, "un guardado de revisión");
+    assert(
+      callsFor("save_review")[0].args.review.expected === "Nota guardada combinada",
+      "revisión guardada enviada al backend",
+    );
+
+    await clickButton("Elegir archivos de log", logRoot());
+    await waitFor(
+      () => logText().includes("1 archivo seleccionado"),
+      "archivo de log seleccionado",
+    );
+    await clickButton("Generar vista previa", logRoot());
+    await waitFor(
+      () => logText().includes("Mostrando 2 de 2 entradas"),
+      "vista previa de logs visible",
+    );
+    const logCheckboxes = Array.from(
+      logRoot().querySelectorAll<HTMLInputElement>(
+        '.trace-logs-review__entry input[type="checkbox"]',
+      ),
+    );
+    assert(logCheckboxes.length === 2, "dos entradas de log disponibles");
+    assert(
+      logCheckboxes.every((checkbox) => !checkbox.checked),
+      "ninguna entrada de log preseleccionada por defecto",
+    );
+    assert(
+      !exportButton().disabled,
+      "la vista previa sin selección no bloquea la exportación",
+    );
+
+    logEntryCheckbox("entry-1").click();
+    await waitFor(
+      () =>
+        logText().includes("1 entrada seleccionada") &&
+        document.querySelector(".app-nav__dirty"),
+      "selección de log pendiente marcada",
+    );
+    await waitFor(
+      () =>
+        exportButton().disabled &&
+        incidentRoot().querySelector(".trace-incident-export__notice--warning"),
+      "exportación bloqueada por selección de logs",
+    );
+    exportButton().click();
+    await tick(40);
+    assert(
+      callsFor("export_incident").length === 0,
+      "no se exporta con selección de logs pendiente",
+    );
+
+    await clickButton("Guardar selección (1)", logRoot());
+    await waitFor(
+      () =>
+        !exportButton().disabled &&
+        !incidentRoot().querySelector(".trace-incident-export__notice--warning"),
+      "exportación desbloqueada al guardar selección de logs",
+    );
+    await waitFor(
+      () => !document.querySelector(".app-nav__dirty"),
+      "indicador global limpio tras guardar logs",
+    );
+    const logSaveCalls = callsFor("save_application_log_entries");
+    assert(logSaveCalls.length === 1, "un guardado de logs");
+    assert(
+      JSON.stringify(logSaveCalls[0].args.request.entryIds) === '["entry-1"]',
+      "selección explícita de log guardada",
+    );
+
+    logEntryCheckbox("entry-2").click();
+    await waitFor(
+      () =>
+        logText().includes("2 entradas seleccionadas") &&
+        exportButton().disabled,
+      "segunda selección de logs pendiente",
+    );
+    await clickButton("Limpiar selección", logRoot());
+    await waitFor(
+      () =>
+        !exportButton().disabled &&
+        logText().includes("Ninguna entrada seleccionada"),
+      "exportación desbloqueada al limpiar selección de logs",
+    );
+    await waitFor(
+      () => !document.querySelector(".app-nav__dirty"),
+      "indicador global limpio tras limpiar logs",
+    );
+
+    exportButton().click();
+    await waitFor(
+      () => incidentRoot().querySelector('[data-export-status="success"]'),
+      "exportación combinada exitosa",
+    );
+    const exportCalls = callsFor("export_incident");
+    assert(exportCalls.length === 1, "una exportación final");
+    const submission = exportCalls[0].args.submission;
+    assert(
+      JSON.stringify(Object.keys(submission).sort()) ===
+        '["destinationId","request","review","sessionId"]',
+      "submission de exportación acotado",
+    );
+    assert(
+      JSON.stringify(Object.keys(submission.request)) === '["selected_screenshots"]',
+      "request solo contiene capturas seleccionadas",
+    );
+    assert(
+      JSON.stringify(submission.request.selected_screenshots) === "[]",
+      "exportación sin capturas por defecto",
+    );
+    assert(
+      submission.review.expected === "Nota guardada combinada",
+      "revisión guardada viaja al exportar",
+    );
+    assert(
+      !JSON.stringify(submission).includes("log"),
+      "la exportación no incluye la selección de logs",
+    );
+    assert(
+      !JSON.stringify(exportCalls[0].args).includes("C:\\\\"),
+      "sin rutas en la petición de exportación",
+    );
+  } finally {
+    await unmount(root, rootElement);
+  }
+}
+
+async function testCombinedSessionChangeAndDiscard(rootElement: HTMLElement): Promise<void> {
+  const first = createV02BundlePayload();
+  const second = createV03BundlePayload();
+  let chooseCount = 0;
+  let previewCounter = 0;
+  const confirmMessages: string[] = [];
+  const confirmState = { result: false };
+  const originalConfirm = window.confirm;
+  window.confirm = (message?: string) => {
+    confirmMessages.push(String(message ?? ""));
+    return confirmState.result;
+  };
+  w.__TRACE_CALLS__ = [];
+  w.__TRACE_MOCK__ = baseConfig({
+    chooseHandler: async () => (chooseCount++ === 0 ? first : second),
+    loadScreenshot: async () => ({ dataUrl: PNG_DATA_URL }),
+    chooseIncidentDestination: () => ({
+      destinationId: "destino-cambio-sesion",
+      displayName: "Salida cambio",
+    }),
+    openSavedLogs: () => null,
+    chooseLogSources: () => ({ selectionId: "selection-cambio-1", count: 1 }),
+    previewLogs: (args: any) => {
+      previewCounter += 1;
+      return {
+        previewId: `preview-cambio-${previewCounter}`,
+        preview: previewForQuery(createExactPreview(), args.request, "entry"),
+      };
+    },
+  });
+  const root = await mountApp(rootElement);
+  try {
+    await openReviewPackage();
+    await waitFor(
+      () => callsFor("open_saved_application_logs").length === 1,
+      "logs de primera sesión abiertos",
+    );
+    await chooseDestination();
+    await waitFor(() => !exportButton().disabled, "exportación inicial habilitada");
+    await clickButton("Elegir archivos de log", logRoot());
+    await waitFor(
+      () => logText().includes("1 archivo seleccionado"),
+      "fuente de log elegida",
+    );
+    await clickButton("Generar vista previa", logRoot());
+    await waitFor(
+      () => logText().includes("Mostrando 2 de 2 entradas"),
+      "vista previa de primera sesión",
+    );
+    logEntryCheckbox("entry-1").click();
+    await waitFor(
+      () => exportButton().disabled && document.querySelector(".app-nav__dirty"),
+      "selección de logs pendiente bloquea y marca global",
+    );
+
+    await clickButton("Abrir otro paquete local", document.querySelector(".review-page")!);
+    await waitFor(
+      () => confirmMessages.length === 1,
+      "confirmación de descarte por selección de logs",
+    );
+    assert(
+      confirmMessages[0].includes("cambios sin guardar"),
+      "confirmación de cambios combinados",
+    );
+    assert(
+      callsFor("choose_review_bundle").length === 1,
+      "cancelar no abre otro paquete",
+    );
+    assert(
+      scopeText(incidentRoot()).includes(V02_SESSION_ID),
+      "primera sesión conservada tras cancelar",
+    );
+    assert(exportButton().disabled, "bloqueo conservado tras cancelar descarte");
+
+    confirmState.result = true;
+    await clickButton("Abrir otro paquete local", document.querySelector(".review-page")!);
+    await waitFor(
+      () =>
+        scopeText(incidentRoot()).includes(V03_SESSION_ID) &&
+        callsFor("choose_review_bundle").length === 2,
+      "segunda sesión abierta tras confirmar descarte",
+    );
+    assert(confirmMessages.length === 2, "segunda confirmación de descarte");
+    await waitFor(
+      () =>
+        callsFor("open_saved_application_logs").some(
+          (call) => call.args.token === V03_BUNDLE_TOKEN,
+        ),
+      "logs de segunda sesión solicitados con su token",
+    );
+    await waitFor(
+      () => !document.querySelector(".app-nav__dirty"),
+      "estado global limpio en la segunda sesión",
+    );
+    assert(
+      !incidentRoot().querySelector(".trace-incident-export__notice--warning"),
+      "segunda sesión sin bloqueo heredado",
+    );
+    assert(
+      logText().includes("Ningún archivo seleccionado todavía."),
+      "panel de logs reiniciado",
+    );
+    assert(
+      scopeText(incidentRoot()).includes("Contrato v0.3"),
+      "exportación actualizada a v0.3",
+    );
+    await chooseDestination();
+    await waitFor(
+      () => !exportButton().disabled,
+      "exportación de segunda sesión habilitada sin residuos",
+    );
+    assert(
+      callsFor("export_incident").length === 0,
+      "sin exportaciones accidentales al cambiar de sesión",
+    );
+  } finally {
+    window.confirm = originalConfirm;
+    await unmount(root, rootElement);
+  }
+}
+
 async function run(): Promise<void> {
   const rootElement = document.getElementById("root");
   assert(rootElement, "contenedor raíz de la prueba");
@@ -618,6 +1064,14 @@ async function run(): Promise<void> {
     ["v0.3: token, miniaturas por ID, selección explícita, destino y exportación", testV03ExportFlow],
     ["v0.2: revisión persistida, bloqueo de cambios pendientes y guardado", testV02PendingReviewProtection],
     ["errores seguros y destino opaco inválido sin filtrar rutas", testSafeErrorsAndInvalidDestination],
+    [
+      "conjunto: ambos paneles visibles, bloqueo combinado y desbloqueo al guardar o descartar",
+      testCombinedPanelsPendingAndUnblock,
+    ],
+    [
+      "conjunto: cambio de sesión con logs pendientes, confirmación, descarte y reinicio",
+      testCombinedSessionChangeAndDiscard,
+    ],
   ];
   for (const [name, test] of tests) {
     try {

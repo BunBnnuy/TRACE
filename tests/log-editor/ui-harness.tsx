@@ -587,9 +587,11 @@ async function runAll(): Promise<void> {
     assertIncludes(normalize(saved.textContent), "2 entradas guardadas", "conteo guardado");
     assertIncludes(normalize(saved.textContent), "Guardada", "insignia de entrada guardada");
     assertEqual(
-      calls().map((call) => call.command),
+      calls()
+        .map((call) => call.command)
+        .filter((command) => command !== "load_review_screenshot"),
       ["open_saved_application_logs"],
-      "solo se reabre logs.json al montar",
+      "solo se reabre logs.json al montar el panel de logs",
     );
     assertEqual(
       callsOf("open_saved_application_logs")[0].args,
