@@ -14,7 +14,8 @@ export const MAX_REGIONS = 1024;
 /** Réplica de `limits::MAX_IMAGE_DIMENSION` de `crates/trace-privacy/src/limits.rs`. */
 export const MAX_IMAGE_DIMENSION = 32_768;
 export const MAX_SCREENSHOT_ID_CHARS = 64;
-export const MAX_IMAGE_URL_CHARS = 1_000_000;
+/** Admite una data URL base64 de un PNG del tamaño máximo (32 MiB). */
+export const MAX_IMAGE_URL_CHARS = 4 * Math.ceil((32 * 1024 * 1024) / 3) + 1024;
 export const MAX_SUGGESTION_LABEL_CHARS = 80;
 
 /** Rectángulo en píxeles de la imagen con origen arriba a la izquierda. */

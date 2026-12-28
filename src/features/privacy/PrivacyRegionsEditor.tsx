@@ -51,7 +51,6 @@ import {
   createCenteredRegion,
   moveRegionRect,
   resizeRegionRect,
-  screenshotIdentity,
   updateRegionField,
   type RegionField,
 } from "./model";
@@ -1237,6 +1236,21 @@ export function PrivacyRegionsEditor({
   const displayHeading =
     heading.trim().length > 0 ? heading : DEFAULT_HEADING;
 
+  const current = validation.ok ? validation.screenshot : null;
+  const [identity, setIdentity] = useState({ screenshot: current, generation: 0 });
+  const previous = identity.screenshot;
+  if (
+    previous !== current &&
+    (previous === null ||
+      current === null ||
+      previous.id !== current.id ||
+      previous.width !== current.width ||
+      previous.height !== current.height ||
+      previous.imageUrl !== current.imageUrl)
+  ) {
+    setIdentity({ screenshot: current, generation: identity.generation + 1 });
+  }
+
   if (!validation.ok) {
     return (
       <PrivacyRegionsFatal
@@ -1248,11 +1262,9 @@ export function PrivacyRegionsEditor({
     );
   }
 
-  const identity = screenshotIdentity(validation.screenshot);
-
   return (
     <PrivacyRegionsWorkspace
-      key={identity}
+      key={identity.generation}
       screenshot={validation.screenshot}
       suggestions={validation.suggestions}
       ignoredSuggestions={validation.ignoredSuggestions}

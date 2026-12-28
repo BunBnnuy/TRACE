@@ -434,6 +434,10 @@ async function testContractCoordinatesAndScopedCss(): Promise<void> {
     assert(!isValidScreenshotId(invalid), `id inválido rechazado: ${invalid}`);
   }
   assert(isValidImageUrl(IMAGE_URL), "data URL de imagen válida");
+  assert(
+    isValidImageUrl(`data:image/png;base64,${"A".repeat(4 * 1024 * 1024)}`),
+    "data URL de una captura de varios MiB válida",
+  );
   for (const invalid of ["", "   ", "data:image/png;base64,AA\nBB"]) {
     assert(!isValidImageUrl(invalid), "URL de imagen inválida rechazada");
   }
