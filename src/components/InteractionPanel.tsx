@@ -19,6 +19,7 @@ interface InteractionPanelProps {
   selectedWindow: WindowInfo | null;
   destination: string | null;
   state: InteractionState;
+  replayActive: boolean;
   isChoosingDestination: boolean;
   isBusy: boolean;
   isReviewOpening: boolean;
@@ -65,6 +66,7 @@ export function InteractionPanel({
   selectedWindow,
   destination,
   state,
+  replayActive,
   isChoosingDestination,
   isBusy,
   isReviewOpening,
@@ -86,10 +88,10 @@ export function InteractionPanel({
   const isStopping = state.phase === "stopping";
   const isStopped = state.phase === "stopped";
   const isExported = state.phase === "exported";
-  const locked = !isIdle;
+  const locked = !isIdle || replayActive;
   const isMinimized = selectedWindow?.isMinimized ?? false;
   const canStart = Boolean(
-    isIdle && selectedWindow && destination && !isMinimized && !isBusy,
+    isIdle && !replayActive && selectedWindow && destination && !isMinimized && !isBusy,
   );
   const canExport = Boolean(isStopped && destination && !isBusy);
   const effectiveDestination = state.destination ?? destination;
@@ -165,7 +167,9 @@ export function InteractionPanel({
           )}
           <p className="capture-field__help" id="interaction-destination-help">
             {locked
-              ? "El destino queda fijado durante la sesión manual."
+              ? replayActive && isIdle
+                ? "La captura retroactiva está abierta; ciérrala o descártala para usar la sesión manual."
+                : "El destino queda fijado durante la sesión manual."
               : effectiveDestination
                 ? "La evidencia se exportará al detenerla en una subcarpeta TRACE nueva."
                 : "Elige una carpeta local antes de iniciar la sesión."}

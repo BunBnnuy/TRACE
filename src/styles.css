@@ -1977,6 +1977,114 @@ button:disabled {
   flex-basis: 100%;
 }
 
+/* Captura retroactiva */
+.replay-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 16px 18px;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.replay-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px 10px;
+}
+
+.replay-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.replay-field--wide {
+  grid-column: span 1;
+}
+
+.replay-field input[type="text"],
+.replay-field input[type="number"] {
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  outline: none;
+}
+
+.replay-field input[type="text"]:focus,
+.replay-field input[type="number"]:focus {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 3px rgba(44, 91, 232, 0.11);
+}
+
+.replay-field input:disabled {
+  color: var(--muted);
+  background: var(--surface-soft);
+}
+
+.replay-options-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.replay-options-row .capture-field__help {
+  margin: 0;
+}
+
+.replay-budget {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.45;
+  color: var(--ink-soft);
+  background: var(--surface-soft);
+  border: 1px solid var(--line-soft);
+  border-radius: 9px;
+}
+
+.replay-pending {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 11px;
+  background: var(--brand-soft);
+  border: 1px solid var(--brand-line);
+  border-radius: 10px;
+}
+
+.replay-pending__meta {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ink-soft);
+}
+
+.replay-kbd {
+  padding: 2px 6px;
+  margin-left: 4px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  color: inherit;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 5px;
+}
+
+.replay-card .interaction-live__head strong {
+  min-width: 0;
+}
+
 /* ==========================================================================
    Barra de estado inferior
    ========================================================================== */

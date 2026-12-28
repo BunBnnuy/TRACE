@@ -4,6 +4,7 @@ mod cli_discovery;
 mod incident;
 mod interactions;
 mod logs;
+mod replay;
 mod repro;
 mod review;
 mod windows;
@@ -116,6 +117,94 @@ fn get_interaction_session_state() -> interactions::InteractionStateView {
     interactions::get_state()
 }
 
+/// Devuelve el estado observable de la captura retroactiva.
+#[tauri::command]
+fn get_replay_state() -> replay::ReplayStateView {
+    replay::get_state()
+}
+
+/// Activa explícitamente la captura retroactiva sobre la ventana elegida.
+#[tauri::command]
+async fn start_replay_session(
+    request: replay::StartReplayRequest,
+) -> Result<replay::ReplayStateView, String> {
+    tauri::async_runtime::spawn_blocking(move || replay::start_session(request))
+        .await
+        .map_err(|_| "La activación retroactiva se interrumpió de forma inesperada.".to_owned())?
+}
+
+/// Pausa la captura retroactiva y libera el anillo activo.
+#[tauri::command]
+async fn pause_replay_session() -> Result<replay::ReplayStateView, String> {
+    tauri::async_runtime::spawn_blocking(replay::pause_session)
+        .await
+        .map_err(|_| "No se pudo pausar la captura retroactiva.".to_owned())?
+}
+
+/// Reanuda la captura retroactiva en una época nueva.
+#[tauri::command]
+async fn resume_replay_session() -> Result<replay::ReplayStateView, String> {
+    tauri::async_runtime::spawn_blocking(replay::resume_session)
+        .await
+        .map_err(|_| "No se pudo reanudar la captura retroactiva.".to_owned())?
+}
+
+/// Detiene la captura sin escribir archivos y conserva la instantánea pendiente.
+#[tauri::command]
+async fn stop_replay_session() -> Result<replay::ReplayStateView, String> {
+    tauri::async_runtime::spawn_blocking(replay::stop_session)
+        .await
+        .map_err(|_| "No se pudo detener la captura retroactiva.".to_owned())?
+}
+
+/// Descarta toda la captura retroactiva y libera la memoria retenida.
+#[tauri::command]
+async fn discard_replay_session() -> Result<replay::ReplayStateView, String> {
+    tauri::async_runtime::spawn_blocking(replay::discard_session)
+        .await
+        .map_err(|_| "No se pudo descartar la captura retroactiva.".to_owned())?
+}
+
+/// Descarta solo la instantánea pendiente y permite seguir grabando.
+#[tauri::command]
+async fn discard_replay_pending() -> Result<replay::ReplayStateView, String> {
+    tauri::async_runtime::spawn_blocking(replay::discard_pending_snapshot)
+        .await
+        .map_err(|_| "No se pudo descartar la instantánea pendiente.".to_owned())?
+}
+
+/// Marca un bug en la captura retroactiva sin exportar ni cambiar el foco.
+#[tauri::command]
+async fn mark_replay_bug(
+    request: replay::MarkReplayRequest,
+) -> Result<replay::ReplayStateView, String> {
+    tauri::async_runtime::spawn_blocking(move || replay::mark_bug(request))
+        .await
+        .map_err(|_| "No se pudo marcar el bug en la captura retroactiva.".to_owned())?
+}
+
+/// Actualiza etiqueta, contexto posterior o atajo global mientras la captura sigue activa.
+#[tauri::command]
+async fn update_replay_options(
+    request: replay::UpdateReplayOptionsRequest,
+) -> Result<replay::ReplayStateView, String> {
+    tauri::async_runtime::spawn_blocking(move || replay::update_options(request))
+        .await
+        .map_err(|_| {
+            "No se pudo actualizar la configuración de la captura retroactiva.".to_owned()
+        })?
+}
+
+/// Guarda voluntariamente la instantánea pendiente como bundle v0.2/v0.3.
+#[tauri::command]
+async fn save_replay_snapshot(
+    request: replay::SaveReplaySnapshotRequest,
+) -> Result<replay::ReplayStateView, String> {
+    tauri::async_runtime::spawn_blocking(move || replay::save_snapshot(request))
+        .await
+        .map_err(|_| "No se pudo guardar la instantánea retroactiva.".to_owned())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -131,6 +220,7 @@ pub fn run() {
             ) {
                 let manager = window.state::<analysis::AnalysisManager>();
                 manager.cancel_all();
+                replay::shutdown();
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -144,6 +234,16 @@ pub fn run() {
             export_interaction_session,
             discard_interaction_session,
             get_interaction_session_state,
+            get_replay_state,
+            start_replay_session,
+            pause_replay_session,
+            resume_replay_session,
+            stop_replay_session,
+            discard_replay_session,
+            discard_replay_pending,
+            mark_replay_bug,
+            update_replay_options,
+            save_replay_snapshot,
             review::choose_review_bundle,
             review::open_review_exported,
             review::load_review_screenshot,

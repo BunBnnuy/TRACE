@@ -1,6 +1,6 @@
 import { APP_VERSION } from "../config";
 import type { AppView } from "../types";
-import { IconLock, IconSearch, IconShield, IconTarget, TraceMark } from "./Icons";
+import { IconSearch, IconShield, IconTarget, TraceMark } from "./Icons";
 
 interface SidebarProps {
   activeView: AppView;
@@ -120,16 +120,14 @@ export function Sidebar({ activeView, reviewDirty, onSelectView }: SidebarProps)
             </div>
           </li>
 
-          <li className="journey__item journey__item--future">
+          <li className="journey__item journey__item--available">
             <span className="journey__index" aria-hidden="true">
               05
             </span>
             <div className="journey__body">
               <p className="journey__title">Captura retroactiva</p>
-              <p className="journey__soon">
-                <IconLock size={11} />
-                Próximamente
-              </p>
+              <p className="journey__desc">Búfer en memoria, marcador y paquete v0.2/v0.3.</p>
+              <p className="journey__ready">Disponible</p>
             </div>
           </li>
         </ol>
@@ -143,8 +141,8 @@ export function Sidebar({ activeView, reviewDirty, onSelectView }: SidebarProps)
           <h2 className="scope-card__title">Alcance actual</h2>
         </div>
         <p className="scope-card__text">
-          La sesión manual, la captura puntual y la revisión local de paquetes v0.2/v0.3 ya
-          están disponibles. La grabación continua y la captura retroactiva siguen planificadas.
+          La sesión manual, la captura puntual, la captura retroactiva opt-in y la revisión local
+          de paquetes v0.2/v0.3 están disponibles. La grabación continua sigue planificada.
         </p>
       </section>
 

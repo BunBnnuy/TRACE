@@ -178,7 +178,6 @@ export function CapturePanel({
           Próximamente
         </span>
         <span className="capture-future__item">Grabación continua</span>
-        <span className="capture-future__item">Captura retroactiva</span>
       </div>
     </section>
   );

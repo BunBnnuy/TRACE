@@ -337,6 +337,18 @@ impl ReplayBuffer {
         }
     }
 
+    /// Aplica la eviction temporal y sella el contexto posterior vencido
+    /// usando el reloj monotónico actual.
+    ///
+    /// Los anfitriones con captura continua pueden llamar a este método
+    /// periódicamente para que los límites de retención se cumplan aunque no
+    /// lleguen nuevas entradas y para cerrar el contexto posterior en plazo.
+    pub fn poll(&mut self) -> Result<(), ReplayError> {
+        let now = self.observe_now()?;
+        self.tick(now);
+        Ok(())
+    }
+
     /// Cambia la configuración solo mientras el búfer está inactivo.
     pub fn set_config(&mut self, config: ReplayConfig) -> Result<(), ReplayError> {
         if self.phase != ReplayState::Disabled {

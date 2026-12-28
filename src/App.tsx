@@ -10,6 +10,7 @@ import {
   IconRefresh,
 } from "./components/Icons";
 import { InteractionPanel } from "./components/InteractionPanel";
+import { ReplayPanel } from "./components/ReplayPanel";
 import { ReviewPage } from "./components/ReviewPage";
 import { SelectionPanel } from "./components/SelectionPanel";
 import { SettingsPage } from "./components/SettingsPage";
@@ -40,6 +41,22 @@ import {
   stopInteractionSession,
 } from "./lib/interactions";
 import {
+  defaultReplayForm,
+  discardReplayPending,
+  discardReplaySession,
+  getReplayState,
+  idleReplayState,
+  markReplayBug,
+  NativeReplayError,
+  parseBoundedInteger,
+  pauseReplaySession,
+  resumeReplaySession,
+  saveReplaySnapshot,
+  startReplaySession,
+  stopReplaySession,
+  updateReplayOptions,
+} from "./lib/replay";
+import {
   chooseReviewBundle,
   closeReviewBundle,
   loadReviewScreenshot,
@@ -55,6 +72,11 @@ import type {
   CompletedCapture,
   InteractionState,
   LoadPhase,
+  MarkReplayRequest,
+  ReplayFormState,
+  ReplayState,
+  StartReplayRequest,
+  UpdateReplayOptionsRequest,
   WindowInfo,
 } from "./types";
 
@@ -112,6 +134,13 @@ function App() {
   const [interactionError, setInteractionError] = useState<string | null>(null);
   const [uiaEnabled, setUiaEnabled] = useState(false);
 
+  const [replay, setReplay] = useState<ReplayState>(() => idleReplayState());
+  const [replayBusy, setReplayBusy] = useState(false);
+  const [replaySaving, setReplaySaving] = useState(false);
+  const [replayError, setReplayError] = useState<string | null>(null);
+  const [replayUiNotice, setReplayUiNotice] = useState<string | null>(null);
+  const [replayForm, setReplayForm] = useState<ReplayFormState>(() => defaultReplayForm());
+
   const [view, setView] = useState<AppView>("workspace");
   const [reviewBundle, setReviewBundle] = useState<OpenedReviewBundle | null>(null);
   const [savedReview, setSavedReview] = useState<SessionReviewDraft | null>(null);
@@ -126,6 +155,12 @@ function App() {
   const interactionBusyRef = useRef(false);
   const interactionPhaseRef = useRef<InteractionState["phase"]>("idle");
   interactionPhaseRef.current = interaction.phase;
+  const replayBusyRef = useRef(false);
+  const replaySavingRef = useRef(false);
+  const replayPhaseRef = useRef<ReplayState["phase"]>("idle");
+  replayPhaseRef.current = replay.phase;
+  const replayRef = useRef(replay);
+  replayRef.current = replay;
   const reviewOpeningRef = useRef(false);
   const activeReviewTokenRef = useRef<string | null>(null);
   const screenshotCacheRef = useRef(new Map<string, Promise<ReviewImageResource>>());
@@ -153,6 +188,16 @@ function App() {
             "La ventana seleccionada ya no está disponible. Puede que se haya cerrado o dejado de estar visible.",
           );
           setCaptureError(null);
+          if (
+            replayPhaseRef.current === "active" ||
+            replayPhaseRef.current === "paused"
+          ) {
+            void stopReplaySession()
+              .then((next) => setReplay(next))
+              .catch(() => {
+                // El worker nativo también detiene la captura al desaparecer el objetivo.
+              });
+          }
         }
       } else {
         setSelectionNotice(null);
@@ -216,6 +261,54 @@ function App() {
     if (!isTauri()) {
       return;
     }
+    let cancelled = false;
+    void getReplayState()
+      .then((next) => {
+        if (!cancelled) {
+          setReplay(next);
+        }
+      })
+      .catch(() => {
+        // Si el motor nativo aún no está disponible se mantiene el estado inactivo.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isTauri()) {
+      return;
+    }
+    const currentPhase = replay.phase;
+    if (currentPhase !== "active" && currentPhase !== "paused" && currentPhase !== "stopping") {
+      return;
+    }
+    let cancelled = false;
+    const interval = window.setInterval(() => {
+      if (replayBusyRef.current || replaySavingRef.current) {
+        return;
+      }
+      void getReplayState()
+        .then((next) => {
+          if (!cancelled && !replayBusyRef.current && !replaySavingRef.current) {
+            setReplay(next);
+          }
+        })
+        .catch(() => {
+          // Un fallo transitorio de sondeo no oculta el estado visible.
+        });
+    }, 450);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [replay.phase]);
+
+  useEffect(() => {
+    if (!isTauri()) {
+      return;
+    }
     const currentPhase = interaction.phase;
     if (currentPhase !== "active" && currentPhase !== "paused" && currentPhase !== "stopping") {
       return;
@@ -257,19 +350,63 @@ function App() {
     setQuery(value);
   }, []);
 
-  const handleSelect = useCallback((handle: string) => {
-    if (interactionPhaseRef.current !== "idle") {
+  const stopReplayForTargetChange = useCallback(async () => {
+    if (replayPhaseRef.current === "idle" || replayBusyRef.current || replaySavingRef.current) {
       return;
     }
-    selectedHandleRef.current = handle;
-    setSelectedHandle(handle);
-    setSelectionNotice(null);
-    setCaptureError(null);
-    setLastCapture(null);
+    replayBusyRef.current = true;
+    setReplayBusy(true);
+    setReplayError(null);
+    try {
+      let next = await stopReplaySession();
+      if (next.phase === "stopped" && !next.pending) {
+        next = await discardReplaySession();
+      }
+      setReplay(next);
+      setReplayUiNotice(
+        next.phase === "stopped"
+          ? "Captura detenida al cambiar de objetivo. La instantánea pendiente sigue disponible para guardarla o descartarla."
+          : "Captura retroactiva detenida al cambiar de objetivo; no quedó nada pendiente.",
+      );
+    } catch (error) {
+      setReplayError(
+        error instanceof NativeReplayError
+          ? error.message
+          : "No se pudo detener la captura retroactiva al cambiar de objetivo.",
+      );
+    } finally {
+      replayBusyRef.current = false;
+      setReplayBusy(false);
+    }
   }, []);
 
+  const handleSelect = useCallback(
+    (handle: string) => {
+      if (
+        interactionPhaseRef.current !== "idle" ||
+        replayBusyRef.current ||
+        replaySavingRef.current
+      ) {
+        return;
+      }
+      selectedHandleRef.current = handle;
+      setSelectedHandle(handle);
+      setSelectionNotice(null);
+      setCaptureError(null);
+      setLastCapture(null);
+      if (replayPhaseRef.current !== "idle") {
+        void stopReplayForTargetChange();
+      }
+    },
+    [stopReplayForTargetChange],
+  );
+
   const handleClearSelection = useCallback(() => {
-    if (interactionPhaseRef.current !== "idle") {
+    if (
+      interactionPhaseRef.current !== "idle" ||
+      replayBusyRef.current ||
+      replaySavingRef.current
+    ) {
       return;
     }
     selectedHandleRef.current = null;
@@ -277,14 +414,20 @@ function App() {
     setSelectionNotice(null);
     setCaptureError(null);
     setLastCapture(null);
-  }, []);
+    if (replayPhaseRef.current !== "idle") {
+      void stopReplayForTargetChange();
+    }
+  }, [stopReplayForTargetChange]);
 
   const handleChooseDestination = useCallback(async () => {
     if (
       destinationPickerOpenRef.current ||
       captureInFlightRef.current ||
       interactionBusyRef.current ||
-      interactionPhaseRef.current !== "idle"
+      interactionPhaseRef.current !== "idle" ||
+      replayPhaseRef.current !== "idle" ||
+      replayBusyRef.current ||
+      replaySavingRef.current
     ) {
       return;
     }
@@ -324,7 +467,10 @@ function App() {
       !destination ||
       captureInFlightRef.current ||
       interactionPhaseRef.current !== "idle" ||
-      interactionBusyRef.current
+      interactionBusyRef.current ||
+      replayPhaseRef.current !== "idle" ||
+      replayBusyRef.current ||
+      replaySavingRef.current
     ) {
       return;
     }
@@ -391,7 +537,10 @@ function App() {
       !selectedWindow ||
       !destination ||
       selectedWindow.isMinimized ||
-      interactionPhaseRef.current !== "idle"
+      interactionPhaseRef.current !== "idle" ||
+      replayPhaseRef.current !== "idle" ||
+      replayBusyRef.current ||
+      replaySavingRef.current
     ) {
       return;
     }
@@ -441,6 +590,265 @@ function App() {
       "No se pudo descartar la sesión manual.",
     );
   }, [runInteractionAction]);
+
+  const handleReplayFormChange = useCallback((patch: Partial<ReplayFormState>) => {
+    setReplayForm((previous) => ({ ...previous, ...patch }));
+    setReplayError(null);
+  }, []);
+
+  const runReplayAction = useCallback(
+    async (
+      action: () => Promise<ReplayState>,
+      fallbackMessage: string,
+      syncOptions = false,
+    ): Promise<void> => {
+      if (replayBusyRef.current || replaySavingRef.current) {
+        return;
+      }
+      replayBusyRef.current = true;
+      setReplayBusy(true);
+      setReplayError(null);
+      setReplayUiNotice(null);
+      try {
+        const next = await action();
+        setReplay(next);
+        if (syncOptions && next.phase !== "idle") {
+          setReplayForm((previous) => ({
+            ...previous,
+            hotkey: next.hotkey.configured,
+            label: next.label,
+            postContextMs: String(next.postContextMs),
+          }));
+        }
+      } catch (error) {
+        setReplayError(
+          error instanceof NativeReplayError ? error.message : fallbackMessage,
+        );
+        if (syncOptions && replayRef.current.phase !== "idle") {
+          const previous = replayRef.current;
+          setReplayForm((current) => ({
+            ...current,
+            hotkey: previous.hotkey.configured,
+            label: previous.label,
+            postContextMs: String(previous.postContextMs),
+          }));
+        }
+      } finally {
+        replayBusyRef.current = false;
+        setReplayBusy(false);
+      }
+    },
+    [],
+  );
+
+  const parseReplayMarkInput = useCallback((): {
+    label: string;
+    postContextMs: number;
+  } => {
+    const postContextMs = parseBoundedInteger(
+      replayForm.postContextMs,
+      0,
+      60000,
+      "El contexto posterior (ms)",
+    );
+    const label = replayForm.label.trim();
+    if (!label) {
+      throw new NativeReplayError("La etiqueta del bug no puede estar vacía.");
+    }
+    return { label, postContextMs };
+  }, [replayForm.label, replayForm.postContextMs]);
+
+  const handleStartReplay = useCallback(() => {
+    if (
+      !selectedWindow ||
+      selectedWindow.isMinimized ||
+      interactionPhaseRef.current !== "idle" ||
+      replayPhaseRef.current !== "idle" ||
+      replayBusyRef.current ||
+      replaySavingRef.current
+    ) {
+      return;
+    }
+    let request: StartReplayRequest;
+    try {
+      const retentionSeconds = parseBoundedInteger(
+        replayForm.retentionSeconds,
+        1,
+        600,
+        "La retención (segundos)",
+      );
+      const maxTotalMb = parseBoundedInteger(
+        replayForm.maxTotalMb,
+        1,
+        256,
+        "La memoria máxima (MiB)",
+      );
+      const maxScreenshots = parseBoundedInteger(
+        replayForm.maxScreenshots,
+        1,
+        500,
+        "El máximo de capturas",
+      );
+      const { label, postContextMs } = parseReplayMarkInput();
+      const hotkey = replayForm.hotkey.trim();
+      if (!hotkey) {
+        throw new NativeReplayError("El atajo global no puede estar vacío.");
+      }
+      request = {
+        handle: selectedWindow.handle,
+        processId: selectedWindow.processId,
+        uiaEnabled: replayForm.uiaEnabled,
+        retentionSeconds,
+        maxTotalMb,
+        maxScreenshots,
+        hotkey,
+        label,
+        postContextMs,
+      };
+    } catch (error) {
+      setReplayError(
+        error instanceof NativeReplayError
+          ? error.message
+          : "Revisa la configuración de la captura retroactiva.",
+      );
+      return;
+    }
+    void runReplayAction(
+      () => startReplaySession(request),
+      "No se pudo activar la captura retroactiva. No se inició la observación.",
+      true,
+    );
+  }, [selectedWindow, replayForm, parseReplayMarkInput, runReplayAction]);
+
+  const handlePauseReplay = useCallback(() => {
+    void runReplayAction(
+      pauseReplaySession,
+      "No se pudo pausar la captura retroactiva.",
+    );
+  }, [runReplayAction]);
+
+  const handleResumeReplay = useCallback(() => {
+    void runReplayAction(
+      resumeReplaySession,
+      "No se pudo reanudar la captura retroactiva.",
+      true,
+    );
+  }, [runReplayAction]);
+
+  const handleStopReplay = useCallback(() => {
+    void runReplayAction(
+      stopReplaySession,
+      "No se pudo detener la captura retroactiva.",
+    );
+  }, [runReplayAction]);
+
+  const handleDiscardReplay = useCallback(() => {
+    void runReplayAction(
+      discardReplaySession,
+      "No se pudo descartar la captura retroactiva.",
+    );
+  }, [runReplayAction]);
+
+  const handleDiscardReplayPending = useCallback(() => {
+    void runReplayAction(
+      discardReplayPending,
+      "No se pudo descartar la instantánea pendiente.",
+    );
+  }, [runReplayAction]);
+
+  const handleMarkReplay = useCallback(() => {
+    if (
+      replayPhaseRef.current !== "active" ||
+      replayRef.current.pending !== null ||
+      replayBusyRef.current ||
+      replaySavingRef.current
+    ) {
+      return;
+    }
+    let request: MarkReplayRequest;
+    try {
+      request = parseReplayMarkInput();
+    } catch (error) {
+      setReplayError(
+        error instanceof NativeReplayError
+          ? error.message
+          : "Revisa la etiqueta y el contexto posterior.",
+      );
+      return;
+    }
+    void runReplayAction(
+      () => markReplayBug(request),
+      "No se pudo marcar el bug en la captura retroactiva.",
+      true,
+    );
+  }, [parseReplayMarkInput, runReplayAction]);
+
+  const handleApplyReplayOptions = useCallback(() => {
+    if (
+      replayPhaseRef.current !== "active" &&
+      replayPhaseRef.current !== "paused"
+    ) {
+      return;
+    }
+    let request: UpdateReplayOptionsRequest;
+    try {
+      const { label, postContextMs } = parseReplayMarkInput();
+      const hotkey = replayForm.hotkey.trim();
+      if (!hotkey) {
+        throw new NativeReplayError("El atajo global no puede estar vacío.");
+      }
+      request = { label, postContextMs, hotkey };
+    } catch (error) {
+      setReplayError(
+        error instanceof NativeReplayError
+          ? error.message
+          : "Revisa la etiqueta, el contexto posterior y el atajo.",
+      );
+      return;
+    }
+    void runReplayAction(
+      () => updateReplayOptions(request),
+      "No se pudo actualizar la configuración de la captura retroactiva.",
+      true,
+    );
+  }, [parseReplayMarkInput, replayForm.hotkey, runReplayAction]);
+
+  const handleSaveReplay = useCallback(async () => {
+    if (
+      replayBusyRef.current ||
+      replaySavingRef.current ||
+      replayRef.current.pending === null
+    ) {
+      return;
+    }
+    replaySavingRef.current = true;
+    setReplaySaving(true);
+    setReplayError(null);
+    setReplayUiNotice(null);
+    try {
+      const chosen = await chooseCaptureDestination();
+      if (chosen === null) {
+        setReplayUiNotice(
+          "Cancelaste el selector de carpeta. La instantánea sigue pendiente en memoria y no se perdió.",
+        );
+        return;
+      }
+      const next = await saveReplaySnapshot({ destination: chosen });
+      setReplay(next);
+      setReplayUiNotice(
+        "Paquete guardado en local. Puedes revisarlo o seguir capturando si la sesión sigue activa.",
+      );
+    } catch (error) {
+      setReplayError(
+        error instanceof NativeReplayError || error instanceof NativeCaptureError
+          ? error.message
+          : "No se pudo guardar el paquete retroactivo. La instantánea sigue disponible para reintentar.",
+      );
+    } finally {
+      replaySavingRef.current = false;
+      setReplaySaving(false);
+    }
+  }, []);
 
   const confirmDiscardReview = useCallback(() => {
     if (!reviewDirty) return true;
@@ -598,7 +1006,10 @@ function App() {
 
   const filteredWindows = useMemo(() => filterWindows(windows, query), [windows, query]);
 
-  const isSessionLocked = interaction.phase !== "idle";
+  const isManualSessionOccupied = interaction.phase !== "idle";
+  const isReplayOccupied = replay.phase !== "idle";
+  const isCaptureLocked = isManualSessionOccupied || isReplayOccupied;
+  const isSelectionLocked = isManualSessionOccupied;
   const captureModeTone = isCapturing || isChoosingDestination ? "busy" : lastCapture ? "ok" : "info";
   const captureModeLabel = isCapturing
     ? "Capturando ventana…"
@@ -642,6 +1053,32 @@ function App() {
   } else if (interactionBusy) {
     topbarTone = "busy";
     topbarLabel = "Preparando sesión manual…";
+    topbarIcon = <IconRefresh size={13} className="icon-spin" />;
+  } else if (replay.phase === "active") {
+    topbarTone = "recording";
+    topbarLabel = "Captura retroactiva grabando";
+    topbarIcon = <IconRecord size={11} />;
+  } else if (replay.phase === "paused") {
+    topbarTone = "paused";
+    topbarLabel = "Captura retroactiva en pausa";
+    topbarIcon = <IconPause size={13} />;
+  } else if (replay.phase === "stopping") {
+    topbarTone = "busy";
+    topbarLabel = "Deteniendo captura retroactiva…";
+    topbarIcon = <IconRefresh size={13} className="icon-spin" />;
+  } else if (replay.phase === "stopped") {
+    topbarTone = "paused";
+    topbarLabel = replay.pending
+      ? "Captura retroactiva detenida · instantánea pendiente"
+      : "Captura retroactiva detenida";
+    topbarIcon = <IconInfo size={13} />;
+  } else if (replaySaving) {
+    topbarTone = "busy";
+    topbarLabel = "Guardando paquete retroactivo…";
+    topbarIcon = <IconRefresh size={13} className="icon-spin" />;
+  } else if (replayBusy) {
+    topbarTone = "busy";
+    topbarLabel = "Preparando captura retroactiva…";
     topbarIcon = <IconRefresh size={13} className="icon-spin" />;
   }
 
@@ -719,9 +1156,10 @@ function App() {
                 Selecciona una ventana y usa <strong>Sesión manual</strong> para registrar clics
                 izquierdo y derecho sobre ese objetivo con capturas vinculadas, o{" "}
                 <strong>Captura puntual</strong> para guardar un PNG con session.json y session.md
-                en una carpeta local. También puedes abrir un paquete local en{" "}
-                <strong>Revisión de sesión</strong>. La grabación continua y la captura
-                retroactiva siguen planificadas.
+                en una carpeta local. Activa la <strong>Captura retroactiva</strong> para mantener
+                en memoria una ventana temporal acotada de esa ventana, marcar bugs con botón o
+                atajo global y guardar un paquete v0.2/v0.3 solo cuando tú lo decidas. También
+                puedes abrir cualquier paquete local en <strong>Revisión de sesión</strong>.
               </p>
             </section>
 
@@ -735,7 +1173,7 @@ function App() {
                 lastUpdated={lastUpdated}
                 query={query}
                 selectedHandle={selectedHandle}
-                selectionLocked={isSessionLocked}
+                selectionLocked={isSelectionLocked}
                 onQueryChange={handleQueryChange}
                 onSelect={handleSelect}
                 onRefresh={handleRefresh}
@@ -745,13 +1183,38 @@ function App() {
                 <SelectionPanel
                   selectedWindow={selectedWindow}
                   notice={selectionNotice}
-                  locked={isSessionLocked}
+                  locked={isSelectionLocked}
                   onClear={handleClearSelection}
+                />
+                <ReplayPanel
+                  selectedWindow={selectedWindow}
+                  state={replay}
+                  manualActive={isManualSessionOccupied}
+                  isBusy={replayBusy}
+                  isSaving={replaySaving}
+                  isReviewOpening={reviewOpening}
+                  errorMessage={replayError}
+                  uiNotice={replayUiNotice}
+                  form={replayForm}
+                  onFormChange={handleReplayFormChange}
+                  onStart={handleStartReplay}
+                  onPause={handlePauseReplay}
+                  onResume={handleResumeReplay}
+                  onStop={handleStopReplay}
+                  onDiscard={handleDiscardReplay}
+                  onMark={handleMarkReplay}
+                  onApplyOptions={handleApplyReplayOptions}
+                  onDiscardPending={handleDiscardReplayPending}
+                  onSave={() => {
+                    void handleSaveReplay();
+                  }}
+                  onReviewExported={handleReviewExported}
                 />
                 <InteractionPanel
                   selectedWindow={selectedWindow}
                   destination={destination}
                   state={interaction}
+                  replayActive={isReplayOccupied}
                   isChoosingDestination={isChoosingDestination}
                   isBusy={interactionBusy}
                   isReviewOpening={reviewOpening}
@@ -774,7 +1237,7 @@ function App() {
                   destination={destination}
                   isChoosingDestination={isChoosingDestination}
                   isCapturing={isCapturing}
-                  sessionLocked={isSessionLocked}
+                  sessionLocked={isCaptureLocked}
                   errorMessage={captureError}
                   lastCapture={lastCapture}
                   onChooseDestination={() => {

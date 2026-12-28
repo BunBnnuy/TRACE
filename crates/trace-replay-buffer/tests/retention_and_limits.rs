@@ -399,3 +399,45 @@ fn invalid_and_oversized_pngs_are_rejected_atomically() {
     assert_eq!(buffer.stats().retained_events, 1);
     assert!(buffer.record_click(click_after(Some(token))).is_ok());
 }
+
+#[test]
+fn poll_evicts_expired_live_entries_and_seals_post_context_without_new_entries() {
+    let config = ReplayConfig {
+        duration_ms: 100,
+        max_screenshots: 2,
+        ..ReplayConfig::default()
+    };
+    let clock = clock_at(0);
+    let mut buffer = enabled_buffer(&clock, config);
+    buffer
+        .capture_screenshot(screenshot(8, 8, 21))
+        .expect("captura viva");
+    clock.advance_ms(40);
+    buffer
+        .mark(MarkRequest::new("poll").with_post_context_ms(200))
+        .expect("marcador con contexto abierto");
+    assert!(buffer.pending_marker().unwrap().context_open);
+
+    clock.advance_ms(101);
+    buffer.poll().expect("poll dentro del plazo");
+    assert!(buffer.pending_marker().unwrap().context_open);
+    assert_eq!(
+        buffer.stats().live_events,
+        0,
+        "la captura vencida se evicta"
+    );
+    assert_eq!(
+        buffer.stats().pending_events,
+        2,
+        "el pendiente queda fijado"
+    );
+
+    clock.advance_ms(100);
+    buffer.poll().expect("poll tras el plazo");
+    let pending = buffer.pending_marker().expect("pendiente sellado");
+    assert!(!pending.context_open);
+    assert_eq!(pending.captured_post_context_ms, Some(200));
+    let snapshot = buffer.export_snapshot().expect("exportar tras sellar");
+    assert_eq!(snapshot.marker.post_context_captured_ms, 200);
+    assert_eq!(snapshot.range.ended_at_ms, 240);
+}

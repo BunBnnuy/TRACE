@@ -1,0 +1,4 @@
+{
+  "extends": "../../tsconfig.json",
+  "include": ["./ui-harness.tsx", "./mock-core.ts", "./mock-window.ts", "../../src/**/*.ts", "../../src/**/*.tsx"]
+}

@@ -17,14 +17,14 @@ mod platform;
 
 #[cfg(not(target_os = "windows"))]
 mod platform {
+    use std::sync::atomic::AtomicU32;
     use std::sync::mpsc::SyncSender;
-    use std::sync::Arc;
     use std::thread::JoinHandle;
 
     use super::logic::{AcceptedClick, AfterAttempt, ScreenRect};
-    use super::SharedSession;
+    use super::MouseHookBinding;
 
-    pub(super) struct ProcessWatch;
+    pub(crate) struct ProcessWatch;
 
     impl ProcessWatch {
         pub(super) fn open(_process_id: u32) -> Option<Self> {
@@ -33,7 +33,7 @@ mod platform {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum TargetLiveness {
+    pub(crate) enum TargetLiveness {
         Alive,
         WindowClosed,
         AppClosed,
@@ -52,13 +52,13 @@ mod platform {
     }
 
     pub(super) fn spawn_mouse_hook(
-        _shared: Arc<SharedSession>,
+        _binding: MouseHookBinding,
         _sender: SyncSender<AcceptedClick>,
     ) -> Result<JoinHandle<()>, String> {
         Err("La sesión manual solo está disponible en Windows.".to_owned())
     }
 
-    pub(super) fn stop_hook_thread(_shared: &SharedSession) {}
+    pub(super) fn stop_hook_thread(_thread_id: &AtomicU32) {}
 
     pub(super) fn capture_after_target(
         _hwnd: usize,
@@ -69,10 +69,12 @@ mod platform {
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub(super) enum IndicatorState {
+    pub(crate) enum IndicatorState {
         Hidden = 0,
         Recording = 1,
         Paused = 2,
+        ReplayRecording = 3,
+        ReplayPaused = 4,
     }
 
     pub(super) fn indicator_set(_state: IndicatorState) {}
@@ -81,7 +83,7 @@ mod platform {
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -97,24 +99,84 @@ use crate::capture;
 
 pub use logic::InteractionExportResult;
 use logic::{
-    encode_frame, AcceptedClick, AfterAttempt, AfterCaptureOutcome, FinishedSession, FrameImage,
-    InteractionRecorder, RecordClickError, ScreenRect, SessionMeta, StopReason,
+    encode_frame, AfterCaptureOutcome, FinishedSession, FrameImage, InteractionRecorder,
+    RecordClickError, SessionMeta, StopReason,
 };
-use platform::{IndicatorState, ProcessWatch, TargetLiveness};
+pub(crate) use logic::{AcceptedClick, AfterAttempt, ScreenRect};
+pub(crate) use platform::{
+    capture_after_target, indicator_set, target_liveness, IndicatorState, ProcessWatch,
+    TargetLiveness,
+};
 use uia::{
     attempt_status, UiaAttempt, UiaAttemptOutcome, UiaRequest, UiaRuntime, UIA_STOP_GRACE_MS,
 };
 
-const STATE_ACTIVE: u8 = 1;
-const STATE_PAUSED: u8 = 2;
+pub(crate) const STATE_ACTIVE: u8 = 1;
+pub(crate) const STATE_PAUSED: u8 = 2;
 const STATE_STOPPING: u8 = 3;
 const STATE_STOPPED: u8 = 4;
 
-const AFTER_CAPTURE_DELAY_MS: u64 = 300;
-const CLICK_QUEUE_CAPACITY: usize = 256;
+pub(crate) const AFTER_CAPTURE_DELAY_MS: u64 = 300;
+pub(crate) const CLICK_QUEUE_CAPACITY: usize = 256;
 const DEFAULT_TITLE: &str = "Ventana seleccionada";
 const INITIAL_CAPTURE_NOTICE: &str =
     "La captura inicial no está disponible para esta ventana; la sesión continuará sin ella.";
+
+/// Atómicas compartidas entre la sesión y el hook de ratón.
+///
+/// Permite reutilizar exactamente el mismo filtro de origen en la sesión
+/// manual y en la captura retroactiva sin compartir el resto de su estado.
+#[derive(Clone)]
+pub(crate) struct MouseHookBinding {
+    pub(crate) state: Arc<AtomicU8>,
+    pub(crate) epoch: Arc<AtomicU64>,
+    pub(crate) target_hwnd: Arc<AtomicUsize>,
+    pub(crate) target_pid: Arc<AtomicU32>,
+    pub(crate) hook_thread_id: Arc<AtomicU32>,
+    pub(crate) base: Instant,
+    pub(crate) latest_click_seq: Arc<AtomicU64>,
+    pub(crate) next_click_seq: Arc<AtomicU64>,
+}
+
+impl MouseHookBinding {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        state: Arc<AtomicU8>,
+        epoch: Arc<AtomicU64>,
+        target_hwnd: Arc<AtomicUsize>,
+        target_pid: Arc<AtomicU32>,
+        hook_thread_id: Arc<AtomicU32>,
+        base: Instant,
+        latest_click_seq: Arc<AtomicU64>,
+        next_click_seq: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            state,
+            epoch,
+            target_hwnd,
+            target_pid,
+            hook_thread_id,
+            base,
+            latest_click_seq,
+            next_click_seq,
+        }
+    }
+}
+
+pub(crate) fn spawn_replay_mouse_hook(
+    binding: MouseHookBinding,
+    sender: SyncSender<AcceptedClick>,
+) -> Result<JoinHandle<()>, String> {
+    platform::spawn_mouse_hook(binding, sender)
+}
+
+pub(crate) fn stop_replay_mouse_hook(thread_id: &AtomicU32) {
+    platform::stop_hook_thread(thread_id);
+}
+
+pub(crate) fn parse_target_hwnd(handle: &str) -> Result<usize, String> {
+    platform::parse_hwnd(handle)
+}
 
 /// Solicitud explícita para iniciar una sesión manual.
 #[derive(Debug, Clone, Deserialize)]
@@ -172,10 +234,10 @@ impl InteractionStateView {
 }
 
 pub(crate) struct SharedSession {
-    pub(crate) state: AtomicU8,
-    pub(crate) epoch: AtomicU64,
-    pub(crate) target_hwnd: AtomicUsize,
-    pub(crate) target_pid: AtomicU32,
+    pub(crate) state: Arc<AtomicU8>,
+    pub(crate) epoch: Arc<AtomicU64>,
+    pub(crate) target_hwnd: Arc<AtomicUsize>,
+    pub(crate) target_pid: Arc<AtomicU32>,
     pub(crate) base: Instant,
     final_elapsed_ms: AtomicU64,
     clicks: AtomicU32,
@@ -184,9 +246,9 @@ pub(crate) struct SharedSession {
     uia_captured: AtomicU32,
     uia_degraded: AtomicU32,
     initial_capture_available: AtomicBool,
-    pub(crate) hook_thread_id: AtomicU32,
-    pub(crate) latest_click_seq: AtomicU64,
-    pub(crate) next_click_seq: AtomicU64,
+    pub(crate) hook_thread_id: Arc<AtomicU32>,
+    pub(crate) latest_click_seq: Arc<AtomicU64>,
+    pub(crate) next_click_seq: Arc<AtomicU64>,
     stop_reason: Mutex<Option<StopReason>>,
     notice: Mutex<Option<String>>,
     finished: Mutex<Option<FinishedSession>>,
@@ -202,10 +264,10 @@ impl SharedSession {
         notice: Option<String>,
     ) -> Self {
         Self {
-            state: AtomicU8::new(STATE_ACTIVE),
-            epoch: AtomicU64::new(1),
-            target_hwnd: AtomicUsize::new(hwnd),
-            target_pid: AtomicU32::new(process_id),
+            state: Arc::new(AtomicU8::new(STATE_ACTIVE)),
+            epoch: Arc::new(AtomicU64::new(1)),
+            target_hwnd: Arc::new(AtomicUsize::new(hwnd)),
+            target_pid: Arc::new(AtomicU32::new(process_id)),
             base,
             final_elapsed_ms: AtomicU64::new(0),
             clicks: AtomicU32::new(0),
@@ -214,13 +276,26 @@ impl SharedSession {
             uia_captured: AtomicU32::new(0),
             uia_degraded: AtomicU32::new(0),
             initial_capture_available: AtomicBool::new(initial_capture_available),
-            hook_thread_id: AtomicU32::new(0),
-            latest_click_seq: AtomicU64::new(0),
-            next_click_seq: AtomicU64::new(1),
+            hook_thread_id: Arc::new(AtomicU32::new(0)),
+            latest_click_seq: Arc::new(AtomicU64::new(0)),
+            next_click_seq: Arc::new(AtomicU64::new(1)),
             stop_reason: Mutex::new(None),
             notice: Mutex::new(notice),
             finished: Mutex::new(None),
         }
+    }
+
+    fn hook_binding(&self) -> MouseHookBinding {
+        MouseHookBinding::new(
+            self.state.clone(),
+            self.epoch.clone(),
+            self.target_hwnd.clone(),
+            self.target_pid.clone(),
+            self.hook_thread_id.clone(),
+            self.base,
+            self.latest_click_seq.clone(),
+            self.next_click_seq.clone(),
+        )
     }
 
     fn elapsed_ms(&self) -> u64 {
@@ -283,6 +358,19 @@ pub(crate) fn last_exported_bundle() -> Option<PathBuf> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
+}
+
+/// Registra el último bundle exportado para habilitar su revisión posterior
+/// sin aceptar rutas desde el frontend.
+pub(crate) fn remember_exported_bundle(path: PathBuf) {
+    if let Ok(mut last) = LAST_EXPORTED_BUNDLE.get_or_init(|| Mutex::new(None)).lock() {
+        *last = Some(path);
+    }
+}
+
+/// Indica si la sesión manual está activa, en pausa o pendiente de exportar.
+pub(crate) fn is_occupied() -> bool {
+    get_state().phase != "idle"
 }
 
 fn begin_stopping(shared: &SharedSession) {
@@ -410,7 +498,11 @@ fn submit_uia_request(
     }
 }
 
-fn request_from_click(click: &AcceptedClick, hwnd: usize, process_id: u32) -> UiaRequest {
+pub(crate) fn request_from_click(
+    click: &AcceptedClick,
+    hwnd: usize,
+    process_id: u32,
+) -> UiaRequest {
     let point_x = i64::from(click.geometry.left) + i64::from(click.x);
     let point_y = i64::from(click.geometry.top) + i64::from(click.y);
     UiaRequest {
@@ -443,7 +535,9 @@ fn run_worker(
         target_liveness: platform::target_liveness,
         capture_after_target: platform::capture_after_target,
         indicator_set: platform::indicator_set,
-        stop_hook_thread: |shared: &SharedSession| platform::stop_hook_thread(shared),
+        stop_hook_thread: |shared: &SharedSession| {
+            platform::stop_hook_thread(&shared.hook_thread_id)
+        },
     };
     run_worker_with(recorder, shared, control_rx, click_rx, uia, platform);
 }
@@ -771,7 +865,7 @@ fn state_view(current: &CurrentSession) -> InteractionStateView {
 fn reap_if_stopped(current: &mut CurrentSession) {
     if current.shared.state.load(Ordering::Acquire) == STATE_STOPPED {
         if let Some(threads) = current.threads.take() {
-            platform::stop_hook_thread(&current.shared);
+            platform::stop_hook_thread(&current.shared.hook_thread_id);
             let _ = threads.hook.join();
             let _ = threads.worker.join();
             platform::indicator_set(IndicatorState::Hidden);
@@ -782,13 +876,13 @@ fn reap_if_stopped(current: &mut CurrentSession) {
 fn join_stopping(current: &mut CurrentSession) {
     if let Some(threads) = current.threads.take() {
         let _ = threads.worker.join();
-        platform::stop_hook_thread(&current.shared);
+        platform::stop_hook_thread(&current.shared.hook_thread_id);
         let _ = threads.hook.join();
         platform::indicator_set(IndicatorState::Hidden);
     }
 }
 
-fn prepare_metadata(
+pub(crate) fn prepare_metadata(
     title_source: &str,
     process_name: Option<&str>,
     os_version_source: &str,
@@ -846,6 +940,15 @@ fn frame_from_captured(captured: &capture::CapturedWindow) -> Result<FrameImage,
 pub(crate) fn start_session(
     request: StartInteractionRequest,
 ) -> Result<InteractionStateView, String> {
+    // La exclusión con la captura retroactiva se decide bajo el mismo cerrojo
+    // que usa el arranque retroactivo, antes de tocar el destino o el hook.
+    let _session_gate = crate::replay::session_arbiter();
+    if crate::replay::is_occupied() {
+        return Err(
+            "Hay una captura retroactiva en curso o pendiente de guardar. Descártala antes de iniciar una sesión manual."
+                .to_owned(),
+        );
+    }
     let mut guard = manager();
     let manager = &mut *guard;
 
@@ -963,7 +1066,7 @@ pub(crate) fn start_session(
             "No se pudo iniciar el hilo de la sesión manual. Vuelve a intentarlo.".to_owned()
         })?;
 
-    let hook = match platform::spawn_mouse_hook(shared.clone(), click_tx) {
+    let hook = match platform::spawn_mouse_hook(shared.hook_binding(), click_tx) {
         Ok(hook) => hook,
         Err(message) => {
             begin_stopping(&shared);
@@ -1100,7 +1203,7 @@ pub(crate) fn stop_session() -> Result<InteractionStateView, String> {
     });
     if let Some(threads) = current.threads.take() {
         let _ = threads.worker.join();
-        platform::stop_hook_thread(&current.shared);
+        platform::stop_hook_thread(&current.shared.hook_thread_id);
         let _ = threads.hook.join();
     }
     platform::indicator_set(IndicatorState::Hidden);
@@ -1142,9 +1245,7 @@ pub(crate) fn export_session() -> Result<InteractionStateView, String> {
         logic::export_bundle(&destination, finished)?
     };
     let exported_path = PathBuf::from(&result.bundle_directory);
-    if let Ok(mut last) = LAST_EXPORTED_BUNDLE.get_or_init(|| Mutex::new(None)).lock() {
-        *last = Some(exported_path);
-    }
+    remember_exported_bundle(exported_path);
     current.exported = Some(result);
     Ok(state_view(current))
 }

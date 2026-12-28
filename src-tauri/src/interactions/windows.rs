@@ -4,9 +4,9 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -42,7 +42,7 @@ use trace_evidence::interaction::{ClickHit, PointerButton};
 use trace_evidence::MAX_IMAGE_DIMENSION;
 
 use super::logic::{encode_frame, AcceptedClick, AfterAttempt, ScreenRect};
-use super::{SharedSession, STATE_ACTIVE};
+use super::{MouseHookBinding, STATE_ACTIVE};
 use crate::capture;
 
 const INDICATOR_WIDTH: i32 = 232;
@@ -211,11 +211,11 @@ pub(super) fn visible_rect_for_hwnd(hwnd: HWND) -> Option<ScreenRect> {
 /// Comprueba foco, HWND/PID y ventana bajo el puntero; devuelve coordenadas
 /// relativas al rectángulo visible del objetivo.
 fn filter_pointer(
-    shared: &SharedSession,
+    binding: &MouseHookBinding,
     point: POINT,
 ) -> Option<(ScreenRect, u32, u32, ClickHit)> {
-    let target = shared.target_hwnd.load(Ordering::Acquire);
-    let process_id = shared.target_pid.load(Ordering::Acquire);
+    let target = binding.target_hwnd.load(Ordering::Acquire);
+    let process_id = binding.target_pid.load(Ordering::Acquire);
     if target == 0 || process_id == 0 {
         return None;
     }
@@ -279,7 +279,7 @@ struct PendingDown {
 }
 
 struct HookContext {
-    shared: Arc<SharedSession>,
+    binding: MouseHookBinding,
     sender: SyncSender<AcceptedClick>,
     pending_down: Option<PendingDown>,
 }
@@ -316,8 +316,8 @@ fn handle_mouse_button(message: u32, point: POINT) {
     let Some(context) = guard.as_mut() else {
         return;
     };
-    let shared = context.shared.clone();
-    if shared.state.load(Ordering::Acquire) != STATE_ACTIVE {
+    let binding = context.binding.clone();
+    if binding.state.load(Ordering::Acquire) != STATE_ACTIVE {
         context.pending_down = None;
         return;
     }
@@ -328,11 +328,11 @@ fn handle_mouse_button(message: u32, point: POINT) {
             } else {
                 PointerButton::Right
             };
-            let Some((geometry, x, y, hit)) = filter_pointer(&shared, point) else {
+            let Some((geometry, x, y, hit)) = filter_pointer(&binding, point) else {
                 context.pending_down = None;
                 return;
             };
-            let at_ms = elapsed_ms(&shared);
+            let at_ms = elapsed_ms(&binding);
             context.pending_down = Some(PendingDown {
                 button,
                 down_point: point,
@@ -342,7 +342,7 @@ fn handle_mouse_button(message: u32, point: POINT) {
                 width: geometry.width,
                 height: geometry.height,
                 hit,
-                epoch: shared.epoch.load(Ordering::Acquire),
+                epoch: binding.epoch.load(Ordering::Acquire),
                 at_ms,
             });
         }
@@ -356,8 +356,8 @@ fn handle_mouse_button(message: u32, point: POINT) {
                 return;
             };
             if pending.button != button
-                || pending.epoch != shared.epoch.load(Ordering::Acquire)
-                || shared.state.load(Ordering::Acquire) != STATE_ACTIVE
+                || pending.epoch != binding.epoch.load(Ordering::Acquire)
+                || binding.state.load(Ordering::Acquire) != STATE_ACTIVE
             {
                 return;
             }
@@ -366,10 +366,10 @@ fn handle_mouse_button(message: u32, point: POINT) {
             {
                 return;
             }
-            let Some((_, _, _, _)) = filter_pointer(&shared, point) else {
+            let Some((_, _, _, _)) = filter_pointer(&binding, point) else {
                 return;
             };
-            let seq = shared.next_click_seq.fetch_add(1, Ordering::AcqRel);
+            let seq = binding.next_click_seq.fetch_add(1, Ordering::AcqRel);
             let click = AcceptedClick {
                 at_ms: pending.at_ms,
                 epoch: pending.epoch,
@@ -383,24 +383,24 @@ fn handle_mouse_button(message: u32, point: POINT) {
                 geometry: pending.geometry,
             };
             if context.sender.try_send(click).is_ok() {
-                shared.latest_click_seq.fetch_max(seq, Ordering::AcqRel);
+                binding.latest_click_seq.fetch_max(seq, Ordering::AcqRel);
             }
         }
         _ => {}
     }
 }
 
-fn elapsed_ms(shared: &SharedSession) -> u64 {
-    shared.base.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+fn elapsed_ms(binding: &MouseHookBinding) -> u64 {
+    binding.base.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
 
 /// Instala el hook de ratón en un hilo con bucle de mensajes propio.
 pub(crate) fn spawn_mouse_hook(
-    shared: Arc<SharedSession>,
+    binding: MouseHookBinding,
     sender: SyncSender<AcceptedClick>,
 ) -> Result<JoinHandle<()>, String> {
     let (result_tx, result_rx) = mpsc::channel::<Result<(), String>>();
-    let thread_shared = shared.clone();
+    let thread_binding = binding.clone();
     let join = thread::Builder::new()
         .name("trace-mouse-hook".to_owned())
         .spawn(move || {
@@ -411,7 +411,7 @@ pub(crate) fn spawn_mouse_hook(
                 let mut message = MSG::default();
                 let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
                 *hook_context() = Some(HookContext {
-                    shared: thread_shared.clone(),
+                    binding: thread_binding.clone(),
                     sender,
                     pending_down: None,
                 });
@@ -424,7 +424,7 @@ pub(crate) fn spawn_mouse_hook(
                 );
                 match hook {
                     Ok(hook) => {
-                        thread_shared
+                        thread_binding
                             .hook_thread_id
                             .store(thread_id, Ordering::Release);
                         let _ = result_tx.send(Ok(()));
@@ -437,7 +437,7 @@ pub(crate) fn spawn_mouse_hook(
                         let _ = UnhookWindowsHookEx(hook);
                     }
                     Err(_) => {
-                        thread_shared.hook_thread_id.store(0, Ordering::Release);
+                        thread_binding.hook_thread_id.store(0, Ordering::Release);
                         let _ = result_tx.send(Err(
                             "No se pudo iniciar la observación de clics del ratón. Vuelve a intentarlo."
                                 .to_owned(),
@@ -445,7 +445,7 @@ pub(crate) fn spawn_mouse_hook(
                     }
                 }
                 *hook_context() = None;
-                thread_shared.hook_thread_id.store(0, Ordering::Release);
+                thread_binding.hook_thread_id.store(0, Ordering::Release);
             }
         })
         .map_err(|_| {
@@ -459,7 +459,7 @@ pub(crate) fn spawn_mouse_hook(
             Err(message)
         }
         Err(_) => {
-            stop_hook_thread(&shared);
+            stop_hook_thread(&binding.hook_thread_id);
             Err(
                 "No se pudo iniciar la observación de clics del ratón a tiempo. Vuelve a intentarlo."
                     .to_owned(),
@@ -469,8 +469,8 @@ pub(crate) fn spawn_mouse_hook(
 }
 
 /// Pide al hilo del hook que termine su bucle y se desinstale.
-pub(crate) fn stop_hook_thread(shared: &SharedSession) {
-    let thread_id = shared.hook_thread_id.swap(0, Ordering::AcqRel);
+pub(crate) fn stop_hook_thread(thread_id: &AtomicU32) {
+    let thread_id = thread_id.swap(0, Ordering::AcqRel);
     if thread_id != 0 {
         // SAFETY: `thread_id` pertenece al hilo del hook, que ya creó su cola.
         unsafe {
@@ -548,6 +548,40 @@ pub(crate) enum IndicatorState {
     Hidden = 0,
     Recording = 1,
     Paused = 2,
+    ReplayRecording = 3,
+    ReplayPaused = 4,
+}
+
+fn indicator_is_paused(state: u8) -> bool {
+    matches!(
+        state,
+        value if value == IndicatorState::Paused as u8
+            || value == IndicatorState::ReplayPaused as u8
+    )
+}
+
+fn indicator_window_title(state: u8) -> PCWSTR {
+    if state == IndicatorState::ReplayRecording as u8 {
+        w!("TRACE - Retroactivo grabando")
+    } else if state == IndicatorState::ReplayPaused as u8 {
+        w!("TRACE - Retroactivo en pausa")
+    } else if state == IndicatorState::Paused as u8 {
+        w!("TRACE - Sesion en pausa")
+    } else {
+        w!("TRACE - Grabando")
+    }
+}
+
+fn indicator_label(state: u8) -> &'static str {
+    if state == IndicatorState::ReplayRecording as u8 {
+        "TRACE · Retroactivo grabando"
+    } else if state == IndicatorState::ReplayPaused as u8 {
+        "TRACE · Retroactivo en pausa"
+    } else if state == IndicatorState::Paused as u8 {
+        "TRACE · Sesión en pausa"
+    } else {
+        "TRACE · Grabando"
+    }
 }
 
 static INDICATOR_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -635,14 +669,7 @@ fn run_indicator_thread() {
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 236, LWA_ALPHA);
         INDICATOR_HWND.store(hwnd.0 as usize, Ordering::Release);
         let desired = INDICATOR_DESIRED.load(Ordering::Acquire);
-        let _ = SetWindowTextW(
-            hwnd,
-            if desired == IndicatorState::Paused as u8 {
-                w!("TRACE - Sesion en pausa")
-            } else {
-                w!("TRACE - Grabando")
-            },
-        );
+        let _ = SetWindowTextW(hwnd, indicator_window_title(desired));
         if desired != IndicatorState::Hidden as u8 {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(
@@ -691,8 +718,8 @@ unsafe extern "system" fn indicator_wndproc(
                 let _ = FillRect(hdc, &client, background);
                 let _ = DeleteObject(HGDIOBJ(background.0));
 
-                let paused =
-                    INDICATOR_DESIRED.load(Ordering::Acquire) == IndicatorState::Paused as u8;
+                let desired = INDICATOR_DESIRED.load(Ordering::Acquire);
+                let paused = indicator_is_paused(desired);
                 let dot = CreateSolidBrush(COLORREF(if paused { 0x00FFC857 } else { 0x00FF6B5E }));
                 let previous_brush = SelectObject(hdc, HGDIOBJ(dot.0));
                 let _ = Ellipse(hdc, 14, 11, 30, 27);
@@ -703,11 +730,7 @@ unsafe extern "system" fn indicator_wndproc(
                 let previous_font = SelectObject(hdc, font);
                 let _ = SetBkMode(hdc, TRANSPARENT);
                 let _ = SetTextColor(hdc, COLORREF(0x00FFFFFF));
-                let label = if paused {
-                    "TRACE · Sesión en pausa"
-                } else {
-                    "TRACE · Grabando"
-                };
+                let label = indicator_label(desired);
                 let mut text: Vec<u16> = label.encode_utf16().collect();
                 let mut text_rect = RECT {
                     left: 40,
@@ -733,14 +756,7 @@ unsafe extern "system" fn indicator_wndproc(
                 if state == IndicatorState::Hidden as u8 {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 } else {
-                    let _ = SetWindowTextW(
-                        hwnd,
-                        if state == IndicatorState::Paused as u8 {
-                            w!("TRACE - Sesion en pausa")
-                        } else {
-                            w!("TRACE - Grabando")
-                        },
-                    );
+                    let _ = SetWindowTextW(hwnd, indicator_window_title(state));
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                     let _ = SetWindowPos(
                         hwnd,
