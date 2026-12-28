@@ -19,17 +19,21 @@ export type {
 export {
   AGENT_INSTRUCTIONS_FILE,
   BUG_REPORT_FILE,
+  FILTERED_LOGS_FILE,
   INCIDENT_ERROR_CODES,
   INCIDENT_ERROR_MESSAGES,
   INCIDENT_PACKAGE_PREFIX,
   INCIDENT_ZIP_SUFFIX,
+  LOG_REFERENCES_FILE,
   MANIFEST_FILE,
   MANIFEST_SCHEMA,
   MANIFEST_VERSION,
   MAX_DECODED_PNG_BYTES,
+  MAX_LOG_ENTRY_ID_CHARS,
   MAX_REVIEW_JSON_BYTES,
   MAX_REVIEW_MARKERS,
   MAX_SCREENSHOT_BYTES,
+  MAX_SELECTED_LOG_ENTRIES,
   MAX_SELECTED_SCREENSHOTS,
   MAX_SESSION_JSON_BYTES,
   MAX_TOTAL_SCREENSHOT_BYTES,
@@ -53,6 +57,7 @@ export type {
   IncidentExportRequest,
   IncidentExportResult,
   IncidentExportResultExpectation,
+  IncidentExportedLogEntry,
   IncidentExportedScreenshot,
 } from "./contract";
 
@@ -60,6 +65,9 @@ export {
   INCIDENT_FIXED_DOCUMENTS,
   incidentSessionIdentity,
   normalizeIncidentReview,
+  normalizeIncidentSavedLogs,
+  orderedSelectedLogEntries,
+  orderedSelectedLogEntryIds,
   orderedSelectedScreenshotIds,
   summarizeIncidentReview,
 } from "./model";
@@ -67,4 +75,5 @@ export type {
   IncidentDocumentInfo,
   IncidentReviewSummary,
   NormalizedIncidentReview,
+  NormalizedIncidentSavedLogs,
 } from "./model";

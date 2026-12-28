@@ -10,7 +10,10 @@ import {
   reviewDraftSignature,
 } from "../review/reviewDraft";
 import {
+  FILTERED_LOGS_FILE,
   INCIDENT_PACKAGE_PREFIX,
+  LOG_REFERENCES_FILE,
+  MAX_SELECTED_LOG_ENTRIES,
   MAX_SELECTED_SCREENSHOTS,
   INCIDENT_ZIP_SUFFIX,
   describeIncidentExportError,
@@ -23,10 +26,13 @@ import {
 import { IconAlert, IconCheck, IconFolder, IconPackage, IconShield } from "./icons";
 import { IncidentThumbnail } from "./IncidentThumbnail";
 import type { IncidentExportProps, IncidentExportSubmission } from "./integration";
+import { LOG_LEVEL_LABELS, formatUtcOffset } from "../logs/format";
 import {
   INCIDENT_FIXED_DOCUMENTS,
   incidentSessionIdentity,
   normalizeIncidentReview,
+  normalizeIncidentSavedLogs,
+  orderedSelectedLogEntries,
   orderedSelectedScreenshotIds,
   summarizeIncidentReview,
 } from "./model";
@@ -95,6 +101,7 @@ function IncidentExportWorkspace({
   session,
   review = null,
   hasPendingReviewChanges = false,
+  savedLogs = null,
   loadScreenshotThumbnail,
   onChooseDestination,
   onExportIncident,
@@ -103,6 +110,7 @@ function IncidentExportWorkspace({
 }: IncidentExportProps & { session: ReviewableSession }) {
   const headingId = useId();
   const shotsTitleId = useId();
+  const logsTitleId = useId();
   const summaryTitleId = useId();
   const warningTitleId = useId();
   const exportTitleId = useId();
@@ -110,9 +118,15 @@ function IncidentExportWorkspace({
   const exportHelpId = useId();
   const pendingReviewId = useId();
   const reviewErrorId = useId();
+  const savedLogsErrorId = useId();
+  const staleLogSelectionId = useId();
   const baseId = useId();
 
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectedLogState, setSelectedLogState] = useState<{
+    contextKey: string;
+    ids: string[];
+  }>({ contextKey: "", ids: [] });
   const [destination, setDestination] = useState<IncidentDestinationSelection | null>(null);
   const [destinationError, setDestinationError] = useState<string | null>(null);
   const [choosingDestination, setChoosingDestination] = useState(false);
@@ -137,6 +151,34 @@ function IncidentExportWorkspace({
     [reviewState.review],
   );
 
+  const savedLogsState = useMemo(
+    () => normalizeIncidentSavedLogs(savedLogs, session),
+    [savedLogs, session],
+  );
+  const savedLogEntries = savedLogsState.entries;
+  const savedLogsError = savedLogsState.error;
+  const logContextKey = `${sessionKey}\u0000${savedLogsState.signature}`;
+  const sameLogContext = selectedLogState.contextKey === logContextKey;
+  const rawSelectedLogIds = selectedLogState.ids;
+  const selectedLogEntriesOrdered = useMemo(
+    () =>
+      sameLogContext
+        ? orderedSelectedLogEntries(savedLogEntries, rawSelectedLogIds)
+        : [],
+    [sameLogContext, savedLogEntries, rawSelectedLogIds],
+  );
+  const selectedLogIdsOrdered = useMemo(
+    () => selectedLogEntriesOrdered.map((entry) => entry.entry_id),
+    [selectedLogEntriesOrdered],
+  );
+  const selectedLogSet = useMemo(
+    () => new Set(selectedLogIdsOrdered),
+    [selectedLogIdsOrdered],
+  );
+  const staleLogSelection =
+    rawSelectedLogIds.length > 0 &&
+    (!sameLogContext || selectedLogEntriesOrdered.length !== rawSelectedLogIds.length);
+
   const selectedOrdered = useMemo(
     () => orderedSelectedScreenshotIds(session.screenshots, selectedIds),
     [session.screenshots, selectedIds],
@@ -146,6 +188,10 @@ function IncidentExportWorkspace({
   const contextKey = [
     sessionKey,
     selectedOrdered.join("\u001f"),
+    selectedLogIdsOrdered.join("\u001f"),
+    savedLogsState.signature,
+    staleLogSelection ? "stale-logs" : "logs-ok",
+    savedLogsError ?? "",
     destination?.destinationId ?? "",
     reviewSignature,
     hasPendingReviewChanges ? "pending" : "saved",
@@ -179,32 +225,55 @@ function IncidentExportWorkspace({
     !choosingDestination &&
     destination !== null &&
     !isPending &&
-    reviewError === null;
+    reviewError === null &&
+    savedLogsError === null &&
+    !staleLogSelection;
 
   let exportHelpMessage: string;
   if (isPending) {
     exportHelpMessage =
-      "Exportación bloqueada: guarda primero la revisión para no exportar notas pendientes.";
+      "Exportación bloqueada: guarda primero la revisión para no exportar notas o selecciones pendientes.";
   } else if (reviewError) {
     exportHelpMessage =
       "Exportación bloqueada: la revisión no corresponde a la sesión actual.";
+  } else if (savedLogsError) {
+    exportHelpMessage = `Exportación bloqueada: ${savedLogsError}`;
+  } else if (staleLogSelection) {
+    exportHelpMessage =
+      "Exportación bloqueada: la selección de logs está obsoleta porque cambiaron la sesión o logs.json. Vuelve a seleccionar entradas o quita la selección.";
   } else if (choosingDestination) {
     exportHelpMessage = "Esperando a que el anfitrión devuelva el destino elegido…";
   } else if (!destination) {
     exportHelpMessage = "Elige un destino con el selector nativo para poder exportar.";
   } else if (exporting) {
     exportHelpMessage = "Creando el paquete portable y su ZIP en el destino elegido…";
+  } else if (selectedOrdered.length === 0 && selectedLogIdsOrdered.length === 0) {
+    exportHelpMessage = "Se exportará el paquete sin PNG ni logs (selección vacía).";
   } else if (selectedOrdered.length === 0) {
-    exportHelpMessage = "Se exportará el paquete sin PNG (selección vacía).";
+    exportHelpMessage = `Se exportarán ${selectedLogIdsOrdered.length} ${
+      selectedLogIdsOrdered.length === 1
+        ? "entrada de log seleccionada"
+        : "entradas de log seleccionadas"
+    } sin PNG.`;
+  } else if (selectedLogIdsOrdered.length === 0) {
+    exportHelpMessage = `Se incluirán ${selectedOrdered.length} ${
+      selectedOrdered.length === 1 ? "captura seleccionada" : "capturas seleccionadas"
+    } en el paquete, sin logs.`;
   } else {
     exportHelpMessage = `Se incluirán ${selectedOrdered.length} ${
       selectedOrdered.length === 1 ? "captura seleccionada" : "capturas seleccionadas"
+    } y ${selectedLogIdsOrdered.length} ${
+      selectedLogIdsOrdered.length === 1
+        ? "entrada de log seleccionada"
+        : "entradas de log seleccionadas"
     } en el paquete.`;
   }
   const exportDescribedBy = [
     exportHelpId,
     isPending ? pendingReviewId : null,
     reviewError ? reviewErrorId : null,
+    savedLogsError ? savedLogsErrorId : null,
+    staleLogSelection ? staleLogSelectionId : null,
   ]
     .filter((value): value is string => value !== null)
     .join(" ");
@@ -252,6 +321,42 @@ function IncidentExportWorkspace({
     setSelectedIds([]);
   };
 
+  const handleToggleLogEntry = (entryId: string, checked: boolean) => {
+    if (exporting || savedLogsError !== null) return;
+    if (!savedLogEntries.some((entry) => entry.entry_id === entryId)) return;
+    setSelectedLogState((previous) => {
+      const base = previous.contextKey === logContextKey ? previous.ids : [];
+      const next = new Set(base);
+      if (checked) {
+        if (next.size >= MAX_SELECTED_LOG_ENTRIES && !next.has(entryId)) {
+          return previous.contextKey === logContextKey
+            ? previous
+            : { contextKey: logContextKey, ids: [] };
+        }
+        next.add(entryId);
+      } else {
+        next.delete(entryId);
+      }
+      return {
+        contextKey: logContextKey,
+        ids: orderedSelectedLogEntries(savedLogEntries, next).map((entry) => entry.entry_id),
+      };
+    });
+  };
+
+  const handleSelectAllLogs = () => {
+    if (exporting || savedLogsError !== null) return;
+    setSelectedLogState({
+      contextKey: logContextKey,
+      ids: savedLogEntries.slice(0, MAX_SELECTED_LOG_ENTRIES).map((entry) => entry.entry_id),
+    });
+  };
+
+  const handleClearLogSelection = () => {
+    if (exporting) return;
+    setSelectedLogState({ contextKey: logContextKey, ids: [] });
+  };
+
   async function handleChooseDestination() {
     if (choosingDestination || exporting) return;
     const token = ++destinationTokenRef.current;
@@ -284,11 +389,24 @@ function IncidentExportWorkspace({
   }
 
   async function handleExport() {
-    if (exporting || choosingDestination || isPending || reviewError || !destination) return;
+    if (
+      exporting ||
+      choosingDestination ||
+      isPending ||
+      reviewError ||
+      savedLogsError ||
+      staleLogSelection ||
+      !destination
+    ) {
+      return;
+    }
     const submission: IncidentExportSubmission = {
       sessionId: session.session_id,
       destinationId: destination.destinationId,
-      request: { selected_screenshots: [...selectedOrdered] },
+      request: {
+        selected_screenshots: [...selectedOrdered],
+        selected_log_entries: [...selectedLogIdsOrdered],
+      },
       review: reviewState.review ? copyReviewDraft(reviewState.review) : null,
     };
     const requestContext = contextKey;
@@ -310,6 +428,7 @@ function IncidentExportWorkspace({
         result = validateIncidentExportResult(raw, {
           session,
           selectedScreenshotIds: selectedOrdered,
+          selectedLogEntries: selectedLogEntriesOrdered,
         });
       } catch {
         setOutcome({
@@ -368,8 +487,9 @@ function IncidentExportWorkspace({
             </p>
             <p className="trace-incident-export__lead">
               Prepara un paquete local portable y su ZIP a partir de la sesión revisada.
-              Elige explícitamente las capturas y el destino; la exportación se delega al
-              anfitrión mediante callback tipado.
+              Elige explícitamente las capturas, las entradas guardadas de logs si las
+              necesitas y el destino; la exportación se delega al anfitrión mediante
+              callback tipado.
             </p>
           </div>
           <div className="trace-incident-export__chip-row">
@@ -525,6 +645,198 @@ function IncidentExportWorkspace({
 
       <section
         className="trace-incident-export__card"
+        aria-labelledby={logsTitleId}
+        data-incident-logs-section="true"
+      >
+        <div className="trace-incident-export__card-head">
+          <div>
+            <h3 id={logsTitleId} className="trace-incident-export__card-title">
+              Logs guardados · selección opcional
+            </h3>
+            <p className="trace-incident-export__card-lead">
+              Ninguna entrada de log se incluye por defecto. Solo se muestran las entradas
+              ya saneadas y guardadas en logs.json para esta sesión; si marcas alguna, se
+              exportarán únicamente las elegidas en filtered-logs.json y LOG_REFERENCES.md.
+            </p>
+          </div>
+          <div className="trace-incident-export__selection-bar">
+            <strong
+              className="trace-incident-export__selection-count"
+              role="status"
+              aria-live="polite"
+              data-log-selection-count={selectedLogIdsOrdered.length}
+            >
+              {selectedLogIdsOrdered.length === 0
+                ? "Ninguna entrada de log seleccionada"
+                : `${selectedLogIdsOrdered.length} ${
+                    selectedLogIdsOrdered.length === 1
+                      ? "entrada de log seleccionada"
+                      : "entradas de log seleccionadas"
+                  } de ${savedLogEntries.length}`}
+            </strong>
+            {savedLogEntries.length > 0 || staleLogSelection ? (
+              <div className="trace-incident-export__selection-actions">
+                <button
+                  type="button"
+                  className="trace-incident-export__btn trace-incident-export__btn--outline trace-incident-export__btn--compact"
+                  onClick={handleSelectAllLogs}
+                  disabled={
+                    exporting ||
+                    savedLogsError !== null ||
+                    staleLogSelection ||
+                    savedLogEntries.length === 0 ||
+                    selectedLogIdsOrdered.length === savedLogEntries.length
+                  }
+                >
+                  Seleccionar todas
+                </button>
+                <button
+                  type="button"
+                  className="trace-incident-export__btn trace-incident-export__btn--outline trace-incident-export__btn--compact"
+                  onClick={handleClearLogSelection}
+                  disabled={
+                    exporting ||
+                    (selectedLogIdsOrdered.length === 0 && !staleLogSelection)
+                  }
+                >
+                  Quitar selección
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </div>
+
+        {savedLogsError ? (
+          <p
+            id={savedLogsErrorId}
+            className="trace-incident-export__alert trace-incident-export__alert--inline"
+            role="alert"
+            data-saved-logs-error="true"
+          >
+            <IconAlert size={14} />
+            <span>{savedLogsError}</span>
+          </p>
+        ) : null}
+
+        {staleLogSelection ? (
+          <div
+            id={staleLogSelectionId}
+            className="trace-incident-export__notice trace-incident-export__notice--warning"
+            role="alert"
+            data-log-selection-stale="true"
+          >
+            <IconAlert size={15} />
+            <span>
+              La selección de logs quedó obsoleta porque cambiaron la sesión o logs.json.
+              Quita la selección obsoleta o vuelve a elegir entradas guardadas actuales
+              antes de exportar.
+            </span>
+          </div>
+        ) : null}
+
+        {savedLogsError ? null : savedLogEntries.length === 0 ? (
+          <p className="trace-incident-export__empty">
+            No hay entradas guardadas en logs.json para esta sesión. Puedes exportar el
+            incidente sin logs; logs.json no se copia ni se envía al paquete.
+          </p>
+        ) : (
+          <ul
+            className="trace-incident-export__logs"
+            aria-label="Entradas guardadas de logs.json"
+          >
+            {savedLogEntries.map((entry, index) => {
+              const inputId = `${baseId}-log-${index}`;
+              const selected = !staleLogSelection && selectedLogSet.has(entry.entry_id);
+              return (
+                <li
+                  key={entry.entry_id}
+                  className={`trace-incident-export__log${
+                    selected ? " trace-incident-export__log--selected" : ""
+                  }`}
+                  data-log-entry-id={entry.entry_id}
+                >
+                  <label className="trace-incident-export__log-check" htmlFor={inputId}>
+                    <input
+                      id={inputId}
+                      type="checkbox"
+                      checked={selected}
+                      disabled={exporting || staleLogSelection}
+                      aria-label={`Incluir entrada de log ${entry.entry_id}`}
+                      onChange={(event) =>
+                        handleToggleLogEntry(entry.entry_id, event.target.checked)
+                      }
+                    />
+                    <span className="trace-incident-export__log-check-text">
+                      Incluir entrada{" "}
+                      <code className="trace-incident-export__mono">{entry.entry_id}</code>
+                    </span>
+                  </label>
+                  <div className="trace-incident-export__log-body">
+                    <div className="trace-incident-export__log-head">
+                      <span
+                        className={`trace-incident-export__log-level trace-incident-export__log-level--${entry.level}`}
+                      >
+                        {LOG_LEVEL_LABELS[entry.level]}
+                      </span>
+                      {entry.anonymized ? (
+                        <span className="trace-incident-export__log-badge">
+                          Anonimizada
+                        </span>
+                      ) : null}
+                      {entry.message_truncated ? (
+                        <span className="trace-incident-export__log-badge">
+                          Mensaje recortado
+                        </span>
+                      ) : null}
+                      {entry.correlated_evidence_truncated ? (
+                        <span className="trace-incident-export__log-badge">
+                          Evidencia truncada
+                        </span>
+                      ) : null}
+                    </div>
+                    <p className="trace-incident-export__log-message">{entry.message}</p>
+                    <dl className="trace-incident-export__log-meta">
+                      <div>
+                        <dt>Marca UTC</dt>
+                        <dd className="trace-incident-export__mono">
+                          {entry.timestamp_utc}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Offset</dt>
+                        <dd className="trace-incident-export__mono">
+                          {formatUtcOffset(entry.timestamp_offset_minutes)}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Nivel</dt>
+                        <dd>
+                          {LOG_LEVEL_LABELS[entry.level]} ({entry.original_level})
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Fuente</dt>
+                        <dd className="trace-incident-export__mono">{entry.source_id}</dd>
+                      </div>
+                      <div>
+                        <dt>at_ms</dt>
+                        <dd className="trace-incident-export__mono">{entry.at_ms} ms</dd>
+                      </div>
+                      <div>
+                        <dt>Correlaciones</dt>
+                        <dd>{entry.correlated_evidence.length}</dd>
+                      </div>
+                    </dl>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+
+      <section
+        className="trace-incident-export__card"
         aria-labelledby={summaryTitleId}
       >
         <div className="trace-incident-export__card-head">
@@ -533,8 +845,9 @@ function IncidentExportWorkspace({
               Resumen del paquete
             </h3>
             <p className="trace-incident-export__card-lead">
-              Contenido fijo y capturas explícitas que generará trace-incident. Los nombres
-              de salida se crean en el destino elegido sin sobrescribir.
+              Contenido fijo, capturas explícitas y logs guardados opcionales que generará
+              trace-incident. Los nombres de salida se crean en el destino elegido sin
+              sobrescribir.
             </p>
           </div>
         </div>
@@ -598,9 +911,48 @@ function IncidentExportWorkspace({
                 </ul>
               )}
               <p className="trace-incident-export__field-help">
-                Solo se leen y copian los PNG marcados. No se leen ni copian logs ni
-                capturas no seleccionadas.
+                Solo se leen y copian los PNG marcados. Ninguna captura no seleccionada se
+                incluye en el paquete.
               </p>
+            </div>
+
+            <div className="trace-incident-export__summary-block">
+              <h4 className="trace-incident-export__subtitle">
+                Logs seleccionados ({selectedLogIdsOrdered.length})
+              </h4>
+              {selectedLogIdsOrdered.length === 0 ? (
+                <p className="trace-incident-export__muted">
+                  Ninguno. Sin entradas de log seleccionadas, el paquete no incluye{" "}
+                  <code className="trace-incident-export__mono">{FILTERED_LOGS_FILE}</code>{" "}
+                  ni{" "}
+                  <code className="trace-incident-export__mono">{LOG_REFERENCES_FILE}</code>{" "}
+                  y no se lee logs.json.
+                </p>
+              ) : (
+                <>
+                  <ul className="trace-incident-export__selected-list">
+                    {selectedLogEntriesOrdered.map((entry) => (
+                      <li key={entry.entry_id}>
+                        <code className="trace-incident-export__mono">{entry.entry_id}</code>
+                        <span aria-hidden="true"> · </span>
+                        <code className="trace-incident-export__mono">
+                          {entry.timestamp_utc}
+                        </code>
+                        <span className="trace-incident-export__muted">
+                          {` · ${LOG_LEVEL_LABELS[entry.level]} · ${entry.source_id}`}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="trace-incident-export__field-help">
+                    Solo estas entradas guardadas se re-sanean y exportan en{" "}
+                    <code className="trace-incident-export__mono">{FILTERED_LOGS_FILE}</code>{" "}
+                    y{" "}
+                    <code className="trace-incident-export__mono">{LOG_REFERENCES_FILE}</code>
+                    ; no se copia logs.json ni rutas de archivos fuente.
+                  </p>
+                </>
+              )}
             </div>
 
             <div className="trace-incident-export__summary-block">
@@ -652,12 +1004,17 @@ function IncidentExportWorkspace({
         </div>
 
         <p className="trace-incident-export__package-note">
-          El paquete no incluye logs y tampoco declara compatibilidad con JUMP:{" "}
+          El paquete no incluye logs por defecto; si seleccionas entradas guardadas añade
+          solo{" "}
+          <code className="trace-incident-export__mono">{FILTERED_LOGS_FILE}</code> y{" "}
+          <code className="trace-incident-export__mono">{LOG_REFERENCES_FILE}</code>, sin
+          copiar logs.json ni rutas. Tampoco declara compatibilidad con JUMP:{" "}
           <code className="trace-incident-export__mono">steps.json</code> usa el esquema
           declarativo propio{" "}
           <code className="trace-incident-export__mono">trace-incident-steps</code> v1.
-          Límites duros: {MAX_SELECTED_SCREENSHOTS} PNG, 32 MiB por PNG y 128 MiB en total;
-          nunca se sobrescribe una salida existente.
+          Límites duros: {MAX_SELECTED_SCREENSHOTS} PNG, 32 MiB por PNG, 128 MiB en total y{" "}
+          {MAX_SELECTED_LOG_ENTRIES} entradas de log guardadas; nunca se sobrescribe una
+          salida existente.
         </p>
       </section>
 
@@ -690,6 +1047,12 @@ function IncidentExportWorkspace({
             <strong>Texto libre:</strong> el paquete incluye texto de la sesión y de la
             revisión (títulos, etiquetas, leyendas, esperado, observado y notas de bug). La
             redacción automática es heurística y no sustituye una revisión previa.
+          </li>
+          <li>
+            <strong>Logs guardados:</strong> solo se exportan las entradas marcadas de
+            logs.json, re-saneadas por trace-logs, en filtered-logs.json y
+            LOG_REFERENCES.md. La correlación temporal es una referencia y no atribuye
+            causalidad; la anonimización por patrones es heurística.
           </li>
           <li>
             <strong>Integridad, no autenticación:</strong> el manifiesto y el ZIP detectan
@@ -872,6 +1235,18 @@ function IncidentExportWorkspace({
                         }`}
                   </dd>
                 </div>
+                <div>
+                  <dt>Logs incluidos</dt>
+                  <dd>
+                    {outcome.result.selected_log_entries.length === 0
+                      ? "Ninguno (paquete sin logs)"
+                      : `${outcome.result.selected_log_entries.length} ${
+                          outcome.result.selected_log_entries.length === 1
+                            ? "entrada de log incluida"
+                            : "entradas de log incluidas"
+                        }`}
+                  </dd>
+                </div>
               </dl>
               {outcome.result.selected_screenshots.length > 0 ? (
                 <ul className="trace-incident-export__result-shots">
@@ -891,6 +1266,26 @@ function IncidentExportWorkspace({
                   ))}
                 </ul>
               ) : null}
+              {outcome.result.selected_log_entries.length > 0 ? (
+                <ul className="trace-incident-export__result-logs">
+                  {outcome.result.selected_log_entries.map((entry) => (
+                    <li key={entry.entry_id}>
+                      <code className="trace-incident-export__mono">{entry.entry_id}</code>
+                      <span aria-hidden="true"> · </span>
+                      <code className="trace-incident-export__mono">
+                        {entry.timestamp_utc}
+                      </code>
+                      <span className="trace-incident-export__muted">
+                        {` · ${LOG_LEVEL_LABELS[entry.level]} · ${entry.source_id} · ${entry.correlated_evidence_count} ${
+                          entry.correlated_evidence_count === 1
+                            ? "correlación"
+                            : "correlaciones"
+                        }`}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
             </div>
           </div>
         ) : null}
@@ -901,8 +1296,9 @@ function IncidentExportWorkspace({
 
 /**
  * Componente reutilizable para exportar un incidente desde la revisión TRACE.
- * Valida la sesión, delega miniaturas por ID, destino nativo y exportación en
- * callbacks del anfitrión, y muestra resumen, advertencias y estados.
+ * Valida la sesión, delega miniaturas por ID, selección opcional de entradas
+ * guardadas y saneadas de logs.json, destino nativo y exportación en callbacks
+ * del anfitrión, y muestra resumen, advertencias y estados.
  */
 export function IncidentExport(props: IncidentExportProps) {
   const heading = props.heading ?? DEFAULT_HEADING;

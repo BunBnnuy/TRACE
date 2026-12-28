@@ -5,6 +5,7 @@ import {
   type ScreenshotImageLoader,
   type SessionReviewDraft,
 } from "../features/review";
+import type { SavedApplicationLogs } from "../features/logs";
 import type { OpenedReviewBundle } from "../lib/review";
 import { IconAlert, IconCheck, IconFolder, IconRefresh, IconShield } from "./Icons";
 import { IncidentExportSection } from "./IncidentExportSection";
@@ -35,11 +36,13 @@ export function ReviewPage({
 }: ReviewPageProps) {
   const [sessionDirty, setSessionDirty] = useState(false);
   const [logsDirty, setLogsDirty] = useState(false);
+  const [savedLogs, setSavedLogs] = useState<SavedApplicationLogs | null>(null);
   const combinedDirty = sessionDirty || logsDirty;
 
   useEffect(() => {
     setSessionDirty(false);
     setLogsDirty(false);
+    setSavedLogs(null);
   }, [bundle?.token]);
 
   useEffect(() => {
@@ -137,12 +140,14 @@ export function ReviewPage({
             token={bundle.token}
             sessionId={bundle.sessionId}
             onDirtyChange={setLogsDirty}
+            onSavedEntriesChange={setSavedLogs}
           />
           <IncidentExportSection
             key={`incident-${bundle.token}`}
             token={bundle.token}
             session={bundle.session}
             savedReview={savedReview}
+            savedLogs={savedLogs}
             hasPendingReviewChanges={hasPendingReviewChanges || combinedDirty}
           />
         </>

@@ -9,6 +9,7 @@ import type {
 } from "../../src/features/review";
 import type {
   IncidentExportResult,
+  IncidentExportedLogEntry,
   IncidentExportedScreenshot,
 } from "../../src/features/incident-export";
 
@@ -212,7 +213,10 @@ function exportedScreenshot(
 export function makeIncidentExportResult(
   session: ReviewableSession,
   selectedScreenshotIds: readonly string[],
-  options: { zipSha256?: string } = {},
+  options: {
+    zipSha256?: string;
+    selectedLogEntries?: readonly IncidentExportedLogEntry[];
+  } = {},
 ): IncidentExportResult {
   const selected = new Set(selectedScreenshotIds);
   const packageDirName = `trace-incident-${session.session_id}`;
@@ -227,5 +231,6 @@ export function makeIncidentExportResult(
     selected_screenshots: session.screenshots
       .filter((screenshot) => selected.has(screenshot.id))
       .map(exportedScreenshot),
+    selected_log_entries: [...(options.selectedLogEntries ?? [])],
   };
 }

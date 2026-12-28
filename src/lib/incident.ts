@@ -60,6 +60,7 @@ function copySubmissionForBackend(submission: IncidentExportSubmission) {
     destinationId: submission.destinationId,
     request: {
       selected_screenshots: [...submission.request.selected_screenshots],
+      selected_log_entries: [...submission.request.selected_log_entries],
     },
     review,
   };

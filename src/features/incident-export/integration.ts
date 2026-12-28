@@ -14,14 +14,19 @@
  *    catálogo.
  * 4. En `onChooseDestination`, abrir el selector nativo en el backend y
  *    devolver `{ destinationId, displayName }` sin rutas.
- * 5. En `onExportIncident`, invocar el comando del backend con la sesión y el
- *    destino opacos, `request.selected_screenshots` y la revisión normalizada;
- *    devolver el `IncidentExport` real o lanzar un error con `code`.
+ * 5. Pasar en `savedLogs` únicamente las entradas guardadas y ya saneadas que
+ *    devuelve el backend desde `logs.json` para la sesión abierta; el
+ *    componente no selecciona ninguna por defecto y ofrece selección por ID.
+ * 6. En `onExportIncident`, invocar el comando del backend con la sesión y el
+ *    destino opacos, `request.selected_screenshots`,
+ *    `request.selected_log_entries` y la revisión normalizada; devolver el
+ *    `IncidentExport` real o lanzar un error con `code`.
  */
 
 import type { ReviewableSession } from "../review/contract";
 import type { ScreenshotImageLoader } from "../review/integration";
 import type { SessionReviewDraft } from "../review/reviewDraft";
+import type { SavedApplicationLogs } from "../logs/integration";
 import type {
   IncidentDestinationSelection,
   IncidentExportRequest,
@@ -73,10 +78,16 @@ export interface IncidentExportProps {
    */
   review?: SessionReviewDraft | null;
   /**
-   * `true` cuando hay notas o cambios de revisión sin guardar. Bloquea la
-   * exportación para no generar un paquete con anotaciones desactualizadas.
+   * `true` cuando hay notas o cambios de revisión o de logs sin guardar.
+   * Bloquea la exportación para no generar un paquete con datos desactualizados.
    */
   hasPendingReviewChanges?: boolean;
+  /**
+   * Entradas guardadas en `logs.json` ya saneadas por el backend para la
+   * sesión actual. `null`/`undefined` o una lista vacía indica que no hay
+   * entradas guardadas y la exportación sin logs sigue disponible.
+   */
+  savedLogs?: SavedApplicationLogs | null;
   /**
    * Callback seguro de miniaturas por ID de captura validado. Si se omite,
    * las capturas muestran el marcador «Sin vista previa».

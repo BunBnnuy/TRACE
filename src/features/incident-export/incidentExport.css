@@ -463,6 +463,158 @@
   border-radius: var(--ti-radius-md);
 }
 
+/* Selección de logs guardados ---------------------------------------------- */
+
+.trace-incident-export__logs {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.trace-incident-export__log {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 10px 12px;
+  background: var(--ti-surface);
+  border: 1px solid var(--ti-line);
+  border-radius: var(--ti-radius-md);
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.trace-incident-export__log--selected {
+  background: var(--ti-brand-soft);
+  border-color: var(--ti-brand-line);
+}
+
+.trace-incident-export__log-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
+  color: var(--ti-ink-soft);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.trace-incident-export__log-check input {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin: 2px 0 0;
+  accent-color: var(--ti-brand);
+  cursor: pointer;
+}
+
+.trace-incident-export__log-check input:disabled {
+  cursor: not-allowed;
+}
+
+.trace-incident-export__log-check-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.trace-incident-export__log-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding-left: 22px;
+}
+
+.trace-incident-export__log-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.trace-incident-export__log-level,
+.trace-incident-export__log-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 1.45;
+  border: 1px solid var(--ti-line);
+  border-radius: 999px;
+}
+
+.trace-incident-export__log-level--debug {
+  color: var(--ti-muted);
+  background: var(--ti-surface-soft);
+}
+
+.trace-incident-export__log-level--info {
+  color: var(--ti-brand-strong);
+  background: var(--ti-brand-soft);
+  border-color: var(--ti-brand-line);
+}
+
+.trace-incident-export__log-level--warning {
+  color: var(--ti-warning);
+  background: var(--ti-warning-bg);
+  border-color: var(--ti-warning-line);
+}
+
+.trace-incident-export__log-level--error {
+  color: var(--ti-danger);
+  background: var(--ti-danger-bg);
+  border-color: var(--ti-danger-line);
+}
+
+.trace-incident-export__log-badge {
+  color: var(--ti-muted);
+  background: var(--ti-surface-soft);
+  font-weight: 600;
+}
+
+.trace-incident-export__log-message {
+  color: var(--ti-ink);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.trace-incident-export__log-meta {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 4px 10px;
+  color: var(--ti-muted);
+  font-size: 10.5px;
+}
+
+.trace-incident-export__log-meta > div {
+  min-width: 0;
+}
+
+.trace-incident-export__log-meta dt {
+  font-weight: 600;
+}
+
+.trace-incident-export__log-meta dd {
+  color: var(--ti-ink-soft);
+  overflow-wrap: anywhere;
+}
+
+.trace-incident-export__result-logs {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 8px;
+  color: var(--ti-ink-soft);
+  font-size: 11px;
+}
+
+.trace-incident-export__result-logs li {
+  overflow-wrap: anywhere;
+}
+
 /* Resumen del paquete ------------------------------------------------------ */
 
 .trace-incident-export__output-grid {

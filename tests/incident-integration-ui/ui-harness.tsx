@@ -6,6 +6,7 @@ import type {
   LogPreviewQuery,
   SavedApplicationLogs,
 } from "../../src/features/logs";
+import type { IncidentExportedLogEntry } from "../../src/features/incident-export";
 import { createExactPreview } from "../log-preview/fixtures";
 import {
   createExportResult,
@@ -248,6 +249,24 @@ function savedLogsFromPreview(
   };
 }
 
+function exportedLogEntriesFor(
+  selectedIds: readonly string[],
+  saved: SavedApplicationLogs | null,
+): IncidentExportedLogEntry[] {
+  if (!saved) return [];
+  const chosen = new Set(selectedIds);
+  return saved.entries
+    .filter((entry) => chosen.has(entry.entry_id))
+    .map((entry) => ({
+      entry_id: entry.entry_id,
+      at_ms: entry.at_ms,
+      timestamp_utc: entry.timestamp_utc,
+      level: entry.level,
+      source_id: entry.source_id,
+      correlated_evidence_count: entry.correlated_evidence.length,
+    }));
+}
+
 async function chooseDestination(): Promise<void> {
   const status = incidentRoot().querySelector<HTMLElement>(
     ".trace-incident-export__destination-status",
@@ -294,7 +313,7 @@ async function testV03ExportFlow(rootElement: HTMLElement): Promise<void> {
     }),
     exportIncident: async (args: any) => {
       exportCalls.push(args);
-      return createExportResult(bundle.session, args.submission.request.selected_screenshots);
+      return createExportResult(bundle.session, args.submission.request.selected_screenshots, []);
     },
   });
   const root = await mountApp(rootElement);
@@ -376,12 +395,17 @@ async function testV03ExportFlow(rootElement: HTMLElement): Promise<void> {
     assert(args.submission.destinationId === "destino-opaco-v03", "destinationId opaco");
     assert(args.submission.review === null, "sin revisión guardada se envía null");
     assert(
-      JSON.stringify(Object.keys(args.submission.request)) === '["selected_screenshots"]',
-      "request solo contiene selected_screenshots",
+      JSON.stringify(Object.keys(args.submission.request)) ===
+        '["selected_screenshots","selected_log_entries"]',
+      "request contiene capturas y selección opcional de logs",
     );
     assert(
       JSON.stringify(args.submission.request.selected_screenshots) === '["captura-02"]',
       "selección explícita exacta por ID",
+    );
+    assert(
+      JSON.stringify(args.submission.request.selected_log_entries) === "[]",
+      "sin selección de logs por defecto",
     );
     assert(!JSON.stringify(args).includes("C:\\\\"), "sin rutas en la petición");
 
@@ -420,7 +444,7 @@ async function testV02PendingReviewProtection(rootElement: HTMLElement): Promise
     }),
     exportIncident: async (args: any) => {
       exportCalls.push(args);
-      return createExportResult(bundle.session, args.submission.request.selected_screenshots);
+      return createExportResult(bundle.session, args.submission.request.selected_screenshots, []);
     },
   });
   const root = await mountApp(rootElement);
@@ -509,6 +533,10 @@ async function testV02PendingReviewProtection(rootElement: HTMLElement): Promise
     assert(
       JSON.stringify(args.submission.request.selected_screenshots) === "[]",
       "selección vacía explícita válida",
+    );
+    assert(
+      JSON.stringify(args.submission.request.selected_log_entries) === "[]",
+      "sin selección de logs explícita",
     );
     assert(
       JSON.stringify(args.submission.review) ===
@@ -651,7 +679,7 @@ async function testSafeErrorsAndInvalidDestination(rootElement: HTMLElement): Pr
     );
 
     w.__TRACE_MOCK__.exportIncident = async (args: any) =>
-      createExportResult(bundle.session, args.submission.request.selected_screenshots);
+      createExportResult(bundle.session, args.submission.request.selected_screenshots, []);
     exportButton().click();
     await waitFor(
       () => incidentRoot().querySelector('[data-export-status="success"]'),
@@ -672,8 +700,12 @@ async function testSafeErrorsAndInvalidDestination(rootElement: HTMLElement): Pr
       );
       assert(
         JSON.stringify(Object.keys(call.args.submission.request)) ===
-          '["selected_screenshots"]',
+          '["selected_screenshots","selected_log_entries"]',
         "request acotado en cada intento",
+      );
+      assert(
+        JSON.stringify(call.args.submission.request.selected_log_entries) === "[]",
+        "sin logs en intentos sin selección",
       );
       assert(
         call.args.submission.destinationId === "destino-opaco-seguro",
@@ -700,7 +732,11 @@ async function testCombinedPanelsPendingAndUnblock(rootElement: HTMLElement): Pr
       displayName: "Salida combinada",
     }),
     exportIncident: async (args: any) =>
-      createExportResult(bundle.session, args.submission.request.selected_screenshots),
+      createExportResult(
+        bundle.session,
+        args.submission.request.selected_screenshots,
+        exportedLogEntriesFor(args.submission.request.selected_log_entries, savedLogs),
+      ),
     openSavedLogs: () => savedLogs,
     chooseLogSources: () => ({ selectionId: "selection-combinada-1", count: 1 }),
     previewLogs: (args: any) => {
@@ -912,20 +948,21 @@ async function testCombinedPanelsPendingAndUnblock(rootElement: HTMLElement): Pr
       "submission de exportación acotado",
     );
     assert(
-      JSON.stringify(Object.keys(submission.request)) === '["selected_screenshots"]',
-      "request solo contiene capturas seleccionadas",
+      JSON.stringify(Object.keys(submission.request)) ===
+        '["selected_screenshots","selected_log_entries"]',
+      "request contiene capturas y selección opcional de logs",
     );
     assert(
       JSON.stringify(submission.request.selected_screenshots) === "[]",
       "exportación sin capturas por defecto",
     );
     assert(
-      submission.review.expected === "Nota guardada combinada",
-      "revisión guardada viaja al exportar",
+      JSON.stringify(submission.request.selected_log_entries) === "[]",
+      "exportación sin entradas de log seleccionadas por defecto",
     );
     assert(
-      !JSON.stringify(submission).includes("log"),
-      "la exportación no incluye la selección de logs",
+      submission.review.expected === "Nota guardada combinada",
+      "revisión guardada viaja al exportar",
     );
     assert(
       !JSON.stringify(exportCalls[0].args).includes("C:\\\\"),
@@ -1057,6 +1094,414 @@ async function testCombinedSessionChangeAndDiscard(rootElement: HTMLElement): Pr
   }
 }
 
+function incidentLogSection(): HTMLElement {
+  const section = incidentRoot().querySelector<HTMLElement>(
+    '[data-incident-logs-section="true"]',
+  );
+  assert(section, "sección de logs guardados en exportación");
+  return section;
+}
+
+function savedLogCheckbox(entryId: string): HTMLInputElement {
+  const checkbox = incidentLogSection().querySelector<HTMLInputElement>(
+    `li[data-log-entry-id="${entryId}"] input[type="checkbox"]`,
+  );
+  assert(checkbox, `casilla de log guardado ${entryId}`);
+  return checkbox;
+}
+
+function savedLogsForSession(sessionId: string, prefix: string): SavedApplicationLogs {
+  const preview = previewForQuery(
+    createExactPreview(),
+    { sessionId, selectionId: "selection-fixture", minimumLevel: "info" },
+    prefix,
+  );
+  return savedLogsFromPreview(preview, preview.entries);
+}
+
+async function testSavedLogsNoSelectionAndPartialSelection(
+  rootElement: HTMLElement,
+): Promise<void> {
+  const bundle = createV02BundlePayload();
+  const savedLogs = savedLogsForSession(V02_SESSION_ID, "entry");
+  const exportCalls: any[] = [];
+  w.__TRACE_CALLS__ = [];
+  w.__TRACE_MOCK__ = baseConfig({
+    chooseBundle: bundle,
+    loadScreenshot: async () => ({ dataUrl: PNG_DATA_URL }),
+    openSavedLogs: () => savedLogs,
+    chooseIncidentDestination: () => ({
+      destinationId: "destino-logs-parcial",
+      displayName: "Salida logs parcial",
+    }),
+    exportIncident: async (args: any) => {
+      exportCalls.push(args);
+      return createExportResult(
+        bundle.session,
+        args.submission.request.selected_screenshots,
+        exportedLogEntriesFor(args.submission.request.selected_log_entries, savedLogs),
+      );
+    },
+  });
+  const root = await mountApp(rootElement);
+  try {
+    await openReviewPackage();
+    await waitFor(
+      () =>
+        incidentLogSection().querySelectorAll("li[data-log-entry-id]").length === 2,
+      "entradas guardadas visibles en exportación",
+    );
+    const logSection = incidentLogSection();
+    const boxes = Array.from(
+      logSection.querySelectorAll<HTMLInputElement>(
+        'li[data-log-entry-id] input[type="checkbox"]',
+      ),
+    );
+    assert(boxes.length === 2, "dos entradas guardadas listadas");
+    assert(
+      boxes.every((checkbox) => !checkbox.checked),
+      "ninguna entrada de log seleccionada por defecto",
+    );
+    assert(
+      scopeText(logSection).includes("Ninguna entrada de log seleccionada"),
+      "contador de logs vacío por defecto",
+    );
+    assert(
+      scopeText(logSection).includes("Aviso sintético password=[REDACTADO]"),
+      "solo se muestra el mensaje guardado y saneado",
+    );
+    assert(
+      scopeText(logSection).includes("filtered-logs.json") &&
+        scopeText(logSection).includes("LOG_REFERENCES.md"),
+      "se anuncian los artefactos de logs solo al seleccionar",
+    );
+
+    await chooseDestination();
+    await waitFor(
+      () => !exportButton().disabled,
+      "exportación sin logs habilitada con destino",
+    );
+    exportButton().click();
+    await waitFor(
+      () => incidentRoot().querySelector('[data-export-status="success"]'),
+      "exportación sin logs por defecto",
+    );
+    assert(exportCalls.length === 1, "una exportación sin logs por defecto");
+    const firstSubmission = exportCalls[0].submission;
+    assert(
+      JSON.stringify(firstSubmission.request) ===
+        JSON.stringify({ selected_screenshots: [], selected_log_entries: [] }),
+      "sin selección se conserva la exportación sin logs",
+    );
+    let successText = scopeText(
+      incidentRoot().querySelector('[data-export-status="success"]'),
+    );
+    assert(
+      successText.includes("Ninguno (paquete sin logs)"),
+      "el éxito indica paquete sin logs",
+    );
+
+    savedLogCheckbox("entry-2").click();
+    await waitFor(
+      () =>
+        scopeText(incidentLogSection()).includes(
+          "1 entrada de log seleccionada de 2",
+        ),
+      "selección parcial de una de dos entradas",
+    );
+    await waitFor(
+      () => !incidentRoot().querySelector('[data-export-status="success"]'),
+      "el éxito se limpia al seleccionar una entrada de log",
+    );
+    exportButton().click();
+    await waitFor(
+      () => incidentRoot().querySelector('[data-export-status="success"]'),
+      "exportación parcial de logs exitosa",
+    );
+    const totalAfterPartial = exportCalls.length as number;
+    assert(totalAfterPartial === 2, "segunda exportación con logs");
+    const secondArgs = exportCalls[1];
+    const secondSubmission = secondArgs.submission;
+    assert(secondSubmission.sessionId === V02_SESSION_ID, "sesión opaca en envío");
+    assert(
+      JSON.stringify(secondSubmission.request) ===
+        JSON.stringify({
+          selected_screenshots: [],
+          selected_log_entries: ["entry-2"],
+        }),
+      "solo se envía la entrada elegida por ID",
+    );
+    assert(
+      !JSON.stringify(secondSubmission).includes("Aviso sintético") &&
+        !JSON.stringify(secondSubmission).includes("password="),
+      "la petición no transporte mensajes de logs",
+    );
+    assert(
+      !JSON.stringify(secondArgs).includes("C:\\\\") &&
+        !JSON.stringify(secondArgs).includes("logs.json"),
+      "sin rutas ni logs.json en la petición",
+    );
+    successText = scopeText(
+      incidentRoot().querySelector('[data-export-status="success"]'),
+    );
+    assert(
+      successText.includes("1 entrada de log incluida"),
+      "el éxito indica una entrada de log incluida",
+    );
+    const resultLogs = scopeText(
+      incidentRoot().querySelector(".trace-incident-export__result-logs"),
+    );
+    assert(resultLogs.includes("entry-2"), "resultado muestra la entrada elegida");
+    assert(!resultLogs.includes("entry-1"), "resultado omite la entrada no elegida");
+  } finally {
+    await unmount(root, rootElement);
+  }
+}
+
+async function testSavedLogsReplacementInvalidatesSelection(
+  rootElement: HTMLElement,
+): Promise<void> {
+  const bundle = createV02BundlePayload();
+  const originalConfirm = window.confirm;
+  window.confirm = () => true;
+  let savedLogs: SavedApplicationLogs | null = savedLogsForSession(
+    V02_SESSION_ID,
+    "viejo",
+  );
+  let previewCounter = 0;
+  const storedPreviews = new Map<string, LogPreview>();
+  const exportCalls: any[] = [];
+  w.__TRACE_CALLS__ = [];
+  w.__TRACE_MOCK__ = baseConfig({
+    chooseBundle: bundle,
+    loadScreenshot: async () => ({ dataUrl: PNG_DATA_URL }),
+    openSavedLogs: () => savedLogs,
+    chooseIncidentDestination: () => ({
+      destinationId: "destino-logs-reemplazo",
+      displayName: "Salida reemplazo",
+    }),
+    chooseLogSources: () => ({ selectionId: "selection-reemplazo-1", count: 1 }),
+    previewLogs: (args: any) => {
+      previewCounter += 1;
+      const previewId = `preview-reemplazo-${previewCounter}`;
+      const preview = previewForQuery(createExactPreview(), args.request, "nuevo");
+      storedPreviews.set(previewId, preview);
+      return { previewId, preview };
+    },
+    saveLogs: (args: any) => {
+      const preview = storedPreviews.get(args.request.previewId);
+      assert(preview, "vista previa vigente para reemplazar logs");
+      const chosen = new Set<string>(args.request.entryIds);
+      savedLogs = savedLogsFromPreview(
+        preview,
+        preview.entries.filter((entry) => chosen.has(entry.entry_id)),
+      );
+      return savedLogs;
+    },
+    exportIncident: async (args: any) => {
+      exportCalls.push(args);
+      return createExportResult(
+        bundle.session,
+        args.submission.request.selected_screenshots,
+        exportedLogEntriesFor(args.submission.request.selected_log_entries, savedLogs),
+      );
+    },
+  });
+  const root = await mountApp(rootElement);
+  try {
+    await openReviewPackage();
+    await waitFor(
+      () =>
+        incidentLogSection().querySelector(
+          'li[data-log-entry-id="viejo-1"] input[type="checkbox"]',
+        ),
+      "entrada guardada inicial visible",
+    );
+    await chooseDestination();
+    savedLogCheckbox("viejo-1").click();
+    await waitFor(
+      () =>
+        scopeText(incidentLogSection()).includes(
+          "1 entrada de log seleccionada de 2",
+        ),
+      "selección inicial de log guardado",
+    );
+    assert(!exportButton().disabled, "exportación habilitada con selección inicial");
+
+    await clickButton("Elegir archivos de log", logRoot());
+    await waitFor(
+      () => logText().includes("1 archivo seleccionado"),
+      "fuente de reemplazo elegida",
+    );
+    await clickButton("Generar vista previa", logRoot());
+    await waitFor(
+      () => logText().includes("Mostrando 2 de 2 entradas"),
+      "vista previa de reemplazo",
+    );
+    logEntryCheckbox("nuevo-1").click();
+    await waitFor(
+      () =>
+        exportButton().disabled &&
+        incidentRoot().querySelector(".trace-incident-export__notice--warning"),
+      "selección de logs pendiente bloquea exportación",
+    );
+    await clickButton("Guardar selección (1)", logRoot());
+    await waitFor(
+      () =>
+        incidentLogSection().querySelector('[data-log-selection-stale="true"]'),
+      "reemplazo de logs.json invalida la selección anterior",
+    );
+    await waitFor(
+      () => !document.querySelector(".app-nav__dirty"),
+      "estado global limpio tras guardar reemplazo",
+    );
+    assert(
+      scopeText(incidentLogSection()).includes("obsoleta"),
+      "aviso explícito de selección obsoleta",
+    );
+    assert(
+      !incidentLogSection().querySelector('li[data-log-entry-id="viejo-1"]'),
+      "entrada anterior ya no se muestra",
+    );
+    const replacementCheckbox = savedLogCheckbox("nuevo-1");
+    assert(!replacementCheckbox.checked, "nueva entrada no queda preseleccionada");
+    assert(replacementCheckbox.disabled, "casilla bloqueada mientras la selección es obsoleta");
+    assert(exportButton().disabled, "exportación bloqueada ante selección obsoleta");
+    exportButton().click();
+    await tick(40);
+    assert(exportCalls.length === 0, "no se exporta con selección obsoleta");
+
+    await clickButton("Quitar selección", incidentLogSection());
+    await waitFor(
+      () => !incidentLogSection().querySelector('[data-log-selection-stale="true"]'),
+      "selección obsoleta descartada",
+    );
+    await waitFor(
+      () => !exportButton().disabled,
+      "exportación rehabilitada tras descartar selección obsoleta",
+    );
+    savedLogCheckbox("nuevo-1").click();
+    await waitFor(
+      () =>
+        scopeText(incidentLogSection()).includes(
+          "1 entrada de log seleccionada de 1",
+        ),
+      "nueva entrada guardada seleccionada",
+    );
+    exportButton().click();
+    await waitFor(
+      () => incidentRoot().querySelector('[data-export-status="success"]'),
+      "exportación con logs reemplazados exitosa",
+    );
+    const totalAfterReplacement = exportCalls.length as number;
+    assert(totalAfterReplacement === 1, "una exportación tras reemplazo");
+    const submission = exportCalls[0].submission;
+    assert(
+      JSON.stringify(submission.request.selected_log_entries) === '["nuevo-1"]',
+      "solo se exporta la entrada del reemplazo",
+    );
+    const successText = scopeText(
+      incidentRoot().querySelector('[data-export-status="success"]'),
+    );
+    assert(successText.includes("1 entrada de log incluida"), "una entrada incluida");
+    const resultLogs = scopeText(
+      incidentRoot().querySelector(".trace-incident-export__result-logs"),
+    );
+    assert(resultLogs.includes("nuevo-1"), "resultado con entrada nueva");
+    assert(!resultLogs.includes("viejo-1"), "resultado sin entrada obsoleta");
+  } finally {
+    window.confirm = originalConfirm;
+    await unmount(root, rootElement);
+  }
+}
+
+async function testSavedLogsBackendErrors(
+  rootElement: HTMLElement,
+): Promise<void> {
+  const bundle = createV02BundlePayload();
+  const savedLogs = savedLogsForSession(V02_SESSION_ID, "entry");
+  let exportMode: "error" | "ok" = "error";
+  const exportCalls: any[] = [];
+  w.__TRACE_CALLS__ = [];
+  w.__TRACE_MOCK__ = baseConfig({
+    chooseBundle: bundle,
+    loadScreenshot: async () => ({ dataUrl: PNG_DATA_URL }),
+    openSavedLogs: () => savedLogs,
+    chooseIncidentDestination: () => ({
+      destinationId: "destino-logs-err-backend",
+      displayName: "Salida error backend",
+    }),
+    exportIncident: async (args: any) => {
+      exportCalls.push(args);
+      if (exportMode === "error") {
+        throw {
+          code: "unknown_selected_log_entry",
+          message: "C:\\Users\\secreto\\logs.json",
+        };
+      }
+      return createExportResult(
+        bundle.session,
+        args.submission.request.selected_screenshots,
+        exportedLogEntriesFor(args.submission.request.selected_log_entries, savedLogs),
+      );
+    },
+  });
+  const root = await mountApp(rootElement);
+  try {
+    await openReviewPackage();
+    await waitFor(
+      () =>
+        incidentLogSection().querySelector(
+          'li[data-log-entry-id="entry-1"] input[type="checkbox"]',
+        ),
+      "entrada guardada válida visible",
+    );
+    await chooseDestination();
+    savedLogCheckbox("entry-1").click();
+    await waitFor(
+      () => scopeText(incidentLogSection()).includes("1 entrada de log seleccionada"),
+      "entrada guardada seleccionada antes del error",
+    );
+    exportButton().click();
+    await waitFor(
+      () => incidentRoot().querySelector('[data-export-status="error"]'),
+      "error de entrada desconocida en backend",
+    );
+    const codedError = incidentRoot().querySelector<HTMLElement>(
+      '[data-export-status="error"]',
+    );
+    assert(
+      codedError?.getAttribute("data-error-code") === "unknown_selected_log_entry",
+      "código estático de entrada de log desconocida",
+    );
+    assert(
+      scopeText(codedError).includes("ya no existe en logs.json"),
+      "copy seguro para entrada de log desconocida",
+    );
+    assert(
+      !scopeText(incidentRoot()).includes("secreto"),
+      "el error de backend no filtra rutas",
+    );
+    assert(!incidentRoot().querySelector('[data-export-status="success"]'), "sin éxito tras error");
+
+    exportMode = "ok";
+    exportButton().click();
+    await waitFor(
+      () => incidentRoot().querySelector('[data-export-status="success"]'),
+      "reintento exitoso tras error de logs",
+    );
+    const totalAfterRetry = exportCalls.length as number;
+    assert(totalAfterRetry === 2, "dos intentos de exportación con logs");
+    assert(
+      JSON.stringify(exportCalls[1].submission.request.selected_log_entries) ===
+        '["entry-1"]',
+      "reintento con la entrada elegida",
+    );
+  } finally {
+    await unmount(root, rootElement);
+  }
+}
+
 async function run(): Promise<void> {
   const rootElement = document.getElementById("root");
   assert(rootElement, "contenedor raíz de la prueba");
@@ -1071,6 +1516,18 @@ async function run(): Promise<void> {
     [
       "conjunto: cambio de sesión con logs pendientes, confirmación, descarte y reinicio",
       testCombinedSessionChangeAndDiscard,
+    ],
+    [
+      "logs guardados: sin selección y selección parcial por ID en el paquete",
+      testSavedLogsNoSelectionAndPartialSelection,
+    ],
+    [
+      "logs guardados: reemplazo invalida selección obsoleta y bloquea exportación",
+      testSavedLogsReplacementInvalidatesSelection,
+    ],
+    [
+      "logs guardados: error de backend se muestra con código estático y permite reintento",
+      testSavedLogsBackendErrors,
     ],
   ];
   for (const [name, test] of tests) {
