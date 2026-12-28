@@ -1,0 +1,21 @@
+[package]
+name = "trace-catalog"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "TRACE: catálogo SQLite local de proyectos QA y referencias verificadas a sesiones e incidentes exportados"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "=0.11.3"
+rusqlite = { version = "=0.37.0", features = ["bundled"] }
+trace-evidence = { path = "../trace-evidence" }
+trace-incident = { path = "../trace-incident" }
+trace-analysis = { path = "../trace-analysis" }
+
+[dev-dependencies]
+png = "=0.18.1"
+
+[lints.rust]
+unsafe_code = "forbid"
