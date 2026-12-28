@@ -16,7 +16,11 @@ ni exporta evidencia.
 - Nunca expone rutas, nombres de archivo, líneas crudas ni campos JSON
   desconocidos. Las fuentes se identifican como `source-01`, `source-02`, etc.
 - Calcula `at_ms` desde el inicio de la sesión y correlaciona por igualdad de
-  `at_ms` con eventos de `trace-evidence` resumidos por el llamador.
+  `at_ms` con eventos de `trace-evidence` resumidos por el llamador. La
+  correlación exacta es el comportamiento por defecto y no cambia.
+- Opcionalmente admite correlación por **proximidad temporal acotada** para
+  revisión, con delta firmado, prioridad exacta, empates y múltiples candidatos
+  explícitos; no atribuye causalidad.
 - La salida `LogPreview` es `serde` (`Serialize` + `Deserialize`) y determinista.
 
 ## Contenido
@@ -32,7 +36,7 @@ ni exporta evidencia.
 | `examples/synthetic_preview.rs` | Ejemplo sintético que imprime una vista previa |
 | `docs/CONTRACT-v0.1.md` | Contrato normativo de la vista previa v0.1 |
 | `docs/TAURI-INTEGRATION.md` | Interfaz propuesta para integrar en Tauri más adelante |
-| `tests/` | 40 pruebas automatizadas con datos exclusivamente sintéticos |
+| `tests/` | 47 pruebas automatizadas con datos exclusivamente sintéticos |
 
 ## Uso mínimo
 
@@ -131,7 +135,10 @@ Los alias que colapsan generan una incertidumbre `level_collapsed`. El nivel
 También son fijos: 64 fuentes seleccionadas como máximo absoluto, 10 000
 eventos de evidencia en la petición, 200 caracteres por etiqueta de evidencia
 y 512 detalles individuales de omisión (los conteos agregados siguen siendo
-exactos).
+exactos). Para la correlación opcional por proximidad, la ventana debe estar en
+`1..=2 000` ms (`DEFAULT_PROXIMITY_WINDOW_MS = 250`,
+`HARD_MAX_PROXIMITY_WINDOW_MS = 2 000`) y se conservan como máximo
+`MAX_PROXIMITY_CANDIDATES_PER_ENTRY = 8` candidatos por entrada.
 
 - La lectura física usa `File::take(cap)`, con `cap` limitado por el presupuesto
   restante; nunca se leen más de `max_total_bytes` entre todas las fuentes.
@@ -173,10 +180,52 @@ El llamador resume los eventos de `trace-evidence` en `EvidenceEvent`:
 - `label`: texto opcional; se anonimiza y acota a 200 caracteres. Si se recorta,
   `CorrelatedEvidenceEvent.label_truncated` es `true`.
 
-Cada entrada incluida se correlaciona con los eventos cuyo `at_ms` coincide
-exactamente; se conserva el orden de entrada de los eventos. Para construir la
-ventana desde una sesión de `trace-evidence`, usa `captured_at` como inicio y la
-duración conocida por el gestor de sesión:
+Por defecto, cada entrada incluida se correlaciona con los eventos cuyo `at_ms`
+coincide exactamente; se conserva el orden de entrada de los eventos y la
+serialización JSON no cambia respecto al contrato v0.1.
+
+### Proximidad temporal opcional (para revisión)
+
+La opción se activa explícitamente en la petición y está pensada para revisión,
+no para atribuir causalidad. Sin activarla, `proximity_window` es `None` y la
+salida conserva exactamente el contrato anterior.
+
+```rust
+use trace_logs::{ProximityWindow, LogPreviewRequest};
+
+let peticion = LogPreviewRequest::new("sesion-ejemplo", ventana, rutas)
+    .with_evidence_events(eventos)
+    .with_proximity_window(ProximityWindow::new(250)?);
+// También: .with_proximity_window_ms(250)? (valida 1..=2_000 ms).
+// Para volver al modo exacto: .without_proximity().
+```
+
+Con la opción activa:
+
+- **Coincidencia exacta prioritaria:** si hay eventos con `at_ms` idéntico al de
+  la entrada, solo se emiten esos (`match_kind = "exact"`, `delta_ms = 0`,
+  sin tope de proximidad y conservando el orden de entrada). Los eventos
+  cercanos no se mezclan con una coincidencia exacta.
+- **Proximidad acotada:** si no hay coincidencia exacta, se emiten hasta 8
+  candidatos dentro de la ventana inclusiva `|delta_ms| <= ventana`, ordenados
+  por `(abs(delta_ms), delta_ms, orden de entrada)`. Si hay más, se conservan
+  los más cercanos y `correlated_evidence_truncated = true`.
+- **Delta firmado log-evento:**
+  `delta_ms = at_ms_entrada - at_ms_evento`. Es positivo si el evento ocurrió
+  antes que la entrada (por ejemplo, clic en `1000` y excepción en `1180`:
+  `+180`), negativo si ocurrió después y `0` en coincidencia exacta.
+- **Empates explícitos:** si varios candidatos de proximidad comparten la
+  mínima distancia absoluta, todos se emiten y llevan `tie = true`. Varios
+  candidatos a distintas distancias también se emiten explícitamente en orden.
+- **Privacidad y determinismo:** las etiquetas se siguen anonimizando y acotando
+  antes de correlacionar; no se emiten textos crudos, rutas ni etiquetas de
+  eventos fuera de ventana. La política efectiva incluye
+  `proximity_window_ms` solo cuando la opción está activa.
+- **Semántica temporal:** la proximidad indica únicamente cercanía en tiempo;
+  no afirma que un evento haya causado una entrada de log ni viceversa.
+
+Para construir la ventana de sesión desde una sesión de `trace-evidence`, usa
+`captured_at` como inicio y la duración conocida por el gestor de sesión:
 
 ```rust
 let ventana = trace_logs::SessionWindow::from_start_and_duration(
@@ -221,6 +270,9 @@ al terminar. El directorio `target/` local del crate está ignorado en
   abreviaturas como `CET` ni nombres IANA.
 - La vista previa no exporta evidencia ni escribe archivos; la integración
   Tauri y la exportación posterior son trabajo futuro documentado.
+- La correlación por proximidad es una ayuda de revisión acotada (ventana
+  máxima de 2 s y 8 candidatos por entrada); no atribuye causalidad, no crea
+  coincidencias fuera de ventana y no sustituye la revisión humana.
 - `LogPreview` implementa `Deserialize` para roundtrip y caché, pero no valida
   que un JSON manipulado externamente contenga textos ya anonimizados; la UI no
   debe aceptar como aprobada una vista previa que no provenga del backend.

@@ -23,6 +23,11 @@
 //! - Cada entrada aceptada calcula `at_ms` respecto al inicio de la sesión y
 //!   se correlaciona por igualdad de `at_ms` con los eventos de
 //!   `trace-evidence` que el llamador resuma en [`EvidenceEvent`].
+//! - Opcionalmente puede activarse una ventana acotada de proximidad temporal
+//!   para revisión (`1..=2 000` ms, hasta 8 candidatos por entrada), con delta
+//!   firmado log-evento, prioridad de la coincidencia exacta, empates y
+//!   múltiples candidatos explícitos. La proximidad no atribuye causalidad; sin
+//!   activarla, la API y el contrato de salida previos no cambian.
 //! - Las omisiones y la incertidumbre se reportan de forma estructurada y
 //!   serializable con `serde`.
 //!
@@ -41,17 +46,20 @@ pub mod preview;
 pub mod sanitize;
 pub mod timestamp;
 
-pub use error::{LimitField, LimitRule, PreviewError, SessionWindowError, TimestampError};
+pub use error::{
+    LimitField, LimitRule, PreviewError, ProximityWindowError, SessionWindowError, TimestampError,
+};
 pub use model::{
-    AppliedLogPolicy, CorrelatedEvidenceEvent, EvidenceEvent, EvidenceEventKind, LogFilters,
-    LogLevel, LogLimits, LogPreview, LogPreviewEntry, LogPreviewRequest, LogsContractVersion,
-    OmissionCount, OmissionDetail, OmissionReason, OmissionReport, PreviewSession, PreviewSummary,
-    SourceFormat, SourceStatus, SourceSummary, Uncertainty, UncertaintyKind,
-    DEFAULT_MAX_BYTES_PER_FILE, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_LINE_BYTES,
-    DEFAULT_MAX_MESSAGE_CHARS, DEFAULT_MAX_SOURCES, DEFAULT_MAX_TOTAL_BYTES,
-    HARD_MAX_BYTES_PER_FILE, HARD_MAX_ENTRIES, HARD_MAX_EVIDENCE_EVENTS, HARD_MAX_LINE_BYTES,
-    HARD_MAX_MESSAGE_CHARS, HARD_MAX_SOURCES, HARD_MAX_TOTAL_BYTES, MAX_EVIDENCE_LABEL_CHARS,
-    MAX_OMISSION_DETAILS, MAX_SESSION_ID_CHARS,
+    AppliedLogPolicy, CorrelatedEvidenceEvent, EvidenceEvent, EvidenceEventKind, EvidenceMatchKind,
+    LogFilters, LogLevel, LogLimits, LogPreview, LogPreviewEntry, LogPreviewRequest,
+    LogsContractVersion, OmissionCount, OmissionDetail, OmissionReason, OmissionReport,
+    PreviewSession, PreviewSummary, ProximityWindow, SourceFormat, SourceStatus, SourceSummary,
+    Uncertainty, UncertaintyKind, DEFAULT_MAX_BYTES_PER_FILE, DEFAULT_MAX_ENTRIES,
+    DEFAULT_MAX_LINE_BYTES, DEFAULT_MAX_MESSAGE_CHARS, DEFAULT_MAX_SOURCES,
+    DEFAULT_MAX_TOTAL_BYTES, DEFAULT_PROXIMITY_WINDOW_MS, HARD_MAX_BYTES_PER_FILE,
+    HARD_MAX_ENTRIES, HARD_MAX_EVIDENCE_EVENTS, HARD_MAX_LINE_BYTES, HARD_MAX_MESSAGE_CHARS,
+    HARD_MAX_PROXIMITY_WINDOW_MS, HARD_MAX_SOURCES, HARD_MAX_TOTAL_BYTES, MAX_EVIDENCE_LABEL_CHARS,
+    MAX_OMISSION_DETAILS, MAX_PROXIMITY_CANDIDATES_PER_ENTRY, MAX_SESSION_ID_CHARS,
 };
 pub use preview::preview_logs;
 pub use sanitize::{

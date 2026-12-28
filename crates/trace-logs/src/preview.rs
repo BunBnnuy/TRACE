@@ -3,15 +3,17 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use crate::error::PreviewError;
 use crate::model::{
-    AppliedLogPolicy, CorrelatedEvidenceEvent, EvidenceEvent, LogLevel, LogLimits, LogPreview,
-    LogPreviewEntry, LogPreviewRequest, LogsContractVersion, OmissionCount, OmissionDetail,
-    OmissionReason, OmissionReport, PreviewSession, PreviewSummary, SourceFormat, SourceStatus,
-    SourceSummary, Uncertainty, UncertaintyKind, HARD_MAX_EVIDENCE_EVENTS, HARD_MAX_SOURCES,
-    MAX_EVIDENCE_LABEL_CHARS, MAX_OMISSION_DETAILS, MAX_SESSION_ID_CHARS,
+    AppliedLogPolicy, CorrelatedEvidenceEvent, EvidenceEvent, EvidenceEventKind, EvidenceMatchKind,
+    LogLevel, LogLimits, LogPreview, LogPreviewEntry, LogPreviewRequest, LogsContractVersion,
+    OmissionCount, OmissionDetail, OmissionReason, OmissionReport, PreviewSession, PreviewSummary,
+    ProximityWindow, SourceFormat, SourceStatus, SourceSummary, Uncertainty, UncertaintyKind,
+    HARD_MAX_EVIDENCE_EVENTS, HARD_MAX_SOURCES, MAX_EVIDENCE_LABEL_CHARS, MAX_OMISSION_DETAILS,
+    MAX_PROXIMITY_CANDIDATES_PER_ENTRY, MAX_SESSION_ID_CHARS,
 };
 use crate::parser::parse_line;
 use crate::sanitize::sanitize_message;
@@ -38,6 +40,7 @@ pub fn preview_logs(request: &LogPreviewRequest) -> Result<LogPreview, PreviewEr
         start_nanos,
         end_nanos,
         evidence: &evidence,
+        proximity_window: request.proximity_window,
         candidates: Vec::new(),
         sources: Vec::new(),
         omissions: OmissionAccumulator::default(),
@@ -127,6 +130,7 @@ pub fn preview_logs(request: &LogPreviewRequest) -> Result<LogPreview, PreviewEr
             anonymized: candidate.anonymized,
             message_truncated: candidate.message_truncated,
             correlated_evidence: candidate.correlated_evidence,
+            correlated_evidence_truncated: candidate.correlated_evidence_truncated,
         });
     }
 
@@ -214,6 +218,7 @@ pub fn preview_logs(request: &LogPreviewRequest) -> Result<LogPreview, PreviewEr
         policy: AppliedLogPolicy {
             filters: request.filters.clone(),
             limits: request.limits.clone(),
+            proximity_window_ms: request.proximity_window.map(ProximityWindow::window_ms),
         },
         entries,
         sources,
@@ -271,8 +276,15 @@ fn valid_session_id(value: &str) -> bool {
     !sanitized.anonymized && !sanitized.truncated && sanitized.text == value
 }
 
-fn sanitize_evidence(events: &[EvidenceEvent]) -> BTreeMap<u64, Vec<CorrelatedEvidenceEvent>> {
-    let mut map: BTreeMap<u64, Vec<CorrelatedEvidenceEvent>> = BTreeMap::new();
+struct SanitizedEvidenceEvent {
+    at_ms: u64,
+    kind: EvidenceEventKind,
+    label: Option<String>,
+    label_truncated: bool,
+}
+
+fn sanitize_evidence(events: &[EvidenceEvent]) -> BTreeMap<u64, Vec<SanitizedEvidenceEvent>> {
+    let mut map: BTreeMap<u64, Vec<SanitizedEvidenceEvent>> = BTreeMap::new();
     for event in events {
         let mut label_truncated = false;
         let label = event.label.as_deref().and_then(|raw| {
@@ -286,7 +298,7 @@ fn sanitize_evidence(events: &[EvidenceEvent]) -> BTreeMap<u64, Vec<CorrelatedEv
         });
         map.entry(event.at_ms)
             .or_default()
-            .push(CorrelatedEvidenceEvent {
+            .push(SanitizedEvidenceEvent {
                 at_ms: event.at_ms,
                 kind: event.kind,
                 label,
@@ -294,6 +306,132 @@ fn sanitize_evidence(events: &[EvidenceEvent]) -> BTreeMap<u64, Vec<CorrelatedEv
             });
     }
     map
+}
+
+fn correlated_event(
+    event: &SanitizedEvidenceEvent,
+    delta_ms: Option<i64>,
+    match_kind: Option<EvidenceMatchKind>,
+    tie: bool,
+) -> CorrelatedEvidenceEvent {
+    CorrelatedEvidenceEvent {
+        at_ms: event.at_ms,
+        kind: event.kind,
+        label: event.label.clone(),
+        label_truncated: event.label_truncated,
+        delta_ms,
+        match_kind,
+        tie,
+    }
+}
+
+/// Correlaciona una entrada con la evidencia.
+///
+/// - Sin ventana de proximidad: solo igualdad exacta, con el contrato previo.
+/// - Con ventana: si hay coincidencia exacta, se emiten solo esas coincidencias
+///   (`match_kind = exact`, `delta_ms = 0`); si no, se emiten hasta
+///   `MAX_PROXIMITY_CANDIDATES_PER_ENTRY` candidatos dentro de la ventana
+///   inclusiva, ordenados por `(abs(delta_ms), delta_ms, orden de entrada)`.
+///   `delta_ms = at_ms_entrada - at_ms_evento`; no se atribuye causalidad.
+fn correlate_entry(
+    log_at_ms: u64,
+    evidence: &BTreeMap<u64, Vec<SanitizedEvidenceEvent>>,
+    proximity_window: Option<ProximityWindow>,
+) -> (Vec<CorrelatedEvidenceEvent>, bool) {
+    if let Some(exact) = evidence.get(&log_at_ms) {
+        let correlated = exact
+            .iter()
+            .map(|event| {
+                correlated_event(
+                    event,
+                    proximity_window.map(|_| 0),
+                    proximity_window.map(|_| EvidenceMatchKind::Exact),
+                    false,
+                )
+            })
+            .collect();
+        return (correlated, false);
+    }
+
+    let Some(window) = proximity_window else {
+        return (Vec::new(), false);
+    };
+    let window_ms = window.window_ms();
+    let low = log_at_ms.saturating_sub(window_ms);
+    let high = log_at_ms.saturating_add(window_ms);
+    let mut lower = evidence.range(low..log_at_ms).rev().peekable();
+    let upper_end = if high > log_at_ms {
+        Bound::Included(high)
+    } else {
+        Bound::Excluded(log_at_ms)
+    };
+    let mut upper = evidence
+        .range((Bound::Excluded(log_at_ms), upper_end))
+        .peekable();
+    let mut candidates: Vec<(i64, &SanitizedEvidenceEvent)> =
+        Vec::with_capacity(MAX_PROXIMITY_CANDIDATES_PER_ENTRY);
+    let mut truncated = false;
+
+    'outer: loop {
+        if candidates.len() >= MAX_PROXIMITY_CANDIDATES_PER_ENTRY {
+            break;
+        }
+        let take_upper = match (lower.peek(), upper.peek()) {
+            (None, None) => break,
+            (Some(_), None) => false,
+            (None, Some(_)) => true,
+            (Some((lower_key, _)), Some((upper_key, _))) => {
+                let lower_distance = log_at_ms - **lower_key;
+                let upper_distance = **upper_key - log_at_ms;
+                // A igual distancia, delta negativo (evento posterior) primero.
+                upper_distance <= lower_distance
+            }
+        };
+        let (distance, events) = if take_upper {
+            let (key, events) = upper
+                .next()
+                .expect("peek confirmó una clave superior dentro de la ventana");
+            (*key - log_at_ms, events)
+        } else {
+            let (key, events) = lower
+                .next()
+                .expect("peek confirmó una clave inferior dentro de la ventana");
+            (log_at_ms - *key, events)
+        };
+        let delta =
+            i64::try_from(distance).expect("la ventana de proximidad está acotada a 2000 ms");
+        let delta = if take_upper { -delta } else { delta };
+        for event in events {
+            if candidates.len() >= MAX_PROXIMITY_CANDIDATES_PER_ENTRY {
+                truncated = true;
+                break 'outer;
+            }
+            candidates.push((delta, event));
+        }
+    }
+    if !truncated
+        && candidates.len() >= MAX_PROXIMITY_CANDIDATES_PER_ENTRY
+        && (lower.peek().is_some() || upper.peek().is_some())
+    {
+        truncated = true;
+    }
+    if candidates.is_empty() {
+        return (Vec::new(), false);
+    }
+
+    let min_abs_delta = candidates[0].0.unsigned_abs();
+    let min_delta_count = candidates
+        .iter()
+        .filter(|(delta, _)| delta.unsigned_abs() == min_abs_delta)
+        .count();
+    let correlated = candidates
+        .into_iter()
+        .map(|(delta, event)| {
+            let tied = min_delta_count > 1 && delta.unsigned_abs() == min_abs_delta;
+            correlated_event(event, Some(delta), Some(EvidenceMatchKind::Proximity), tied)
+        })
+        .collect();
+    (correlated, truncated)
 }
 
 fn is_local_selected_path(path: &Path) -> bool {
@@ -429,6 +567,7 @@ struct Candidate {
     level_collapsed: bool,
     unusual_offset: bool,
     correlated_evidence: Vec<CorrelatedEvidenceEvent>,
+    correlated_evidence_truncated: bool,
 }
 
 struct BuildAcc<'a> {
@@ -436,7 +575,8 @@ struct BuildAcc<'a> {
     minimum_level: LogLevel,
     start_nanos: i128,
     end_nanos: i128,
-    evidence: &'a BTreeMap<u64, Vec<CorrelatedEvidenceEvent>>,
+    evidence: &'a BTreeMap<u64, Vec<SanitizedEvidenceEvent>>,
+    proximity_window: Option<ProximityWindow>,
     candidates: Vec<Candidate>,
     sources: Vec<SourceSummary>,
     omissions: OmissionAccumulator,
@@ -689,7 +829,8 @@ fn process_complete_lines(
         let unusual_offset = parsed.timestamp.is_unusual_offset();
         let timestamp_offset_minutes = parsed.timestamp.offset_minutes;
         let at_ms = ((parsed.timestamp.unix_nanos - acc.start_nanos) / NANOS_PER_MILLI) as u64;
-        let correlated_evidence = acc.evidence.get(&at_ms).cloned().unwrap_or_default();
+        let (correlated_evidence, correlated_evidence_truncated) =
+            correlate_entry(at_ms, acc.evidence, acc.proximity_window);
 
         acc.candidates.push(Candidate {
             at_ms,
@@ -708,6 +849,7 @@ fn process_complete_lines(
             level_collapsed: parsed.level_collapsed,
             unusual_offset,
             correlated_evidence,
+            correlated_evidence_truncated,
         });
         summary.entries_included = summary.entries_included.saturating_add(1);
     }

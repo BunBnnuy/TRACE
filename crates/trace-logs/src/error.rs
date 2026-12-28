@@ -213,3 +213,30 @@ impl fmt::Display for PreviewError {
 }
 
 impl std::error::Error for PreviewError {}
+
+/// Error al construir una [`ProximityWindow`](crate::ProximityWindow).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProximityWindowError {
+    /// La ventana debe ser mayor que cero.
+    MustBePositive,
+    /// La ventana supera el máximo absoluto permitido.
+    ExceedsHardMaximum {
+        /// Valor máximo absoluto admitido en milisegundos.
+        hard_max_ms: u64,
+    },
+}
+
+impl fmt::Display for ProximityWindowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MustBePositive => f.write_str("la ventana de proximidad debe ser mayor que cero"),
+            Self::ExceedsHardMaximum { hard_max_ms } => write!(
+                f,
+                "la ventana de proximidad supera el máximo absoluto {hard_max_ms} ms"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ProximityWindowError {}

@@ -33,8 +33,11 @@ archivos, no escribe evidencia, no usa `unsafe` y no depende de Tauri, JUMP ni
    `source-01`, `source-02`, etc., asignados por posición de selección.
 6. **Trazabilidad:** cada entrada incluida lleva `entry_id`, `at_ms`,
    `timestamp_utc`, nivel canónico, fuente opaca, mensaje anonimizado y eventos
-   de evidencia correlacionados por igualdad exacta de `at_ms`. Las omisiones y
-   la incertidumbre se reportan de forma estructurada.
+   de evidencia correlacionados por igualdad exacta de `at_ms`. De forma
+   opcional y explícita puede activarse una ventana acotada de proximidad
+   temporal para revisión (sección 8.1), sin cambiar el contrato por defecto ni
+   atribuir causalidad. Las omisiones y la incertidumbre se reportan de forma
+   estructurada.
 7. **Determinismo:** la misma petición sobre el mismo estado de archivos produce
    la misma `LogPreview` y la misma serialización JSON.
 
@@ -42,21 +45,27 @@ archivos, no escribe evidencia, no usa `unsafe` y no depende de Tauri, JUMP ni
 
 - `preview_logs(&LogPreviewRequest) -> Result<LogPreview, PreviewError>`.
 - `LogPreviewRequest::new(session_id, SessionWindow, Vec<PathBuf>)` con
-  `with_filters`, `with_limits` y `with_evidence_events`.
+  `with_filters`, `with_limits`, `with_evidence_events`,
+  `with_proximity_window`, `with_proximity_window_ms` y `without_proximity`.
+- `ProximityWindow::new(window_ms) -> Result<ProximityWindow, ProximityWindowError>`,
+  `ProximityWindow::window_ms` y `ProximityWindow::default` para la opción
+  acotada de proximidad (`1..=2 000` ms; `default` = 250 ms).
 - `SessionWindow::new(started_at, ended_at)` y
   `SessionWindow::from_start_and_duration(started_at, duration_ms)`.
 - `ExplicitTimestamp::parse` para marcas RFC 3339 individuales.
 - `sanitize_message(&str, max_chars) -> SanitizedMessage` para reutilizar la
   anonimización en pruebas o interfaces.
 - `LogPreview`, `LogPreviewEntry`, `EvidenceEvent`, `LogLimits`, `LogFilters`,
-  `Uncertainty`, `OmissionReport` y `PreviewError` implementan `serde`
-  (`Serialize`/`Deserialize`), salvo `LogPreviewRequest`, que no implementa
-  `Serialize` y cuyo `Debug` no muestra rutas ni etiquetas.
+  `ProximityWindow`, `EvidenceMatchKind`, `Uncertainty`, `OmissionReport` y
+  `PreviewError` implementan `serde` (`Serialize`/`Deserialize`), salvo
+  `LogPreviewRequest`, que no implementa `Serialize` y cuyo `Debug` no muestra
+  rutas ni etiquetas.
 
 `LogPreviewRequest` tiene los campos `session_id: String`,
 `session: SessionWindow`, `sources: Vec<PathBuf>`,
-`evidence_events: Vec<EvidenceEvent>`, `filters: LogFilters` y
-`limits: LogLimits`.
+`evidence_events: Vec<EvidenceEvent>`, `filters: LogFilters`,
+`limits: LogLimits` y `proximity_window: Option<ProximityWindow>`. Por defecto
+`proximity_window` es `None` (solo coincidencia exacta).
 
 ## 3. Validación de la petición
 
@@ -87,6 +96,22 @@ rutas ni textos:
 Todos deben ser mayores que cero y no superar su máximo duro. `LogLimits`
 acepta deserialización parcial con valores por defecto. `max_evidence_events`
 no es configurable: el máximo absoluto es 10 000.
+
+### 3.2 Ventana de proximidad opcional
+
+La opción de proximidad no añade variantes a `PreviewError`: se valida antes de
+construir la petición con `ProximityWindow::new(window_ms)` (o con
+`with_proximity_window_ms`), que devuelve `ProximityWindowError`:
+
+- `must_be_positive` si `window_ms == 0`;
+- `exceeds_hard_maximum { hard_max_ms: 2 000 }` si supera el máximo duro.
+
+`ProximityWindow` también valida al deserializar su entero en milisegundos.
+Constantes públicas: `DEFAULT_PROXIMITY_WINDOW_MS = 250`,
+`HARD_MAX_PROXIMITY_WINDOW_MS = 2 000` y
+`MAX_PROXIMITY_CANDIDATES_PER_ENTRY = 8`. La opción está desactivada por
+defecto; `ProximityWindow::default()` es una ventana válida de 250 ms que solo
+se aplica si el llamador la asigna a la petición.
 
 ## 4. Selección, lectura y truncamiento
 
@@ -385,6 +410,43 @@ vector queda vacío. Los eventos sin ninguna entrada asociada no se emiten.
 `EvidenceEventKind::Uia` se serializa como `"uia"`. Las etiquetas son
 opcionales y nunca se usan como texto crudo en la salida.
 
+### 8.1 Extensión opcional: proximidad temporal acotada
+
+Con `request.proximity_window = None` (valor por defecto) se aplica únicamente
+la sección anterior y la serialización JSON de `LogPreview` es exactamente la
+del contrato previo: no aparecen `proximity_window_ms`,
+`correlated_evidence_truncated`, `delta_ms`, `match_kind` ni `tie`.
+
+Si se activa una `ProximityWindow` válida:
+
+1. **Prioridad exacta:** si existe al menos un evento con `at_ms` idéntico al
+   de la entrada, se emiten solo esos eventos como hasta ahora, con
+   `match_kind = "exact"`, `delta_ms = 0` y `tie = false`. No se añaden
+   candidatos cercanos ni se aplica el tope de candidatos de proximidad.
+2. **Ventana inclusiva:** si no hay coincidencia exacta, se consideran eventos
+   con `|delta_ms| <= window_ms`, donde
+   `delta_ms = at_ms_entrada - at_ms_evento` es un entero firmado: positivo si
+   el evento ocurrió antes que la entrada, negativo si ocurrió después y `0`
+   solo en coincidencia exacta.
+3. **Múltiples candidatos y empates:** se conservan hasta
+   `MAX_PROXIMITY_CANDIDATES_PER_ENTRY = 8` eventos dentro de la ventana,
+   ordenados de forma determinista por `(abs(delta_ms), delta_ms, orden de
+   entrada)`. Cada uno lleva `match_kind = "proximity"` y su `delta_ms`. Si
+   varios candidatos comparten la mínima `abs(delta_ms)`, todos los
+   conservados en ese empate llevan `tie = true`. Si había más eventos dentro
+   de la ventana que el tope, `LogPreviewEntry.correlated_evidence_truncated`
+   es `true`; los descartados no se emiten.
+4. **Política efectiva:** `policy.proximity_window_ms` se emite solo cuando la
+   opción está activa, con el valor validado.
+5. **Privacidad, cotas y semántica:** las etiquetas se anonimizan y acotan
+   antes de correlacionar; los eventos fuera de ventana no se emiten ni
+   influyen en la salida. Cada consulta usa un `BTreeMap` ordenado por `at_ms`
+   y recorre como máximo los candidatos conservados más una comprobación de
+   existencia de más candidatos, por lo que el coste por entrada está acotado
+   por `log(eventos) + MAX_PROXIMITY_CANDIDATES_PER_ENTRY` y la salida por
+   `entradas × 8` candidatos de proximidad. La proximidad es una ayuda de
+   revisión: no afirma ni implica causalidad entre el evento y la entrada.
+
 ## 9. Esquema de `LogPreview`
 
 Todos los objetos de salida usan `serde` con `deny_unknown_fields`, salvo
@@ -483,7 +545,14 @@ Todos los objetos de salida usan `serde` con `deny_unknown_fields`, salvo
 ```
 
 En `CorrelatedEvidenceEvent`, `label` se omite si es `null` y
-`label_truncated` se omite si es `false`.
+`label_truncated` se omite si es `false`. Cuando la correlación por proximidad
+está activa, cada evento correlacionado incluye además `delta_ms` y
+`match_kind` (`"exact"` o `"proximity"`), y `tie: true` solo si pertenece al
+empate de mínima distancia; `LogPreviewEntry.correlated_evidence_truncated`
+solo se emite si es `true` y `policy.proximity_window_ms` solo si la opción
+está activa. Todos esos campos son aditivos, opcionales y tienen valores por
+defecto al deserializar; el ejemplo anterior corresponde al modo exacto por
+defecto y permanece sin cambios.
 
 ### 9.1 Orden y campos
 
@@ -566,6 +635,11 @@ correlacionado.
 `max_entries`, `max_sources`, `max_message_chars`. Ningún error incluye rutas,
 identificadores de sesión, etiquetas ni contenido de líneas.
 
+`ProximityWindowError` es un error separado de la construcción de la ventana
+opcional y se serializa como `"must_be_positive"` o
+`{"exceeds_hard_maximum":{"hard_max_ms":2000}}`; tampoco contiene rutas,
+etiquetas ni contenido.
+
 ## 11. Límites y trabajo futuro
 
 - El contrato no exporta evidencia ni genera archivos; la vista previa es el
@@ -583,3 +657,6 @@ identificadores de sesión, etiquetas ni contenido de líneas.
   a validar que un JSON manipulado externamente contenga textos ya anonimizados;
   el consumidor debe tratarlo como dato no confiable si no lo produjo la
   biblioteca.
+- La correlación por proximidad está limitada a una ventana máxima de 2 000 ms y
+  8 candidatos por entrada; no busca patrones, no infiere causalidad y no
+  amplía la ventana de sesión ni la evidencia de entrada.

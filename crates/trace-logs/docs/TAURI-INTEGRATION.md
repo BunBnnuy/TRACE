@@ -58,9 +58,9 @@ Diálogo nativo (multiselección, filtros .log/.txt/.jsonl)
         ▼
 choose_log_sources  ──►  SelectedSources { selection_id, paths }  ──►  { selection_id, count }
         │
-        │  usuario configura nivel mínimo y solicita vista previa
+        │  usuario configura nivel mínimo, ventana de proximidad opcional y solicita vista previa
         ▼
-preview_application_logs(selection_id, session_id, minimum_level, limits?)
+preview_application_logs(selection_id, session_id, minimum_level, proximity_window_ms?, limits?)
         │  backend obtiene SessionWindow y eventos desde la sesión TRACE activa
         │  trace_logs::preview_logs(&request)
         ▼
@@ -110,6 +110,7 @@ interface PreviewApplicationLogsInput {
   selection_id: string;
   session_id: string;        // identificador ya validado de la sesión TRACE
   minimum_level?: LogLevel;  // por defecto "info"
+  proximity_window_ms?: number; // opcional, 1..=2000; ausente = solo coincidencia exacta
   limits?: Partial<LogLimits>;
 }
 ```
@@ -160,7 +161,13 @@ El backend:
 
 4. Construye `LogPreviewRequest::new(session_id, window, paths)`, aplica
    `LogFilters { minimum_level }` y los `LogLimits` recibidos (los ausentes usan
-   los valores por defecto), y llama a `preview_logs(&request)`.
+   los valores por defecto). Si `proximity_window_ms` está presente, valida la
+   ventana con `trace_logs::ProximityWindow::new(ms)` y aplica
+   `.with_proximity_window(window)`; si no, omite la llamada para conservar la
+   coincidencia exacta por defecto. Un error de `ProximityWindowError` se
+   devuelve como código estático (`must_be_positive` o
+   `exceeds_hard_maximum` con `hard_max_ms = 2000`), nunca con texto crudo.
+   Después llama a `preview_logs(&request)`.
 5. Ejecuta la lectura en un hilo de bloqueo (`tauri::async_runtime::spawn_blocking`
    o el patrón usado por otros comandos de captura) para no bloquear la UI.
 6. Guarda el `LogPreview` en `previews` con un `preview_id` opaco y devuelve:
@@ -204,6 +211,7 @@ Los tipos reflejan exactamente el JSON de `serde` (v0.1):
 type LogLevel = "debug" | "info" | "warning" | "error";
 type SourceFormat = "text" | "jsonl";
 type EvidenceEventKind = "marker" | "action" | "screenshot" | "uia" | "log" | "other";
+type EvidenceMatchKind = "exact" | "proximity";
 
 type OmissionReason =
   | "invalid_path" | "non_local_path" | "unsupported_extension"
@@ -233,6 +241,9 @@ interface CorrelatedEvidenceEvent {
   kind: EvidenceEventKind;
   label?: string;
   label_truncated?: boolean; // presente solo si es true
+  delta_ms?: number;         // at_ms_entrada - at_ms_evento; solo con proximidad activa
+  match_kind?: EvidenceMatchKind; // solo con proximidad activa
+  tie?: boolean;             // presente solo si es true (empate de distancia mínima)
 }
 
 interface LogPreviewEntry {
@@ -247,6 +258,7 @@ interface LogPreviewEntry {
   anonymized: boolean;
   message_truncated: boolean;
   correlated_evidence: CorrelatedEvidenceEvent[];
+  correlated_evidence_truncated?: boolean; // presente solo si es true
 }
 
 type SourceStatus =
@@ -311,7 +323,11 @@ interface LogPreview {
   contract_version: "0.1";
   session_id: string;
   session: { started_at_utc: string; ended_at_utc: string; duration_ms: number };
-  policy: { filters: LogFilters; limits: LogLimits };
+  policy: {
+    filters: LogFilters;
+    limits: LogLimits;
+    proximity_window_ms?: number; // presente solo si la proximidad está activa
+  };
   entries: LogPreviewEntry[];
   sources: SourceSummary[];
   omissions: OmissionReport;
@@ -320,11 +336,18 @@ interface LogPreview {
 }
 ```
 
+Los campos `delta_ms`, `match_kind`, `tie`, `correlated_evidence_truncated` y
+`policy.proximity_window_ms` son aditivos y solo aparecen cuando la proximidad
+está activa o el campo es verdadero; sin la opción la forma JSON es idéntica al
+contrato v0.1 anterior.
+
 `PreviewError` llega como objeto con etiqueta `code` (`no_sources`,
 `invalid_session_id`, `invalid_session_window`, `invalid_limits`,
-`too_many_sources`, `too_many_evidence_events`). Los errores de selección
-propios del backend Tauri (por ejemplo `selection_not_found`) deben ser
-códigos estáticos adicionales, nunca mensajes con rutas.
+`too_many_sources`, `too_many_evidence_events`). `ProximityWindowError` se
+valida antes de llamar a `preview_logs` y usa `must_be_positive` o
+`exceeds_hard_maximum` con `hard_max_ms`. Los errores de selección propios del
+backend Tauri (por ejemplo `selection_not_found`) deben ser códigos estáticos
+adicionales, nunca mensajes con rutas.
 
 ## 5. Revisión previa en la UI
 
@@ -336,8 +359,11 @@ exportación:
 2. **Entradas**: agrupadas o filtrables por `source_id` y `level`; mostrar
    `timestamp_utc` (y offset original si difiere), `at_ms`, `source_id`,
    `entry_id`, mensaje ya anonimizado y marcas visuales de `anonymized`,
-   `message_truncated` y evidencia correlacionada. No ofrecer un botón para
-   "ver original".
+   `message_truncated` y evidencia correlacionada. Si la proximidad está activa,
+   mostrar para cada candidato `match_kind`, `delta_ms` con signo y `tie`, y
+   avisar de `correlated_evidence_truncated`; presentar los candidatos como
+   "proximidad temporal (sin causalidad)" y no como causa del log. No ofrecer un
+   botón para "ver original".
 3. **Fuentes**: `processed`/`skipped`, `truncated`, bytes leídos y procesados,
    entradas incluidas y líneas omitidas.
 4. **Omisiones**: `omissions.total`, tabla por motivo, primeros detalles y aviso
@@ -348,8 +374,11 @@ exportación:
    submillisegundos, colapso de nivel, offset inusual o mensaje recortado.
 6. **Confirmación**: si hay omisiones o incertidumbres, la UI debe mostrarlas
    antes de exportar. La exportación no debe ser automática tras la vista
-   previa. Si se cambia el nivel mínimo, los límites, la sesión o la selección,
-   se invalida la vista previa y se recalcula.
+   previa. Si se cambia el nivel mínimo, la ventana de proximidad (incluida su
+   activación o desactivación), los límites, la sesión o la selección, se
+   invalida la vista previa y se recalcula. La ventana debe validarse en backend
+   con `ProximityWindow::new` (1..=2 000 ms); la UI puede ofrecer un campo
+   numérico acotado, pero no confiar en la validación del frontend.
 7. **Cancelar/descartar**: libera `preview_id` y, si corresponde, la selección;
    no escribe archivos.
 
@@ -407,6 +436,10 @@ Notas para la tarea de integración:
   validación falla, no escribir el bundle y devolver un error estático.
 - No reconstruir `LogPreview` desde JSON enviado por el frontend para exportar:
   usar siempre la instantánea guardada por el backend.
+- La correlación por proximidad (`delta_ms`, `match_kind`, `tie`) es metadata de
+  revisión y no debe exportarse como relación causal ni modificar los eventos
+  `Log` de `trace-evidence`; la exportación de logs sigue usando únicamente las
+  entradas ya anonimizadas y validadas.
 
 ## 7. Privacidad, permisos y errores
 
@@ -440,7 +473,11 @@ Notas para la tarea de integración:
 - [ ] Ejecutar `preview_logs` en un hilo bloqueante y cachear el resultado.
 - [ ] Implementar la UI de revisión con entradas, fuentes, omisiones e
       incertidumbres; no mostrar originales ni rutas.
-- [ ] Invalidar vistas previas al cambiar sesión, nivel, límites o selección.
+- [ ] Invalidar vistas previas al cambiar sesión, nivel, ventana de proximidad,
+      límites o selección.
+- [ ] Validar `proximity_window_ms` en backend con `ProximityWindow::new` y
+      mostrar en revisión `delta_ms`, `match_kind`, `tie` y truncamiento sin
+      atribuir causalidad.
 - [ ] Antes de exportar (tarea futura), reservar cupo de `MAX_EVENTS`, convertir
       entradas ya anonimizadas, validar y escribir solo tras confirmación.
 - [ ] Añadir pruebas unitarias y de integración con logs sintéticos, incluyendo

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{LimitField, LimitRule, PreviewError};
+use crate::error::{LimitField, LimitRule, PreviewError, ProximityWindowError};
 use crate::timestamp::SessionWindow;
 
 /// Versión del contrato de vista previa.
@@ -94,6 +94,63 @@ pub const MAX_EVIDENCE_LABEL_CHARS: usize = 200;
 pub const MAX_OMISSION_DETAILS: usize = 512;
 /// Longitud máxima de `session_id`.
 pub const MAX_SESSION_ID_CHARS: usize = 64;
+/// Ventana de proximidad por defecto si se usa [`ProximityWindow::default`] (250 ms).
+pub const DEFAULT_PROXIMITY_WINDOW_MS: u64 = 250;
+/// Ventana de proximidad máxima admitida (2 000 ms).
+pub const HARD_MAX_PROXIMITY_WINDOW_MS: u64 = 2_000;
+/// Máximo de candidatos de proximidad conservados por entrada (8).
+///
+/// Si hay más eventos dentro de la ventana, se conservan los más cercanos en
+/// orden determinista y se marca `correlated_evidence_truncated = true`.
+pub const MAX_PROXIMITY_CANDIDATES_PER_ENTRY: usize = 8;
+
+/// Ventana inclusiva de correlación por proximidad, en milisegundos.
+///
+/// Solo se usa si el llamador configura la opción en
+/// [`LogPreviewRequest`]. Debe estar en `1..=HARD_MAX_PROXIMITY_WINDOW_MS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u64", into = "u64")]
+pub struct ProximityWindow(u64);
+
+impl ProximityWindow {
+    /// Valida y construye una ventana de proximidad en milisegundos.
+    pub fn new(window_ms: u64) -> Result<Self, ProximityWindowError> {
+        if window_ms == 0 {
+            return Err(ProximityWindowError::MustBePositive);
+        }
+        if window_ms > HARD_MAX_PROXIMITY_WINDOW_MS {
+            return Err(ProximityWindowError::ExceedsHardMaximum {
+                hard_max_ms: HARD_MAX_PROXIMITY_WINDOW_MS,
+            });
+        }
+        Ok(Self(window_ms))
+    }
+
+    /// Ventana en milisegundos.
+    pub const fn window_ms(self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for ProximityWindow {
+    fn default() -> Self {
+        Self(DEFAULT_PROXIMITY_WINDOW_MS)
+    }
+}
+
+impl TryFrom<u64> for ProximityWindow {
+    type Error = ProximityWindowError;
+
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl From<ProximityWindow> for u64 {
+    fn from(value: ProximityWindow) -> Self {
+        value.0
+    }
+}
 
 /// Filtros aplicados a las entradas.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,11 +310,25 @@ impl fmt::Debug for EvidenceEvent {
     }
 }
 
+/// Tipo de coincidencia de un evento correlacionado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceMatchKind {
+    /// Coincidencia exacta de `at_ms`; siempre tiene prioridad.
+    Exact,
+    /// Coincidencia por proximidad dentro de la ventana configurada.
+    Proximity,
+}
+
 /// Evento de evidencia ya correlacionado y con etiqueta anonimizada.
+///
+/// Los campos `delta_ms`, `match_kind` y `tie` solo se emiten cuando la
+/// petición activa la correlación por proximidad; sin esa opción la
+/// serialización conserva exactamente el contrato anterior.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CorrelatedEvidenceEvent {
-    /// Offset en milisegundos; coincide exactamente con el de la entrada.
+    /// Offset en milisegundos del evento de evidencia.
     pub at_ms: u64,
     /// Tipo de evento de evidencia.
     pub kind: EvidenceEventKind,
@@ -267,6 +338,20 @@ pub struct CorrelatedEvidenceEvent {
     /// `true` si la etiqueta se recortó a `MAX_EVIDENCE_LABEL_CHARS`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub label_truncated: bool,
+    /// Delta firmado `at_ms_entrada - at_ms_evento`, en milisegundos.
+    ///
+    /// Positivo si el evento ocurrió antes que la entrada, negativo si ocurrió
+    /// después y `0` en coincidencia exacta. Solo está presente cuando la
+    /// correlación por proximidad está activa. No atribuye causalidad.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_ms: Option<i64>,
+    /// Tipo de coincidencia cuando la correlación por proximidad está activa.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_kind: Option<EvidenceMatchKind>,
+    /// `true` si el candidato de proximidad comparte la mínima distancia
+    /// absoluta con otro candidato (empate).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tie: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -297,8 +382,13 @@ pub struct LogPreviewEntry {
     pub anonymized: bool,
     /// `true` si el mensaje se recortó por `max_message_chars`.
     pub message_truncated: bool,
-    /// Eventos de evidencia cuyo `at_ms` coincide exactamente.
+    /// Eventos de evidencia correlacionados: coincidencia exacta prioritaria
+    /// o, si está activa la proximidad, candidatos dentro de la ventana.
     pub correlated_evidence: Vec<CorrelatedEvidenceEvent>,
+    /// `true` si había más candidatos de proximidad dentro de la ventana que
+    /// `MAX_PROXIMITY_CANDIDATES_PER_ENTRY`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub correlated_evidence_truncated: bool,
 }
 
 /// Motivo de una omisión. Nunca incluye contenido de la línea.
@@ -516,6 +606,9 @@ pub struct AppliedLogPolicy {
     pub filters: LogFilters,
     /// Límites validados.
     pub limits: LogLimits,
+    /// Ventana de proximidad activa en milisegundos, si se configuró.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proximity_window_ms: Option<u64>,
 }
 
 /// Totales agregados de la vista previa.
@@ -590,10 +683,14 @@ pub struct LogPreviewRequest {
     pub filters: LogFilters,
     /// Límites.
     pub limits: LogLimits,
+    /// Ventana opcional de correlación por proximidad. `None` mantiene la
+    /// correlación exacta y el contrato de salida anteriores.
+    pub proximity_window: Option<ProximityWindow>,
 }
 
 impl LogPreviewRequest {
-    /// Crea una petición con filtros y límites por defecto y sin evidencia.
+    /// Crea una petición con filtros y límites por defecto, sin evidencia y
+    /// con correlación exacta únicamente (`proximity_window = None`).
     pub fn new(
         session_id: impl Into<String>,
         session: SessionWindow,
@@ -606,6 +703,7 @@ impl LogPreviewRequest {
             evidence_events: Vec::new(),
             filters: LogFilters::default(),
             limits: LogLimits::default(),
+            proximity_window: None,
         }
     }
 
@@ -626,6 +724,23 @@ impl LogPreviewRequest {
         self.evidence_events = evidence_events;
         self
     }
+
+    /// Activa la correlación por proximidad con una ventana ya validada.
+    pub fn with_proximity_window(mut self, window: ProximityWindow) -> Self {
+        self.proximity_window = Some(window);
+        self
+    }
+
+    /// Activa la correlación por proximidad validando la ventana en ms.
+    pub fn with_proximity_window_ms(self, window_ms: u64) -> Result<Self, ProximityWindowError> {
+        Ok(self.with_proximity_window(ProximityWindow::new(window_ms)?))
+    }
+
+    /// Desactiva la correlación por proximidad y vuelve a la coincidencia exacta.
+    pub fn without_proximity(mut self) -> Self {
+        self.proximity_window = None;
+        self
+    }
 }
 
 impl fmt::Debug for LogPreviewRequest {
@@ -637,6 +752,10 @@ impl fmt::Debug for LogPreviewRequest {
             .field("evidence_event_count", &self.evidence_events.len())
             .field("filters", &self.filters)
             .field("limits", &self.limits)
+            .field(
+                "proximity_window_ms",
+                &self.proximity_window.map(ProximityWindow::window_ms),
+            )
             .finish()
     }
 }
