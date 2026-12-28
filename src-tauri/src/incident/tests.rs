@@ -436,6 +436,7 @@ fn saved_logs_policy() -> Value {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn saved_log_entry(
     entry_id: &str,
     at_ms: u64,
@@ -1328,6 +1329,7 @@ fn destination_tokens_are_bounded_and_do_not_expose_paths() {
     assert!(manager.destination_path("token con espacios").is_err());
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attempt_export(
     temp: &TempRoot,
     review_manager: &ReviewManager,
