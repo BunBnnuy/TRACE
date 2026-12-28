@@ -7,6 +7,7 @@ import {
 } from "../features/review";
 import type { OpenedReviewBundle } from "../lib/review";
 import { IconAlert, IconCheck, IconFolder, IconRefresh, IconShield } from "./Icons";
+import { IncidentExportSection } from "./IncidentExportSection";
 import { LogReviewPanel } from "./LogReviewPanel";
 
 interface ReviewPageProps {
@@ -16,6 +17,7 @@ interface ReviewPageProps {
   errorMessage: string | null;
   onOpenLocal: () => void;
   onDirtyChange: (isDirty: boolean) => void;
+  hasPendingReviewChanges?: boolean;
   loadScreenshot: ScreenshotImageLoader;
   onPersistReview: PersistReviewHandler;
 }
@@ -27,11 +29,13 @@ export function ReviewPage({
   errorMessage,
   onOpenLocal,
   onDirtyChange,
+  hasPendingReviewChanges = false,
   loadScreenshot,
   onPersistReview,
 }: ReviewPageProps) {
   const [sessionDirty, setSessionDirty] = useState(false);
   const [logsDirty, setLogsDirty] = useState(false);
+  const combinedDirty = sessionDirty || logsDirty;
 
   useEffect(() => {
     setSessionDirty(false);
@@ -39,8 +43,8 @@ export function ReviewPage({
   }, [bundle?.token]);
 
   useEffect(() => {
-    onDirtyChange(sessionDirty || logsDirty);
-  }, [logsDirty, onDirtyChange, sessionDirty]);
+    onDirtyChange(combinedDirty);
+  }, [combinedDirty, onDirtyChange]);
 
   return (
     <main className="content review-page">
@@ -133,6 +137,13 @@ export function ReviewPage({
             token={bundle.token}
             sessionId={bundle.sessionId}
             onDirtyChange={setLogsDirty}
+          />
+          <IncidentExportSection
+            key={`incident-${bundle.token}`}
+            token={bundle.token}
+            session={bundle.session}
+            savedReview={savedReview}
+            hasPendingReviewChanges={hasPendingReviewChanges || combinedDirty}
           />
         </>
       ) : (

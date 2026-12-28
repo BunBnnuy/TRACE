@@ -100,6 +100,18 @@ struct CatalogScreenshot {
     height: Option<u32>,
 }
 
+/// Referencia de solo lectura para exportar un paquete abierto por token.
+///
+/// Conserva la raíz canónica y la identidad de la sesión cargada al abrir;
+/// la ruta nunca se serializa ni se envía al frontend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenedBundleRef {
+    pub(crate) root: PathBuf,
+    pub(crate) session_id: String,
+    pub(crate) session_sha256: String,
+    pub(crate) contract_version: String,
+}
+
 /// Paquete abierto y validado, retenido solo en memoria del backend.
 #[derive(Debug, Clone)]
 pub(crate) struct OpenedBundle {
@@ -115,6 +127,15 @@ pub(crate) struct OpenedBundle {
 }
 
 impl OpenedBundle {
+    pub(crate) fn export_ref(&self) -> OpenedBundleRef {
+        OpenedBundleRef {
+            root: self.root.clone(),
+            session_id: self.session_id.clone(),
+            session_sha256: self.session_sha256.clone(),
+            contract_version: self.contract_version.clone(),
+        }
+    }
+
     pub(crate) fn view(&self, token: String) -> ReviewBundleView {
         ReviewBundleView {
             token,

@@ -367,7 +367,7 @@ async function testV03LocalFlow(rootElement: HTMLElement): Promise<void> {
 async function testV02ExportFlowAndErrors(rootElement: HTMLElement): Promise<void> {
   const loaderCalls: any[] = [];
   const saveCalls: any[] = [];
-  const attempts = new Map<string, number>();
+  let failCaptura01 = false;
   let saveShouldFail = false;
   w.__TRACE_CALLS__ = [];
   w.__TRACE_MOCK__ = baseConfig({
@@ -375,9 +375,8 @@ async function testV02ExportFlowAndErrors(rootElement: HTMLElement): Promise<voi
     exportedBundle: createV02BundlePayload(),
     loadScreenshot: async (args: any) => {
       loaderCalls.push(args);
-      const count = (attempts.get(args.screenshot) ?? 0) + 1;
-      attempts.set(args.screenshot, count);
-      if (args.screenshot === "captura-01" && count === 1) {
+      if (args.screenshot === "captura-01" && failCaptura01) {
+        failCaptura01 = false;
         throw new Error("fallo sintético de captura");
       }
       return { dataUrl: PNG_DATA_URL };
@@ -413,6 +412,7 @@ async function testV02ExportFlowAndErrors(rootElement: HTMLElement): Promise<voi
     await waitFor(() => reviewTextareas().length === 2, "editor v0.2");
     assert(reviewTextareas()[0].value === "Guardado previo", "review existente cargado");
 
+    failCaptura01 = true;
     selectEvent(1);
     await waitFor(
       () => document.querySelector(".trace-review__shot-placeholder--error"),

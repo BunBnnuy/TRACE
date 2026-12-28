@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(test)]
 pub(crate) use logic::open_bundle_at;
 pub(crate) use logic::OpenedBundle;
-pub(crate) use logic::{ReviewBundleView, ReviewDraft, ReviewScreenshotView};
+pub(crate) use logic::{OpenedBundleRef, ReviewBundleView, ReviewDraft, ReviewScreenshotView};
 use tauri::State;
 
 const MAX_OPEN_BUNDLES: usize = 8;
@@ -91,6 +91,20 @@ impl ReviewManager {
         guard.bundles.remove(token);
         guard.order.retain(|candidate| candidate != token);
     }
+
+    /// Resuelve un paquete abierto por su token para exportarlo como incidente.
+    pub(crate) fn bundle_ref(&self, token: &str) -> Result<OpenedBundleRef, String> {
+        Ok(self.get(token)?.export_ref())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn insert_bundle_for_test(
+    manager: &ReviewManager,
+    path: &Path,
+) -> Result<ReviewBundleView, String> {
+    let bundle = logic::open_bundle_at(path)?;
+    Ok(manager.insert(bundle))
 }
 
 fn choose_and_open(

@@ -687,6 +687,7 @@ function App() {
             errorMessage={reviewError}
             onOpenLocal={handleOpenLocalReview}
             onDirtyChange={handleReviewDirtyChange}
+            hasPendingReviewChanges={reviewDirty}
             loadScreenshot={loadReviewImage}
             onPersistReview={handlePersistReview}
           />

@@ -18,6 +18,7 @@ tauri = { version = "=2.13.1", features = [] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 trace-evidence = { path = "../crates/trace-evidence" }
+trace-incident = { path = "../crates/trace-incident" }
 trace-logs = { path = "../crates/trace-logs" }
 png = "=0.18.1"
 sha2 = "=0.11.3"

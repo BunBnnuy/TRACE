@@ -1,4 +1,5 @@
 mod capture;
+mod incident;
 mod interactions;
 mod logs;
 mod review;
@@ -116,6 +117,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(review::ReviewManager::default())
         .manage(logs::LogsManager::default())
+        .manage(incident::IncidentManager::default())
         .invoke_handler(tauri::generate_handler![
             list_windows,
             choose_capture_destination,
@@ -137,7 +139,9 @@ pub fn run() {
             logs::discard_application_log_preview,
             logs::discard_log_source_selection,
             logs::save_application_log_entries,
-            logs::open_saved_application_logs
+            logs::open_saved_application_logs,
+            incident::choose_incident_destination,
+            incident::export_incident
         ])
         .run(tauri::generate_context!())
         .expect("no se pudo iniciar la aplicación TRACE");
