@@ -2322,3 +2322,62 @@ button:disabled {
     display: none;
   }
 }
+
+/* Análisis con IA del paquete exportado */
+.analysis-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.analysis-section__status {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.analysis-section__preview {
+  margin-top: 2px;
+}
+
+.analysis-section__report {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px;
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+
+.analysis-section__report h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.analysis-section__report p {
+  margin: 0;
+  color: var(--ink-soft);
+  font-size: 12.5px;
+}
+
+.analysis-section__report-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.analysis-section__report-note {
+  flex: 1 1 260px;
+  color: var(--muted) !important;
+  font-size: 12px !important;
+}
+
+.analysis-section__report-saved {
+  padding: 10px 12px;
+  color: var(--success);
+  background: var(--success-bg);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}

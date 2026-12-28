@@ -416,6 +416,10 @@
   min-width: 0;
 }
 
+.trace-analysis__provider-options {
+  margin-top: 14px;
+}
+
 .trace-analysis__label {
   color: var(--ta-ink-soft);
   font-size: 11.5px;

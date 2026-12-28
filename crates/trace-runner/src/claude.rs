@@ -359,6 +359,15 @@ impl ClaudeRunner {
     }
 }
 
+/// Valida estáticamente un identificador de modelo opcional para Claude Code.
+///
+/// Acepta de 1 a 128 caracteres ASCII seguros para un argumento único
+/// (`[A-Za-z0-9._:/@-\[\]]`, empezando por letra o dígito) o devuelve
+/// [`RunnerError::InvalidModel`] sin incluir el valor recibido.
+pub fn validate_claude_model(model: &str) -> Result<(), RunnerError> {
+    validate_model(model)
+}
+
 fn validate_model(model: &str) -> Result<(), RunnerError> {
     if model.is_empty() || model.len() > 128 || !model.is_ascii() {
         return Err(RunnerError::InvalidModel);

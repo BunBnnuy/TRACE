@@ -1,3 +1,4 @@
+mod analysis;
 mod capture;
 mod cli_discovery;
 mod incident;
@@ -6,6 +7,7 @@ mod logs;
 mod review;
 mod windows;
 
+use tauri::Manager;
 use windows::WindowInfo;
 
 /// Devuelve las ventanas de nivel superior visibles en el escritorio de Windows.
@@ -120,6 +122,16 @@ pub fn run() {
         .manage(logs::LogsManager::default())
         .manage(incident::IncidentManager::default())
         .manage(cli_discovery::CliDiscoveryManager::default())
+        .manage(analysis::AnalysisManager::default())
+        .on_window_event(|window, event| {
+            if matches!(
+                event,
+                tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+            ) {
+                let manager = window.state::<analysis::AnalysisManager>();
+                manager.cancel_all();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             list_windows,
             choose_capture_destination,
@@ -146,7 +158,13 @@ pub fn run() {
             incident::export_incident,
             cli_discovery::choose_cli_locations,
             cli_discovery::discover_cli_tools,
-            cli_discovery::clear_cli_locations
+            cli_discovery::clear_cli_locations,
+            analysis::open_analysis_package,
+            analysis::get_analysis_providers,
+            analysis::prepare_analysis_preview,
+            analysis::run_analysis,
+            analysis::cancel_analysis,
+            analysis::save_analysis_report
         ])
         .run(tauri::generate_context!())
         .expect("no se pudo iniciar la aplicación TRACE");

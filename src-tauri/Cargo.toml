@@ -21,6 +21,9 @@ trace-evidence = { path = "../crates/trace-evidence" }
 trace-cli = { path = "../crates/trace-cli" }
 trace-incident = { path = "../crates/trace-incident" }
 trace-logs = { path = "../crates/trace-logs" }
+trace-analysis = { path = "../crates/trace-analysis" }
+trace-runner = { path = "../crates/trace-runner" }
+trace-report = { path = "../crates/trace-report" }
 png = "=0.18.1"
 sha2 = "=0.11.3"
 
@@ -47,3 +50,9 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 strip = true
+
+# El binario nativo de Claude Code pesa cientos de MB y trace-runner calcula
+# su SHA-256 antes de ejecutar; optimizar sha2 también en desarrollo evita
+# esperas largas sin cambiar el perfil del resto del backend.
+[profile.dev.package.sha2]
+opt-level = 3

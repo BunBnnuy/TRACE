@@ -105,6 +105,7 @@ function IncidentExportWorkspace({
   loadScreenshotThumbnail,
   onChooseDestination,
   onExportIncident,
+  onExported,
   heading = DEFAULT_HEADING,
   className,
 }: IncidentExportProps & { session: ReviewableSession }) {
@@ -440,6 +441,13 @@ function IncidentExportWorkspace({
         return;
       }
       setOutcome({ kind: "success", result });
+      if (onExported) {
+        try {
+          onExported(result);
+        } catch {
+          // La exportación ya quedó completada; un fallo de notificación no la revierte.
+        }
+      }
     } catch (error) {
       if (
         !mountedRef.current ||

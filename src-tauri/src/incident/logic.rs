@@ -20,6 +20,7 @@ use trace_incident::{
 use crate::review::{OpenedBundleRef, ReviewDraft, ReviewManager};
 
 const MAX_DESTINATIONS: usize = 16;
+const MAX_EXPORTED_PACKAGES: usize = 16;
 const MAX_TOKEN_CHARS: usize = 120;
 const MAX_DISPLAY_NAME_CHARS: usize = 120;
 const ERROR_INVALID_SOURCE_ROOT: &str = "invalid_source_root";
@@ -97,8 +98,22 @@ pub(crate) struct IncidentExportView {
     pub(crate) zip_sha256: String,
     pub(crate) session_id: String,
     pub(crate) contract_version: String,
+    /// Token opaco del paquete exportado; el an�lisis solo acepta este token,
+    /// nunca rutas del frontend.
+    pub(crate) package_token: String,
     pub(crate) selected_screenshots: Vec<IncidentExportedScreenshotView>,
     pub(crate) selected_log_entries: Vec<IncidentExportedLogEntryView>,
+}
+
+/// Referencia privada al paquete exportado que el an�lisis puede abrir por token.
+///
+/// La ruta nunca se serializa ni sale del backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExportedPackageRef {
+    pub(crate) token: String,
+    pub(crate) path: PathBuf,
+    pub(crate) session_id: String,
+    pub(crate) bundle_token: String,
 }
 
 #[derive(Default)]
@@ -106,6 +121,9 @@ struct DestinationState {
     next_token: u64,
     order: VecDeque<String>,
     paths: HashMap<String, PathBuf>,
+    next_package_token: u64,
+    package_order: VecDeque<String>,
+    packages: HashMap<String, ExportedPackageRef>,
 }
 
 /// Estado en memoria de destinos elegidos explícitamente por el usuario.
@@ -166,6 +184,83 @@ impl IncidentManager {
             .cloned()
             .ok_or_else(|| ERROR_INVALID_OUTPUT_PARENT.to_owned())
     }
+
+    /// Conserva la ruta del paquete reci�n exportado bajo un token opaco
+    /// ligado a la sesi�n y al paquete de revisi�n que lo origin�.
+    pub(crate) fn register_exported_package(
+        &self,
+        path: &Path,
+        session_id: &str,
+        bundle_token: &str,
+    ) -> String {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while guard.packages.len() >= MAX_EXPORTED_PACKAGES {
+            if let Some(oldest) = guard.package_order.pop_front() {
+                guard.packages.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        guard.next_package_token = guard.next_package_token.saturating_add(1);
+        let token = format!(
+            "analysis-package-{}-{}",
+            std::process::id(),
+            guard.next_package_token
+        );
+        guard.package_order.push_back(token.clone());
+        guard.packages.insert(
+            token.clone(),
+            ExportedPackageRef {
+                token: token.clone(),
+                path: path.to_path_buf(),
+                session_id: session_id.to_owned(),
+                bundle_token: bundle_token.to_owned(),
+            },
+        );
+        token
+    }
+
+    /// Resuelve un token opaco de paquete exportado para uso exclusivo del backend.
+    pub(crate) fn exported_package(&self, token: &str) -> Result<ExportedPackageRef, String> {
+        if token.is_empty() || token.len() > MAX_TOKEN_CHARS || token.chars().any(char::is_control)
+        {
+            return Err("invalid_analysis_token".to_owned());
+        }
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .packages
+            .get(token)
+            .cloned()
+            .ok_or_else(|| "invalid_analysis_token".to_owned())
+    }
+
+    /// Elimina los tokens de paquetes exportados asociados a una sesi�n de
+    /// revisi�n cerrada y devuelve sus tokens para invalidar el an�lisis.
+    pub(crate) fn invalidate_bundle_exports(&self, bundle_token: &str) -> Vec<String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let removed: Vec<String> = guard
+            .packages
+            .iter()
+            .filter(|(_, package)| package.bundle_token == bundle_token)
+            .map(|(token, _)| token.clone())
+            .collect();
+        for token in &removed {
+            guard.packages.remove(token);
+        }
+        guard
+            .package_order
+            .retain(|token| !removed.iter().any(|removed_token| removed_token == token));
+        removed
+    }
 }
 
 /// Exporta un incidente usando únicamente tokens opacos y la selección
@@ -203,6 +298,11 @@ pub(crate) fn export_incident_for_tokens(
     )?;
     let export = export_incident_package(&source, &request, &output_parent)
         .map_err(|error| error.code().to_owned())?;
+    let package_token = incident_manager.register_exported_package(
+        &export.package_dir,
+        &export.session_id,
+        bundle_token,
+    );
 
     Ok(IncidentExportView {
         package_dir: export.package_dir.to_string_lossy().into_owned(),
@@ -212,6 +312,7 @@ pub(crate) fn export_incident_for_tokens(
         zip_sha256: export.zip_sha256,
         session_id: export.session_id,
         contract_version: export.contract_version.to_owned(),
+        package_token,
         selected_screenshots: export
             .selected_screenshots
             .into_iter()

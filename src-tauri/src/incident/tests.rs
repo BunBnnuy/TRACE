@@ -863,6 +863,7 @@ fn exports_v02_with_latest_persisted_review_selected_png_and_verifiable_zip() {
             "contract_version",
             "package_dir",
             "package_dir_name",
+            "package_token",
             "selected_log_entries",
             "selected_screenshots",
             "session_id",

@@ -97,6 +97,11 @@ export interface IncidentExportProps {
   onChooseDestination: ChooseIncidentDestinationHandler;
   /** Exporta el incidente mediante el contrato tipado de `trace-incident`. */
   onExportIncident: ExportIncidentHandler;
+  /**
+   * Notificación opcional tras validar una exportación exitosa. El anfitrión
+   * puede usar `package_token` para habilitar el análisis del paquete.
+   */
+  onExported?: (result: IncidentExportResult) => void;
   /** Título visible; por defecto «Exportar incidente». */
   heading?: string;
   /** Clase CSS adicional para la raíz `.trace-incident-export`. */

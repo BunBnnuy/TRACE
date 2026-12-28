@@ -60,6 +60,7 @@ pub(crate) use logic::{
 pub(crate) async fn choose_cli_locations(
     window: tauri::WebviewWindow,
     state: State<'_, CliDiscoveryManager>,
+    analysis_state: State<'_, crate::analysis::AnalysisManager>,
     mode: CliLocationPickerMode,
 ) -> Result<Option<CliLocationCountView>, CliIntegrationError> {
     #[cfg(target_os = "windows")]
@@ -74,11 +75,17 @@ pub(crate) async fn choose_cli_locations(
     };
 
     let manager = state.inner().clone();
+    let analysis = analysis_state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let Some(locations) = platform::choose_locations(owner_hwnd, mode)? else {
             return Ok(None);
         };
-        manager.add_explicit_locations(locations).map(Some)
+        let view = manager.add_explicit_locations(locations.clone())?;
+        // Las ubicaciones elegidas explícitamente también alimentan la
+        // resolución del ejecutable de Claude en el análisis aunque el estado
+        // de detección se libere al salir de Configuración.
+        analysis.remember_provider_locations(&locations);
+        Ok(Some(view))
     })
     .await
     .map_err(|_| CliIntegrationError::NativeLocationPickerFailed)?

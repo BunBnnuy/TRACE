@@ -64,6 +64,10 @@ export interface AnalysisSubmission {
   request: AnalysisRequest;
   /** Texto exacto de `ModelInputPreview::context_json()` mostrado y confirmado. */
   contextJson: string;
+  /** Modelo opcional; el backend lo valida con trace-runner. */
+  model?: string;
+  /** Esfuerzo opcional; el backend lo valida con trace-runner. */
+  effort?: string;
 }
 
 /** Navegación de una cita validada hacia la evidencia del contexto. */
