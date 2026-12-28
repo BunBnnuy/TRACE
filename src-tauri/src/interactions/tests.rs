@@ -538,3 +538,248 @@ fn export_writes_new_bundle_with_png_json_markdown_and_cleans_partial_failures()
 
     let _ = fs::remove_dir_all(&base);
 }
+
+fn raw_button(name: &str) -> super::uia::logic::RawUiaControl {
+    super::uia::logic::RawUiaControl {
+        automation_id: Some("btnOk".to_owned()),
+        control_type_id: 50000,
+        name: Some(name.to_owned()),
+        is_password: false,
+        class_name: Some("Button".to_owned()),
+        state: trace_evidence::UiaState {
+            enabled: true,
+            focused: false,
+            selected: false,
+            expanded: None,
+            checked: None,
+            offscreen: false,
+            read_only: false,
+        },
+        bounds: geometry(),
+    }
+}
+
+fn captured_attempt(
+    seq: u64,
+    observed_at_ms: u64,
+    raw: super::uia::logic::RawUiaControl,
+) -> super::uia::UiaAttempt {
+    super::uia::UiaAttempt {
+        click_seq: seq,
+        observed_at_ms,
+        target_geometry: geometry(),
+        outcome: super::uia::UiaAttemptOutcome::Captured(raw),
+    }
+}
+
+#[test]
+fn uia_recorder_links_click_and_observation_events_and_degrades_missing() {
+    use trace_evidence::uia::{UiaCaptureStatus, UiaEventKind, UiaNameOmission};
+
+    let mut recorder = InteractionRecorder::new_with_uia(meta(), Some(frame([255, 0, 0])), true)
+        .expect("recorder UIA sintético");
+    recorder.record_click(click(1, 150, 2, 1), 450).unwrap();
+    recorder.record_click(click(2, 300, 0, 0), 600).unwrap();
+    assert!(recorder.record_uia_attempt(captured_attempt(1, 210, raw_button("Guardar"))));
+    assert!(!recorder.record_uia_attempt(captured_attempt(1, 220, raw_button("Duplicado"))));
+    assert!(!recorder.record_uia_attempt(super::uia::UiaAttempt {
+        click_seq: 99,
+        observed_at_ms: 230,
+        target_geometry: geometry(),
+        outcome: super::uia::UiaAttemptOutcome::Degraded(UiaCaptureStatus::Timeout),
+    }));
+    assert_eq!(recorder.uia_captured_recorded(), 1);
+    assert_eq!(recorder.uia_degraded_recorded(), 0);
+    recorder.cancel_pending(Status::Stopped);
+    recorder.stop(800, StopReason::User);
+
+    let built = recorder.build().expect("evidencia v0.3 válida");
+    assert_eq!(built.uia_captured_count, 1);
+    assert_eq!(built.uia_degraded_count, 1);
+    assert_eq!(
+        built.session.contract_version,
+        trace_evidence::interaction::InteractionContractVersion::V0_2
+    );
+    let uia = built.uia_session.as_ref().expect("sesión UIA v0.3");
+    uia.validate().expect("contrato v0.3");
+
+    let mut clicks = Vec::new();
+    let mut observations = Vec::new();
+    for event in &uia.events {
+        match &event.event {
+            UiaEventKind::Click(click) => {
+                let observation_id = click
+                    .uia_observation_id
+                    .as_ref()
+                    .expect("clic con observación referenciada")
+                    .clone();
+                clicks.push((event.event_id.clone(), event.at_ms, observation_id));
+            }
+            UiaEventKind::UiaObservation(observation) => {
+                observations.push((event.event_id.clone(), event.at_ms, observation.clone()));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(clicks.len(), 2);
+    assert_eq!(observations.len(), 2);
+    for (click_id, click_at, observation_id) in &clicks {
+        let (obs_id, obs_at, observation) = observations
+            .iter()
+            .find(|(obs_id, _, _)| obs_id == observation_id)
+            .expect("observación recíproca");
+        assert_eq!(&observation.click_event_id, click_id);
+        assert_eq!(obs_id, observation_id);
+        assert!(*obs_at >= *click_at);
+    }
+    let first = &observations[0].2;
+    assert_eq!(first.status, UiaCaptureStatus::Captured);
+    let control = first.control.as_ref().expect("control capturado");
+    assert_eq!(control.control_type, "Button");
+    assert_eq!(control.automation_id.as_deref(), Some("btnOk"));
+    assert_eq!(control.name.as_deref(), Some("Guardar"));
+    assert_eq!(control.name_omitted, None);
+    assert_eq!((control.rect.x, control.rect.y), (0, 0));
+    assert_eq!((control.rect.width, control.rect.height), (4, 4));
+
+    let second = &observations[1].2;
+    assert_eq!(second.status, UiaCaptureStatus::Stopped);
+    assert!(second.control.is_none());
+    assert_eq!(second.control.as_ref().and_then(|c| c.name_omitted), None);
+    let _ = UiaNameOmission::PasswordField;
+
+    let json = uia.to_json().expect("JSON v0.3");
+    assert!(json.contains("\"contract_version\": \"0.3\""));
+    assert!(!json.contains("\"value\""));
+    assert!(!json.contains("-120"));
+    assert!(json.contains("\"click_event_id\""));
+    assert!(json.contains("\"uia_observation_id\""));
+    let markdown = uia.to_markdown().expect("Markdown v0.3");
+    assert!(markdown.contains("**Estado UIA:** capturado"));
+    assert!(markdown.contains("**Estado UIA:** no disponible (`stopped`)"));
+}
+
+#[test]
+fn uia_v03_export_writes_bundle_and_excludes_password_text() {
+    use trace_evidence::uia::{UiaCaptureStatus, UiaEventKind, UiaNameOmission};
+
+    let mut recorder = InteractionRecorder::new_with_uia(meta(), Some(frame([255, 0, 0])), true)
+        .expect("recorder UIA sintético");
+    recorder.record_click(click(1, 100, 1, 1), 400).unwrap();
+    let mut raw = raw_button("password=secreto-sintetico");
+    raw.control_type_id = 50004;
+    raw.is_password = true;
+    raw.class_name = Some("Edit".to_owned());
+    raw.automation_id = Some("token=valor-sintetico".to_owned());
+    assert!(recorder.record_uia_attempt(captured_attempt(1, 150, raw)));
+    recorder.cancel_pending(Status::Stopped);
+    recorder.stop(500, StopReason::User);
+    let built = recorder.build().expect("evidencia v0.3 válida");
+    let uia = built.uia_session.as_ref().expect("sesión UIA");
+    let json = uia.to_json().expect("JSON v0.3");
+    assert!(!json.contains("secreto-sintetico"));
+    assert!(!json.contains("valor-sintetico"));
+    assert!(!json.contains("\"value\""));
+    let control = uia
+        .events
+        .iter()
+        .find_map(|event| match &event.event {
+            UiaEventKind::UiaObservation(observation)
+                if observation.status == UiaCaptureStatus::Captured =>
+            {
+                observation.control.as_ref()
+            }
+            _ => None,
+        })
+        .expect("control capturado");
+    assert_eq!(control.name, None);
+    assert_eq!(control.name_omitted, Some(UiaNameOmission::PasswordField));
+    assert_eq!(control.automation_id, None);
+
+    let base = std::env::temp_dir().join(format!(
+        "trace-uia-unit-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir(&base).expect("directorio temporal sintético");
+    let finished = FinishedSession {
+        built,
+        duration_ms: 500,
+    };
+    let exported = export_bundle(&base, &finished).expect("exportación v0.3");
+    assert_eq!(exported.contract_version, "0.3");
+    assert_eq!(exported.uia_observation_count, 1);
+    assert_eq!(exported.uia_captured_count, 1);
+    assert_eq!(exported.uia_degraded_count, 0);
+    let dir = base.join(&exported.session_id);
+    let json_file = fs::read_to_string(dir.join("session.json")).unwrap();
+    let md_file = fs::read_to_string(dir.join("session.md")).unwrap();
+    assert!(json_file.contains("\"contract_version\": \"0.3\""));
+    assert!(json_file.contains("\"name_omitted\": \"password_field\""));
+    assert!(!json_file.contains("secreto-sintetico"));
+    assert!(!md_file.contains("secreto-sintetico"));
+    assert!(md_file.contains("password_field"));
+    assert!(dir.join("screenshots/01-inicial.png").is_file());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn uia_disabled_keeps_v02_evidence_and_ignores_uia_attempts() {
+    let mut recorder = recorder_with_initial();
+    recorder.record_click(click(1, 100, 1, 1), 400).unwrap();
+    assert!(!recorder.record_uia_attempt(captured_attempt(1, 120, raw_button("Ignorado"))));
+    recorder.cancel_pending(Status::Stopped);
+    recorder.stop(500, StopReason::User);
+    let built = recorder.build().expect("evidencia v0.2");
+    assert!(built.uia_session.is_none());
+    assert_eq!(built.uia_captured_count, 0);
+    assert_eq!(built.uia_degraded_count, 0);
+    assert!(built.session.to_json().unwrap().contains("\"0.2\""));
+    assert!(!built.session.to_json().unwrap().contains("uia_observation"));
+}
+
+#[test]
+fn uia_degraded_statuses_are_preserved_without_control() {
+    use trace_evidence::uia::{UiaCaptureStatus, UiaEventKind};
+
+    for status in [
+        UiaCaptureStatus::Timeout,
+        UiaCaptureStatus::Unsupported,
+        UiaCaptureStatus::TargetChanged,
+        UiaCaptureStatus::ProviderError,
+        UiaCaptureStatus::QueueFull,
+    ] {
+        let mut recorder =
+            InteractionRecorder::new_with_uia(meta(), Some(frame([0, 255, 0])), true)
+                .expect("recorder UIA sintético");
+        recorder.record_click(click(1, 100, 1, 1), 400).unwrap();
+        assert!(recorder.record_uia_attempt(super::uia::UiaAttempt {
+            click_seq: 1,
+            observed_at_ms: 130,
+            target_geometry: geometry(),
+            outcome: super::uia::UiaAttemptOutcome::Degraded(status),
+        }));
+        recorder.cancel_pending(Status::Stopped);
+        recorder.stop(500, StopReason::User);
+        let built = recorder.build().expect("evidencia degradada válida");
+        assert_eq!(built.uia_captured_count, 0);
+        assert_eq!(built.uia_degraded_count, 1);
+        let uia = built.uia_session.as_ref().expect("sesión UIA");
+        let observation = uia
+            .events
+            .iter()
+            .find_map(|event| match &event.event {
+                UiaEventKind::UiaObservation(observation) => Some(observation),
+                _ => None,
+            })
+            .expect("observación");
+        assert_eq!(observation.status, status);
+        assert!(observation.control.is_none());
+        let json = uia.to_json().unwrap();
+        assert!(json.contains(&format!("\"status\": \"{}\"", status.as_str())));
+        assert!(!json.contains("\"control\""));
+    }
+}

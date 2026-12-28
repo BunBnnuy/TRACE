@@ -58,6 +58,10 @@ export interface InteractionExportResult {
   clickCount: number;
   durationMs: number;
   capturedAt: string;
+  contractVersion: string;
+  uiaObservationCount: number;
+  uiaCapturedCount: number;
+  uiaDegradedCount: number;
 }
 
 export interface InteractionState {
@@ -73,10 +77,14 @@ export interface InteractionState {
   notice: string | null;
   stopReason: InteractionStopReason | null;
   exported: InteractionExportResult | null;
+  uiaEnabled: boolean;
+  uiaCaptured: number;
+  uiaDegraded: number;
 }
 
 export interface StartInteractionRequest {
   handle: string;
   processId: number;
   destination: string;
+  uiaEnabled?: boolean;
 }

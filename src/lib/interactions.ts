@@ -33,6 +33,9 @@ export function idleInteractionState(): InteractionState {
     notice: null,
     stopReason: null,
     exported: null,
+    uiaEnabled: false,
+    uiaCaptured: 0,
+    uiaDegraded: 0,
   };
 }
 

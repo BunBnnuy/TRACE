@@ -3,7 +3,7 @@
 //! y exportación local. Sin dependencias de UI ni de hooks de Windows para
 //! poder probarla con datos sintéticos.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -14,6 +14,11 @@ use trace_evidence::interaction::{
     ClickEvent, ClickHit, InteractionContractVersion, InteractionEventKind, InteractionPolicy,
     InteractionSession, InteractionTimelineEvent, PointerButton,
 };
+use trace_evidence::uia::{
+    export_uia_json, export_uia_markdown, UiaCaptureStatus, UiaClickEvent, UiaContractVersion,
+    UiaControl, UiaEventKind, UiaInteractionSession, UiaObservationEvent, UiaPolicy,
+    UiaTimelineEvent,
+};
 use trace_evidence::{
     CapturePolicy, ContractError, Identifier, MarkerEvent, MarkerKind, RelativePngPath, Screenshot,
     ScreenshotEvent, Sha256Digest, TargetApplication, Timestamp, WindowsEnvironment, MAX_EVENTS,
@@ -21,6 +26,9 @@ use trace_evidence::{
 };
 
 use crate::capture;
+
+use super::uia::logic::FinalizedUiaAttempt;
+use super::uia::{finalize_attempt, UiaAttempt};
 
 /// Límite operativo de clics por sesión para dejar margen a marcadores y
 /// capturas dentro de `MAX_EVENTS`.
@@ -165,6 +173,7 @@ struct PendingAfter {
 
 #[derive(Debug, Clone)]
 struct StoredClick {
+    seq: u64,
     button: PointerButton,
     x: u32,
     y: u32,
@@ -209,6 +218,9 @@ pub struct BuiltInteraction {
     pub frames: Vec<ExportFrame>,
     pub click_count: u32,
     pub screenshot_count: u32,
+    pub uia_session: Option<UiaInteractionSession>,
+    pub uia_captured_count: u32,
+    pub uia_degraded_count: u32,
 }
 
 /// Sesión detenida pendiente de exportación.
@@ -231,6 +243,10 @@ pub struct InteractionExportResult {
     pub click_count: u32,
     pub duration_ms: u64,
     pub captured_at: String,
+    pub contract_version: String,
+    pub uia_observation_count: u32,
+    pub uia_captured_count: u32,
+    pub uia_degraded_count: u32,
 }
 
 /// Acumulador de eventos, capturas y vínculos de una sesión manual.
@@ -248,11 +264,23 @@ pub struct InteractionRecorder {
     pending: Option<PendingAfter>,
     clicks_recorded: u32,
     initial_capture_available: bool,
+    uia_enabled: bool,
+    uia_attempts: HashMap<u64, FinalizedUiaAttempt>,
+    click_seqs: HashSet<u64>,
 }
 
 impl InteractionRecorder {
     /// Crea el registro con marcador de inicio y captura inicial opcional.
     pub fn new(meta: SessionMeta, initial: Option<FrameImage>) -> Result<Self, String> {
+        Self::new_with_uia(meta, initial, false)
+    }
+
+    /// Crea el registro indicando si la sesión activó UIA de forma opt-in.
+    pub fn new_with_uia(
+        meta: SessionMeta,
+        initial: Option<FrameImage>,
+        uia_enabled: bool,
+    ) -> Result<Self, String> {
         let mut recorder = Self {
             session_id: meta.session_id,
             title: meta.title,
@@ -267,6 +295,9 @@ impl InteractionRecorder {
             pending: None,
             clicks_recorded: 0,
             initial_capture_available: false,
+            uia_enabled,
+            uia_attempts: HashMap::new(),
+            click_seqs: HashSet::new(),
         };
         recorder.events.push(RecordedEvent::Marker {
             at_ms: 0,
@@ -297,6 +328,24 @@ impl InteractionRecorder {
         self.clicks_recorded
     }
 
+    pub fn uia_captured_recorded(&self) -> u32 {
+        self.uia_attempts
+            .values()
+            .filter(|attempt| {
+                attempt.status == UiaCaptureStatus::Captured && attempt.control.is_some()
+            })
+            .count() as u32
+    }
+
+    pub fn uia_degraded_recorded(&self) -> u32 {
+        self.uia_attempts
+            .values()
+            .filter(|attempt| {
+                attempt.status != UiaCaptureStatus::Captured || attempt.control.is_none()
+            })
+            .count() as u32
+    }
+
     pub fn pending_deadline_ms(&self) -> Option<u64> {
         self.pending.as_ref().map(|pending| pending.deadline_ms)
     }
@@ -315,7 +364,17 @@ impl InteractionRecorder {
         click: AcceptedClick,
         deadline_ms: u64,
     ) -> Result<(), RecordClickError> {
-        if self.clicks_recorded >= MAX_INTERACTION_CLICKS || self.events.len() + 4 > MAX_EVENTS {
+        let uia_observations = if self.uia_enabled {
+            usize::try_from(self.clicks_recorded.saturating_add(1)).unwrap_or(usize::MAX)
+        } else {
+            0
+        };
+        let projected_events = self
+            .events
+            .len()
+            .saturating_add(3)
+            .saturating_add(uia_observations);
+        if self.clicks_recorded >= MAX_INTERACTION_CLICKS || projected_events > MAX_EVENTS {
             return Err(RecordClickError::LimitReached);
         }
         if self.pending.is_some() {
@@ -332,6 +391,7 @@ impl InteractionRecorder {
         self.events.push(RecordedEvent::Click {
             at_ms: click.at_ms,
             click: StoredClick {
+                seq: click.seq,
                 button: click.button,
                 x: click.x,
                 y: click.y,
@@ -345,6 +405,7 @@ impl InteractionRecorder {
             },
         });
         self.clicks_recorded = self.clicks_recorded.saturating_add(1);
+        self.click_seqs.insert(click.seq);
         self.pending = Some(PendingAfter {
             event_index: index,
             deadline_ms,
@@ -353,6 +414,21 @@ impl InteractionRecorder {
             seq: click.seq,
         });
         Ok(())
+    }
+
+    /// Asocia el resultado UIA de un clic ya registrado. Ignora duplicados y
+    /// secuencias desconocidas; nunca modifica el estado de la sesión.
+    pub fn record_uia_attempt(&mut self, attempt: UiaAttempt) -> bool {
+        if !self.uia_enabled {
+            return false;
+        }
+        let seq = attempt.click_seq;
+        if !self.click_seqs.contains(&seq) || self.uia_attempts.contains_key(&seq) {
+            return false;
+        }
+        let finalized = finalize_attempt(attempt);
+        self.uia_attempts.insert(seq, finalized);
+        true
     }
 
     /// Cancela la captura posterior pendiente con un estado no ambiguo.
@@ -501,7 +577,18 @@ impl InteractionRecorder {
             };
             self.cancel_pending(status);
         }
-        if self.events.len() < MAX_EVENTS {
+        let uia_observations = if self.uia_enabled {
+            usize::try_from(self.clicks_recorded).unwrap_or(usize::MAX)
+        } else {
+            0
+        };
+        if self
+            .events
+            .len()
+            .saturating_add(uia_observations)
+            .saturating_add(1)
+            <= MAX_EVENTS
+        {
             self.events.push(RecordedEvent::Marker {
                 at_ms,
                 kind: MarkerKind::End,
@@ -517,12 +604,15 @@ impl InteractionRecorder {
         }
         let click_count = self.clicks_recorded;
         let screenshot_count = self.screenshots.len() as u32;
+        let uia_enabled = self.uia_enabled;
+        let uia_attempts = self.uia_attempts;
         let mut records = self.events;
-        records.sort_by_key(|event| match event {
-            RecordedEvent::Marker { at_ms, .. }
-            | RecordedEvent::Screenshot { at_ms, .. }
-            | RecordedEvent::Click { at_ms, .. } => *at_ms,
-        });
+        records.sort_by_key(record_at_ms);
+        let uia_records = if uia_enabled {
+            Some(records.clone())
+        } else {
+            None
+        };
         let mut events = Vec::with_capacity(records.len());
         for record in records {
             match record {
@@ -542,20 +632,7 @@ impl InteractionRecorder {
                     });
                 }
                 RecordedEvent::Click { at_ms, click } => {
-                    let status = click.after_status.unwrap_or(AfterCaptureStatus::Stopped);
-                    let after_capture = if status == AfterCaptureStatus::Linked {
-                        AfterCaptureInfo {
-                            status,
-                            screenshot_id: click.after_screenshot_id,
-                            captured_at_ms: click.after_captured_at_ms,
-                        }
-                    } else {
-                        AfterCaptureInfo {
-                            status,
-                            screenshot_id: None,
-                            captured_at_ms: None,
-                        }
-                    };
+                    let after_capture = click_after_capture(&click);
                     events.push(InteractionTimelineEvent {
                         at_ms,
                         event: InteractionEventKind::Click(ClickEvent {
@@ -587,11 +664,34 @@ impl InteractionRecorder {
         };
         let sanitized = session.sanitized();
         sanitized.validate()?;
+
+        let (uia_session, uia_captured_count, uia_degraded_count) =
+            if let Some(records) = uia_records {
+                let uia_session = build_uia_session(&sanitized, &records, &uia_attempts)?;
+                let mut captured = 0u32;
+                let mut degraded = 0u32;
+                for timeline_event in &uia_session.events {
+                    if let UiaEventKind::UiaObservation(observation) = &timeline_event.event {
+                        if observation.status == UiaCaptureStatus::Captured {
+                            captured = captured.saturating_add(1);
+                        } else {
+                            degraded = degraded.saturating_add(1);
+                        }
+                    }
+                }
+                (Some(uia_session), captured, degraded)
+            } else {
+                (None, 0, 0)
+            };
+
         Ok(BuiltInteraction {
             session: sanitized,
             frames: self.frames,
             click_count,
             screenshot_count,
+            uia_session,
+            uia_captured_count,
+            uia_degraded_count,
         })
     }
 
@@ -649,8 +749,19 @@ impl InteractionRecorder {
     }
 
     fn push_marker(&mut self, at_ms: u64, kind: MarkerKind, label: &str) {
-        // Reserva espacio para el marcador de fin.
-        if self.events.len() + 2 > MAX_EVENTS {
+        // Reserva espacio para el marcador de fin y las observaciones UIA.
+        let uia_observations = if self.uia_enabled {
+            usize::try_from(self.clicks_recorded).unwrap_or(usize::MAX)
+        } else {
+            0
+        };
+        if self
+            .events
+            .len()
+            .saturating_add(uia_observations)
+            .saturating_add(2)
+            > MAX_EVENTS
+        {
             return;
         }
         self.events.push(RecordedEvent::Marker {
@@ -659,6 +770,221 @@ impl InteractionRecorder {
             label: label.to_owned(),
         });
     }
+}
+
+fn record_at_ms(record: &RecordedEvent) -> u64 {
+    match record {
+        RecordedEvent::Marker { at_ms, .. }
+        | RecordedEvent::Screenshot { at_ms, .. }
+        | RecordedEvent::Click { at_ms, .. } => *at_ms,
+    }
+}
+
+fn click_after_capture(click: &StoredClick) -> AfterCaptureInfo {
+    let status = click.after_status.unwrap_or(AfterCaptureStatus::Stopped);
+    if status == AfterCaptureStatus::Linked {
+        AfterCaptureInfo {
+            status,
+            screenshot_id: click.after_screenshot_id.clone(),
+            captured_at_ms: click.after_captured_at_ms,
+        }
+    } else {
+        AfterCaptureInfo {
+            status,
+            screenshot_id: None,
+            captured_at_ms: None,
+        }
+    }
+}
+
+enum TempUiaKind {
+    Marker {
+        kind: MarkerKind,
+        label: String,
+    },
+    Screenshot {
+        screenshot_id: Identifier,
+    },
+    Click {
+        seq: u64,
+        click: UiaClickEvent,
+    },
+    Observation {
+        seq: u64,
+        status: UiaCaptureStatus,
+        control: Option<UiaControl>,
+    },
+}
+
+struct TempUiaEvent {
+    at_ms: u64,
+    order: usize,
+    kind: TempUiaKind,
+}
+
+fn build_uia_session(
+    base: &InteractionSession,
+    records: &[RecordedEvent],
+    attempts: &HashMap<u64, FinalizedUiaAttempt>,
+) -> Result<UiaInteractionSession, ContractError> {
+    let mut temp = Vec::with_capacity(records.len() * 2);
+    for (index, record) in records.iter().enumerate() {
+        let base_order = index * 2;
+        match record {
+            RecordedEvent::Marker { at_ms, kind, label } => {
+                temp.push(TempUiaEvent {
+                    at_ms: *at_ms,
+                    order: base_order,
+                    kind: TempUiaKind::Marker {
+                        kind: *kind,
+                        label: label.clone(),
+                    },
+                });
+            }
+            RecordedEvent::Screenshot {
+                at_ms,
+                screenshot_id,
+            } => {
+                temp.push(TempUiaEvent {
+                    at_ms: *at_ms,
+                    order: base_order,
+                    kind: TempUiaKind::Screenshot {
+                        screenshot_id: screenshot_id.clone(),
+                    },
+                });
+            }
+            RecordedEvent::Click { at_ms, click } => {
+                let after_capture = click_after_capture(click);
+                temp.push(TempUiaEvent {
+                    at_ms: *at_ms,
+                    order: base_order,
+                    kind: TempUiaKind::Click {
+                        seq: click.seq,
+                        click: UiaClickEvent {
+                            button: click.button,
+                            x: click.x,
+                            y: click.y,
+                            target_width: click.target_width,
+                            target_height: click.target_height,
+                            hit: click.hit,
+                            before_screenshot_id: click.before_screenshot_id.clone(),
+                            after_capture,
+                            uia_observation_id: None,
+                        },
+                    },
+                });
+                let (status, control, observed_at) = match attempts.get(&click.seq) {
+                    Some(attempt) => {
+                        let status = if attempt.status == UiaCaptureStatus::Captured
+                            && attempt.control.is_none()
+                        {
+                            UiaCaptureStatus::ProviderError
+                        } else {
+                            attempt.status
+                        };
+                        let control = if status == UiaCaptureStatus::Captured {
+                            attempt.control.clone()
+                        } else {
+                            None
+                        };
+                        (status, control, attempt.observed_at_ms.max(*at_ms))
+                    }
+                    None => (UiaCaptureStatus::Stopped, None, *at_ms),
+                };
+                temp.push(TempUiaEvent {
+                    at_ms: observed_at,
+                    order: base_order + 1,
+                    kind: TempUiaKind::Observation {
+                        seq: click.seq,
+                        status,
+                        control,
+                    },
+                });
+            }
+        }
+    }
+    temp.sort_by_key(|event| (event.at_ms, event.order));
+
+    let mut click_ids: HashMap<u64, Identifier> = HashMap::new();
+    let mut observation_ids: HashMap<u64, Identifier> = HashMap::new();
+    let mut numbered = Vec::with_capacity(temp.len());
+    for (index, entry) in temp.into_iter().enumerate() {
+        let event_id = Identifier::new(format!("evt_{:04}", index + 1))?;
+        match &entry.kind {
+            TempUiaKind::Click { seq, .. } => {
+                click_ids.insert(*seq, event_id.clone());
+            }
+            TempUiaKind::Observation { seq, .. } => {
+                observation_ids.insert(*seq, event_id.clone());
+            }
+            TempUiaKind::Marker { .. } | TempUiaKind::Screenshot { .. } => {}
+        }
+        numbered.push((event_id, entry));
+    }
+
+    let mut events = Vec::with_capacity(numbered.len());
+    for (event_id, entry) in numbered {
+        let at_ms = entry.at_ms;
+        let event = match entry.kind {
+            TempUiaKind::Marker { kind, label } => {
+                UiaEventKind::Marker(MarkerEvent { kind, label })
+            }
+            TempUiaKind::Screenshot { screenshot_id } => {
+                UiaEventKind::Screenshot(ScreenshotEvent { screenshot_id })
+            }
+            TempUiaKind::Click { seq, mut click } => {
+                let observation_id = observation_ids.get(&seq).cloned().ok_or(
+                    ContractError::InvalidInteraction {
+                        field: "click.uia_observation_id",
+                        reason: "falta la observación UIA asociada al clic",
+                    },
+                )?;
+                click.uia_observation_id = Some(observation_id);
+                UiaEventKind::Click(click)
+            }
+            TempUiaKind::Observation {
+                seq,
+                status,
+                control,
+            } => {
+                let click_event_id =
+                    click_ids
+                        .get(&seq)
+                        .cloned()
+                        .ok_or(ContractError::InvalidInteraction {
+                            field: "uia_observation.click_event_id",
+                            reason: "la observación UIA no tiene clic asociado",
+                        })?;
+                UiaEventKind::UiaObservation(UiaObservationEvent {
+                    click_event_id,
+                    status,
+                    control,
+                })
+            }
+        };
+        events.push(UiaTimelineEvent {
+            event_id,
+            at_ms,
+            event,
+        });
+    }
+
+    let session = UiaInteractionSession {
+        contract_version: UiaContractVersion::V0_3,
+        session_id: base.session_id.clone(),
+        title: base.title.clone(),
+        captured_at: base.captured_at.clone(),
+        environment: base.environment.clone(),
+        application: base.application.clone(),
+        capture_policy: base.capture_policy.clone(),
+        interaction_policy: base.interaction_policy.clone(),
+        uia_policy: UiaPolicy::default(),
+        screenshots: base.screenshots.clone(),
+        events,
+    };
+    let sanitized = session.sanitized();
+    sanitized.validate()?;
+    Ok(sanitized)
 }
 
 /// Error al intentar registrar un clic por límites de evidencia.
@@ -685,17 +1011,53 @@ pub fn export_bundle(
     finished: &FinishedSession,
 ) -> Result<InteractionExportResult, String> {
     let mut session = finished.built.session.clone();
+    let mut uia_session = finished.built.uia_session.clone();
     let stamp = capture::stamp_from_timestamp(&session.captured_at)?;
     let (bundle_dir, bundle_name, mut partial) = capture::reserve_bundle_dir(destination, &stamp)?;
 
     let write_result = (|| -> Result<InteractionExportResult, String> {
-        session.session_id = Identifier::new(bundle_name.clone()).map_err(|_| {
-            "No se pudo generar un identificador de sesión válido. No se guardó ningún archivo."
-                .to_owned()
-        })?;
-        session
-            .validate()
-            .map_err(|error| format!("La evidencia no cumple el contrato v0.2 ({error})."))?;
+        let (session_json, session_markdown, contract_version, captured_at_text) =
+            if let Some(uia) = uia_session.as_mut() {
+                uia.session_id = Identifier::new(bundle_name.clone()).map_err(|_| {
+                "No se pudo generar un identificador de sesión válido. No se guardó ningún archivo."
+                    .to_owned()
+            })?;
+                uia.validate().map_err(|error| {
+                    format!("La evidencia no cumple el contrato v0.3 ({error}).")
+                })?;
+                let json = export_uia_json(uia).map_err(|error| {
+                    format!("No se pudo exportar session.json según el contrato v0.3 ({error}).")
+                })?;
+                let markdown = export_uia_markdown(uia).map_err(|error| {
+                    format!("No se pudo exportar session.md según el contrato v0.3 ({error}).")
+                })?;
+                (
+                    json,
+                    markdown,
+                    "0.3".to_owned(),
+                    uia.captured_at.to_string(),
+                )
+            } else {
+                session.session_id = Identifier::new(bundle_name.clone()).map_err(|_| {
+                "No se pudo generar un identificador de sesión válido. No se guardó ningún archivo."
+                    .to_owned()
+            })?;
+                session.validate().map_err(|error| {
+                    format!("La evidencia no cumple el contrato v0.2 ({error}).")
+                })?;
+                let json = export_interaction_json(&session).map_err(|error| {
+                    format!("No se pudo exportar session.json según el contrato v0.2 ({error}).")
+                })?;
+                let markdown = export_interaction_markdown(&session).map_err(|error| {
+                    format!("No se pudo exportar session.md según el contrato v0.2 ({error}).")
+                })?;
+                (
+                    json,
+                    markdown,
+                    "0.2".to_owned(),
+                    session.captured_at.to_string(),
+                )
+            };
 
         let frames_by_id: HashMap<&str, &ExportFrame> = finished
             .built
@@ -726,13 +1088,6 @@ pub fn export_bundle(
             );
         }
 
-        let session_json = export_interaction_json(&session).map_err(|error| {
-            format!("No se pudo exportar session.json según el contrato v0.2 ({error}).")
-        })?;
-        let session_markdown = export_interaction_markdown(&session).map_err(|error| {
-            format!("No se pudo exportar session.md según el contrato v0.2 ({error}).")
-        })?;
-
         let screenshots_dir = bundle_dir.join("screenshots");
         if !ordered_frames.is_empty() {
             fs::create_dir(&screenshots_dir).map_err(|_| write_failure_message())?;
@@ -759,6 +1114,7 @@ pub fn export_bundle(
         capture::write_new_file(&markdown_path, session_markdown.as_bytes())
             .map_err(|_| write_failure_message())?;
 
+        let is_uia = contract_version == "0.3";
         Ok(InteractionExportResult {
             bundle_directory: capture::path_to_string(&bundle_dir),
             session_id: bundle_name.clone(),
@@ -768,7 +1124,23 @@ pub fn export_bundle(
             screenshot_count: finished.built.screenshot_count,
             click_count: finished.built.click_count,
             duration_ms: finished.duration_ms,
-            captured_at: session.captured_at.to_string(),
+            captured_at: captured_at_text,
+            contract_version,
+            uia_observation_count: if is_uia {
+                finished.built.click_count
+            } else {
+                0
+            },
+            uia_captured_count: if is_uia {
+                finished.built.uia_captured_count
+            } else {
+                0
+            },
+            uia_degraded_count: if is_uia {
+                finished.built.uia_degraded_count
+            } else {
+                0
+            },
         })
     })();
 

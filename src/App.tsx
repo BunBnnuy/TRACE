@@ -90,6 +90,7 @@ function App() {
   const [interaction, setInteraction] = useState<InteractionState>(() => idleInteractionState());
   const [interactionBusy, setInteractionBusy] = useState(false);
   const [interactionError, setInteractionError] = useState<string | null>(null);
+  const [uiaEnabled, setUiaEnabled] = useState(false);
 
   const requestIdRef = useRef(0);
   const selectedHandleRef = useRef<string | null>(null);
@@ -210,6 +211,12 @@ function App() {
       cancelled = true;
       window.clearInterval(interval);
     };
+  }, [interaction.phase]);
+
+  useEffect(() => {
+    if (interaction.phase === "idle") {
+      setUiaEnabled(false);
+    }
   }, [interaction.phase]);
 
   const handleRefresh = useCallback(() => {
@@ -364,10 +371,11 @@ function App() {
           handle: selectedWindow.handle,
           processId: selectedWindow.processId,
           destination,
+          uiaEnabled,
         }),
       "No se pudo iniciar la sesión manual. No se inició la observación.",
     );
-  }, [selectedWindow, destination, runInteractionAction]);
+  }, [selectedWindow, destination, uiaEnabled, runInteractionAction]);
 
   const handlePauseInteraction = useCallback(() => {
     void runInteractionAction(
@@ -517,6 +525,8 @@ function App() {
                 isChoosingDestination={isChoosingDestination}
                 isBusy={interactionBusy}
                 errorMessage={interactionError}
+                uiaEnabled={uiaEnabled}
+                onToggleUia={setUiaEnabled}
                 onChooseDestination={() => {
                   void handleChooseDestination();
                 }}

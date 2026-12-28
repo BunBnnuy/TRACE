@@ -141,7 +141,7 @@ pub(crate) fn target_liveness(
     TargetLiveness::Alive
 }
 
-fn window_identity_alive(hwnd: HWND, process_id: u32) -> bool {
+pub(super) fn window_identity_alive(hwnd: HWND, process_id: u32) -> bool {
     // SAFETY: consultas de solo lectura sobre el HWND del objetivo.
     unsafe {
         if !IsWindow(Some(hwnd)).as_bool() {
@@ -152,7 +152,7 @@ fn window_identity_alive(hwnd: HWND, process_id: u32) -> bool {
     }
 }
 
-fn foreground_is_target(hwnd: HWND) -> bool {
+pub(super) fn foreground_is_target(hwnd: HWND) -> bool {
     // SAFETY: consulta de solo lectura del primer plano actual.
     unsafe {
         let foreground = GetForegroundWindow();
@@ -161,7 +161,7 @@ fn foreground_is_target(hwnd: HWND) -> bool {
 }
 
 /// Rectángulo visible del objetivo, alineado con el recorte de `PrintWindow`.
-fn visible_rect_for_hwnd(hwnd: HWND) -> Option<ScreenRect> {
+pub(super) fn visible_rect_for_hwnd(hwnd: HWND) -> Option<ScreenRect> {
     // SAFETY: consultas de solo lectura sobre un HWND validado.
     unsafe {
         let mut window = RECT::default();

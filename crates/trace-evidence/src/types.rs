@@ -177,14 +177,13 @@ fn validate_timestamp(value: &str) -> Result<(), ContractError> {
         return Err(ContractError::InvalidTimestamp);
     }
     let fraction = &bytes[19..bytes.len() - 1];
-    if !fraction.is_empty() {
-        if fraction.len() < 2
+    if !fraction.is_empty()
+        && (fraction.len() < 2
             || fraction.len() > 10
             || fraction[0] != b'.'
-            || !all_digits(&fraction[1..])
-        {
-            return Err(ContractError::InvalidTimestamp);
-        }
+            || !all_digits(&fraction[1..]))
+    {
+        return Err(ContractError::InvalidTimestamp);
     }
     if !all_digits(&bytes[0..4])
         || !all_digits(&bytes[5..7])

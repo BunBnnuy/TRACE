@@ -33,6 +33,7 @@ pub mod interaction;
 pub mod model;
 pub mod redact;
 pub mod types;
+pub mod uia;
 
 pub use error::ContractError;
 pub use export::{export_json, export_markdown};
@@ -53,4 +54,10 @@ pub use redact::{filter_text, has_sensitive_content, redact_sensitive, REDACTED}
 pub use types::{
     ContractVersion, Identifier, RelativePngPath, Sha256Digest, Timestamp, MAX_IDENTIFIER_CHARS,
     MAX_PNG_PATH_SEGMENTS, MAX_PNG_SEGMENT_CHARS, MAX_RELATIVE_PNG_PATH_CHARS,
+};
+pub use uia::{
+    export_uia_json, export_uia_markdown, is_editable_control_type, is_supported_control_type,
+    UiaCaptureStatus, UiaClickEvent, UiaContractVersion, UiaControl, UiaControlRect, UiaEventKind,
+    UiaInteractionSession, UiaNameOmission, UiaObservationEvent, UiaPolicy, UiaTargetScope,
+    UiaTimelineEvent,
 };

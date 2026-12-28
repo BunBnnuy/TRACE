@@ -22,6 +22,8 @@ interface InteractionPanelProps {
   isChoosingDestination: boolean;
   isBusy: boolean;
   errorMessage: string | null;
+  uiaEnabled: boolean;
+  onToggleUia: (enabled: boolean) => void;
   onChooseDestination: () => void;
   onStart: () => void;
   onPause: () => void;
@@ -64,6 +66,8 @@ export function InteractionPanel({
   isChoosingDestination,
   isBusy,
   errorMessage,
+  uiaEnabled,
+  onToggleUia,
   onChooseDestination,
   onStart,
   onPause,
@@ -93,6 +97,7 @@ export function InteractionPanel({
       : selectedWindow
         ? `${getProcessLabel(selectedWindow)} · PID ${selectedWindow.processId}`
         : null;
+  const uiaChecked = locked ? state.uiaEnabled : uiaEnabled;
 
   const statusPill =
     isActive
@@ -163,6 +168,36 @@ export function InteractionPanel({
           </p>
         </div>
 
+        <div className="capture-field">
+          <label
+            style={{
+              display: "flex",
+              alignItems: "flex-start",
+              gap: "8px",
+              cursor: locked || isBusy ? "default" : "pointer",
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={uiaChecked}
+              disabled={locked || isBusy}
+              onChange={(event) => onToggleUia(event.target.checked)}
+              aria-describedby="interaction-uia-help"
+              style={{ marginTop: "2px" }}
+            />
+            <span className="capture-field__label">
+              UI Automation (opcional, opt-in)
+            </span>
+          </label>
+          <p className="capture-field__help" id="interaction-uia-help">
+            Desactivado por defecto. Asocia a cada clic AutomationId, tipo, nombre seguro,
+            estado y rectángulo relativo del control objetivo, limitado a su ventana/PID.
+            Nunca lee valores; excluye texto sensible, contraseñas y nombres de campos
+            editables. Si UIA no está disponible o falla, la observación se exporta como
+            degradada.
+          </p>
+        </div>
+
         <p
           className={`capture-target${isMinimized && isIdle ? " capture-target--warn" : ""}`}
           role={isMinimized && isIdle ? "alert" : undefined}
@@ -214,6 +249,9 @@ export function InteractionPanel({
             <span className="interaction-live__stats">
               {state.clicks} {state.clicks === 1 ? "clic" : "clics"} · {state.screenshots}{" "}
               {state.screenshots === 1 ? "captura" : "capturas"}
+              {state.uiaEnabled
+                ? ` · UIA: ${state.uiaCaptured} con control · ${state.uiaDegraded} degradadas`
+                : ""}
             </span>
           </div>
         )}
@@ -229,6 +267,9 @@ export function InteractionPanel({
             <span className="interaction-live__stats">
               {state.clicks} {state.clicks === 1 ? "clic" : "clics"} · {state.screenshots}{" "}
               {state.screenshots === 1 ? "captura" : "capturas"}
+              {state.uiaEnabled
+                ? ` · UIA: ${state.uiaCaptured} con control · ${state.uiaDegraded} degradadas`
+                : ""}
             </span>
           </div>
         )}
@@ -242,6 +283,13 @@ export function InteractionPanel({
               <strong>Evidencia exportada</strong>
               <span className="capture-success__dims">
                 {state.exported.clickCount} clics · {state.exported.screenshotCount} capturas
+                {state.exported.uiaObservationCount > 0
+                  ? ` · UIA ${state.exported.uiaCapturedCount}/${state.exported.uiaObservationCount}${
+                      state.exported.uiaDegradedCount > 0
+                        ? ` (${state.exported.uiaDegradedCount} degradadas)`
+                        : ""
+                    }`
+                  : ""}
               </span>
             </div>
             <p className="capture-success__target" title={state.exported.sessionId}>
@@ -373,6 +421,8 @@ export function InteractionPanel({
         <span>
           Solo clics izquierdo/derecho cuando el objetivo o un hijo está en primer plano y bajo el
           puntero; sin teclado, texto, portapapeles, recorrido del puntero ni red. Evidencia local.
+          Con UI Automation opt-in solo se guardan metadatos seguros del control objetivo; nunca
+          valores.
         </span>
       </p>
     </section>
