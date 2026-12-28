@@ -39,6 +39,32 @@ pub enum IncidentError {
         /// Contrato afectado (`0.2` o `0.3`).
         contract: &'static str,
     },
+    /// `logs.json` no es UTF-8 válido o no tiene el formato persistido esperado.
+    InvalidSavedLogsJson,
+    /// `logs.json` declara una versión de selección distinta de `1`.
+    UnsupportedSavedLogsVersion,
+    /// `logs.json` pertenece a otra sesión.
+    SavedLogsSessionMismatch,
+    /// El resumen de la sesión no coincide con `session_sha256` de `logs.json`.
+    SavedLogsSessionDigestMismatch,
+    /// Una entrada, política o metadato de `logs.json` incumple el contrato.
+    InvalidSavedLogs {
+        /// Campo lógico afectado.
+        field: &'static str,
+        /// Motivo estático del rechazo.
+        reason: &'static str,
+    },
+    /// Se seleccionaron más entradas de log que el máximo permitido.
+    TooManySelectedLogEntries {
+        /// Máximo permitido.
+        max: usize,
+    },
+    /// La selección contiene un identificador de entrada de log duplicado.
+    DuplicateSelectedLogEntry,
+    /// La selección contiene un identificador de entrada de log con formato inválido.
+    InvalidSelectedLogEntry,
+    /// La selección referencia una entrada inexistente en `logs.json`.
+    UnknownSelectedLogEntry,
     /// `review.json` no es UTF-8 válido o no tiene el formato persistido esperado.
     InvalidReviewJson,
     /// `review.json` declara una versión de revisión distinta de `1`.
@@ -101,6 +127,15 @@ impl IncidentError {
             Self::InvalidSessionJson => "invalid_session_json",
             Self::UnsupportedSessionContract => "unsupported_session_contract",
             Self::InvalidSessionContract { .. } => "invalid_session_contract",
+            Self::InvalidSavedLogsJson => "invalid_saved_logs_json",
+            Self::UnsupportedSavedLogsVersion => "unsupported_saved_logs_version",
+            Self::SavedLogsSessionMismatch => "saved_logs_session_mismatch",
+            Self::SavedLogsSessionDigestMismatch => "saved_logs_session_digest_mismatch",
+            Self::InvalidSavedLogs { .. } => "invalid_saved_logs",
+            Self::TooManySelectedLogEntries { .. } => "too_many_selected_log_entries",
+            Self::DuplicateSelectedLogEntry => "duplicate_selected_log_entry",
+            Self::InvalidSelectedLogEntry => "invalid_selected_log_entry",
+            Self::UnknownSelectedLogEntry => "unknown_selected_log_entry",
             Self::InvalidReviewJson => "invalid_review_json",
             Self::UnsupportedReviewVersion => "unsupported_review_version",
             Self::InvalidReview { .. } => "invalid_review",
@@ -151,6 +186,36 @@ impl fmt::Display for IncidentError {
                     f,
                     "la sesión no cumple el contrato trace-evidence v{contract}"
                 )
+            }
+            Self::InvalidSavedLogsJson => {
+                f.write_str("logs.json no es UTF-8 válido o no tiene el formato esperado")
+            }
+            Self::UnsupportedSavedLogsVersion => {
+                f.write_str("logs.json usa una versión de selección no admitida")
+            }
+            Self::SavedLogsSessionMismatch => {
+                f.write_str("las entradas guardadas de logs.json pertenecen a otra sesión")
+            }
+            Self::SavedLogsSessionDigestMismatch => {
+                f.write_str("el resumen de la sesión no coincide con logs.json")
+            }
+            Self::InvalidSavedLogs { field, reason } => {
+                write!(f, "contenido inválido en logs.json en '{field}': {reason}")
+            }
+            Self::TooManySelectedLogEntries { max } => {
+                write!(
+                    f,
+                    "se seleccionaron demasiadas entradas de log (máximo {max})"
+                )
+            }
+            Self::DuplicateSelectedLogEntry => {
+                f.write_str("la selección contiene una entrada de log duplicada")
+            }
+            Self::InvalidSelectedLogEntry => {
+                f.write_str("la selección contiene un identificador de log con formato inválido")
+            }
+            Self::UnknownSelectedLogEntry => {
+                f.write_str("la selección referencia una entrada de log inexistente en logs.json")
             }
             Self::InvalidReviewJson => {
                 f.write_str("review.json no es UTF-8 válido o no tiene el formato esperado")

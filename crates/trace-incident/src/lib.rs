@@ -3,6 +3,8 @@
 //! Biblioteca Rust autónoma que convierte una sesión validada de
 //! `trace-evidence` v0.2 o v0.3 y unas anotaciones de review en un **paquete
 //! local portable** y su ZIP, sin ejecutar acciones ni tocar el escritorio.
+//! Opcionalmente incorpora una selección explícita de entradas guardadas en
+//! `logs.json`.
 //!
 //! ## Qué genera
 //!
@@ -19,6 +21,9 @@
 //! - [`MANIFEST_FILE`]: inventario con tipo, tamaño y SHA-256 de cada archivo.
 //! - PNG explícitamente seleccionados, leídos, decodificados y comprobados
 //!   contra su catálogo, además del ZIP determinista del paquete.
+//! - Opcionalmente, [`FILTERED_LOGS_FILE`] y [`LOG_REFERENCES_FILE`] con solo
+//!   las entradas de `logs.json` seleccionadas explícitamente, re-saneadas,
+//!   con correlación temporal no causal e incertidumbre.
 //!
 //! ## Flujo básico
 //!
@@ -32,10 +37,14 @@
 //!     let source = IncidentSource::open(Path::new("bundle-valido"))?;
 //!     let mut request = IncidentExportRequest::new();
 //!     // Selección explícita: solo estos PNG se validan e incluyen.
-//!     // `request.selected_screenshots` contiene identificadores validados.
+//!     // `request.with_log_entry(...)` añade opcionalmente IDs de `logs.json`.
 //!     let _ = &mut request;
 //!     let result = export_incident_package(&source, &request, Path::new("salida"))?;
-//!     let _ = (result.package_dir, result.zip_path);
+//!     let _ = (
+//!         result.package_dir,
+//!         result.zip_path,
+//!         result.selected_log_entries,
+//!     );
 //!     Ok(())
 //! }
 //! ```
@@ -44,7 +53,9 @@
 //!
 //! - No ejecuta clics, scripts, comandos ni automatización de escritorio.
 //! - No lee logs ni capturas no seleccionadas; el origen solo aporta
-//!   `session.json`, `review.json` opcional y los PNG seleccionados.
+//!   `session.json`, `review.json` opcional, los PNG seleccionados y, si la
+//!   solicitud lo pide, `logs.json` para validar y exportar solo las entradas
+//!   elegidas (nunca archivos de log originales, rutas ni líneas crudas).
 //! - No sobrescribe originales ni salidas existentes: falla si el paquete o el
 //!   ZIP ya existen y publica el resultado de forma atómica.
 //! - No admite rutas absolutas en los artefactos generados; las rutas locales
@@ -66,6 +77,7 @@ mod export;
 mod facts;
 mod fs_safe;
 pub mod limits;
+mod logs;
 mod png;
 mod render;
 mod review;
@@ -75,14 +87,17 @@ mod zip;
 
 pub use error::IncidentError;
 pub use export::{
-    export_incident_package, ExportedScreenshot, IncidentExport, IncidentExportRequest,
+    export_incident_package, ExportedLogEntry, ExportedScreenshot, IncidentExport,
+    IncidentExportRequest,
 };
 pub use limits::{
-    AGENT_INSTRUCTIONS_FILE, BUG_REPORT_FILE, MANIFEST_FILE, MANIFEST_SCHEMA, MANIFEST_VERSION,
-    MAX_DECODED_PNG_BYTES, MAX_REVIEW_JSON_BYTES, MAX_REVIEW_MARKERS, MAX_SCREENSHOT_BYTES,
-    MAX_SELECTED_SCREENSHOTS, MAX_SESSION_JSON_BYTES, MAX_TOTAL_SCREENSHOT_BYTES, PACKAGE_SCHEMA,
-    REPRODUCTION_FILE, REVIEW_BUG_NOTE_MAX_CHARS, REVIEW_VERSION, STEPS_FILE, STEPS_SCHEMA,
-    STEPS_SCHEMA_VERSION,
+    AGENT_INSTRUCTIONS_FILE, BUG_REPORT_FILE, FILTERED_LOGS_FILE, LOGS_SCHEMA, LOGS_SCHEMA_VERSION,
+    LOG_REFERENCES_FILE, MANIFEST_FILE, MANIFEST_SCHEMA, MANIFEST_VERSION, MAX_DECODED_PNG_BYTES,
+    MAX_LOG_ENTRY_ID_CHARS, MAX_REVIEW_JSON_BYTES, MAX_REVIEW_MARKERS,
+    MAX_SAVED_CORRELATIONS_PER_ENTRY, MAX_SAVED_LOGS_BYTES, MAX_SCREENSHOT_BYTES,
+    MAX_SELECTED_LOG_ENTRIES, MAX_SELECTED_SCREENSHOTS, MAX_SESSION_JSON_BYTES,
+    MAX_TOTAL_SCREENSHOT_BYTES, PACKAGE_SCHEMA, REPRODUCTION_FILE, REVIEW_BUG_NOTE_MAX_CHARS,
+    REVIEW_VERSION, SAVED_LOGS_VERSION, STEPS_FILE, STEPS_SCHEMA, STEPS_SCHEMA_VERSION,
 };
 pub use review::{BugMarker, ReviewAnnotations};
 pub use session::IncidentSession;

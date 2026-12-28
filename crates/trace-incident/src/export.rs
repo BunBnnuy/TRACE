@@ -13,32 +13,42 @@ use crate::error::IncidentError;
 use crate::facts::SessionFacts;
 use crate::fs_safe::{canonical_real_directory, is_reparse_or_symlink};
 use crate::limits::{
-    AGENT_INSTRUCTIONS_FILE, BUG_REPORT_FILE, MANIFEST_FILE, MAX_SELECTED_SCREENSHOTS,
-    MAX_TOTAL_SCREENSHOT_BYTES, REPRODUCTION_FILE, STEPS_FILE,
+    AGENT_INSTRUCTIONS_FILE, BUG_REPORT_FILE, FILTERED_LOGS_FILE, LOG_REFERENCES_FILE,
+    MANIFEST_FILE, MAX_SELECTED_SCREENSHOTS, MAX_TOTAL_SCREENSHOT_BYTES, REPRODUCTION_FILE,
+    STEPS_FILE,
 };
+use crate::logs::load_selected_logs;
 use crate::png::{verify_selected_screenshot, VerifiedScreenshot};
 use crate::render::{
-    build_uncertainties, render_agent_instructions, render_bug_report, render_manifest,
-    render_reproduction, render_steps_json,
+    build_log_uncertainties, build_uncertainties, render_agent_instructions, render_bug_report,
+    render_filtered_logs_json, render_log_references, render_manifest, render_reproduction,
+    render_steps_json,
 };
 use crate::source::IncidentSource;
 use crate::zip::build_zip;
 
 static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Solicitud de exportación con selección explícita de capturas.
+/// Solicitud de exportación con selección explícita de capturas y, de forma
+/// opcional, de entradas guardadas de `logs.json`.
 ///
-/// La selección vacía es válida y produce un paquete sin PNG. Solo se copian
-/// al paquete las capturas cuyos identificadores aparezcan aquí; el resto del
-/// catálogo y cualquier otro archivo del origen (logs incluidos) se ignoran.
+/// La selección vacía de capturas es válida y produce un paquete sin PNG. La
+/// selección vacía de entradas de log es válida y mantiene el comportamiento
+/// anterior: no lee `logs.json` ni añade archivos de log al paquete. Solo se
+/// incorporan las capturas y entradas cuyos identificadores aparezcan aquí; el
+/// resto del catálogo, de `logs.json` y cualquier otro archivo del origen se
+/// ignoran.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IncidentExportRequest {
     /// Identificadores de capturas del catálogo seleccionados explícitamente.
     pub selected_screenshots: Vec<Identifier>,
+    /// Identificadores opacos de entradas de `logs.json` seleccionadas
+    /// explícitamente. Vacío desactiva la exportación de logs.
+    pub selected_log_entries: Vec<String>,
 }
 
 impl IncidentExportRequest {
-    /// Crea una solicitud sin capturas seleccionadas.
+    /// Crea una solicitud sin capturas ni entradas de log seleccionadas.
     pub fn new() -> Self {
         Self::default()
     }
@@ -55,6 +65,26 @@ impl IncidentExportRequest {
         screenshot_ids: impl IntoIterator<Item = Identifier>,
     ) -> Self {
         self.selected_screenshots.extend(screenshot_ids);
+        self
+    }
+
+    /// Añade una entrada de `logs.json` seleccionada por su identificador opaco.
+    ///
+    /// El identificador se valida al exportar; no se aceptan rutas ni IDs
+    /// ajenos a `logs.json`.
+    pub fn with_log_entry(mut self, entry_id: impl Into<String>) -> Self {
+        self.selected_log_entries.push(entry_id.into());
+        self
+    }
+
+    /// Añade varias entradas de `logs.json` seleccionadas por identificador.
+    pub fn with_log_entries<I, S>(mut self, entry_ids: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.selected_log_entries
+            .extend(entry_ids.into_iter().map(Into::into));
         self
     }
 }
@@ -81,6 +111,26 @@ pub struct IncidentExport {
     pub contract_version: &'static str,
     /// Capturas seleccionadas efectivamente incluidas, en orden del catálogo.
     pub selected_screenshots: Vec<ExportedScreenshot>,
+    /// Entradas de log seleccionadas efectivamente incluidas, en el orden de
+    /// `logs.json`. Vacío cuando la solicitud no seleccionó logs.
+    pub selected_log_entries: Vec<ExportedLogEntry>,
+}
+
+/// Metadatos de una entrada de log validada incluida en el paquete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedLogEntry {
+    /// Identificador opaco de la entrada en `logs.json`.
+    pub entry_id: String,
+    /// Offset en milisegundos desde el inicio de la sesión.
+    pub at_ms: u64,
+    /// Marca de tiempo UTC normalizada.
+    pub timestamp_utc: String,
+    /// Nivel canónico de la entrada.
+    pub level: String,
+    /// Fuente opaca (`source-01`, ...); nunca una ruta.
+    pub source_id: String,
+    /// Número de eventos de evidencia correlacionados temporalmente.
+    pub correlated_evidence_count: usize,
 }
 
 /// Metadatos de una captura validada incluida en el paquete.
@@ -106,13 +156,19 @@ pub struct ExportedScreenshot {
 /// - `request.selected_screenshots` es la selección explícita; cada PNG se lee
 ///   del origen, se decodifica por completo y se valida contra dimensiones y
 ///   SHA-256 del catálogo.
+/// - `request.selected_log_entries` es la selección explícita opcional de
+///   `logs.json`. Si está vacía no se lee `logs.json` ni cambia el paquete. Si
+///   contiene IDs, se valida `logs.json` contra la sesión/hash actuales,
+///   límites, rutas seguras y anonimización, y solo las entradas elegidas se
+///   exportan en `filtered-logs.json` y `LOG_REFERENCES.md`.
 /// - `output_parent` debe ser un directorio local existente y no puede estar
 ///   dentro del origen. Se crean `<output_parent>/trace-incident-<session_id>/`
 ///   y `<output_parent>/trace-incident-<session_id>.zip`; si cualquiera existe,
 ///   la operación falla con [`IncidentError::OutputAlreadyExists`].
 /// - El paquete contiene `BUG_REPORT.md`, `REPRODUCTION.md`,
-///   `AGENT_INSTRUCTIONS.md`, `steps.json`, `manifest.json` y solo los PNG
-///   seleccionados en sus rutas relativas originales.
+///   `AGENT_INSTRUCTIONS.md`, `steps.json`, `manifest.json`, los archivos de
+///   logs si se seleccionaron entradas y solo los PNG seleccionados en sus
+///   rutas relativas originales.
 /// - No se ejecutan acciones ni se modifica el origen. Ante un error no se
 ///   deja un paquete o ZIP parcial publicado.
 pub fn export_incident_package(
@@ -145,6 +201,24 @@ pub fn export_incident_package(
             return Err(IncidentError::UnknownSelectedScreenshot);
         }
     }
+
+    let selected_logs = if request.selected_log_entries.is_empty() {
+        None
+    } else {
+        let duration_ms = facts.events.iter().map(|event| event.at_ms).max().ok_or(
+            IncidentError::InvalidSavedLogs {
+                field: "session",
+                reason: "no_events",
+            },
+        )?;
+        Some(load_selected_logs(
+            source.root(),
+            &facts.session_id,
+            source.session_sha256(),
+            duration_ms,
+            &request.selected_log_entries,
+        )?)
+    };
 
     let output_canon =
         canonical_real_directory(output_parent).ok_or(IncidentError::InvalidOutputParent)?;
@@ -180,7 +254,12 @@ pub fn export_incident_package(
         verified.push(validated);
     }
 
-    let uncertainties = build_uncertainties(&facts, normalized_review.as_ref(), &verified);
+    let log_uncertainties = selected_logs
+        .as_ref()
+        .map(build_log_uncertainties)
+        .unwrap_or_default();
+    let mut uncertainties = build_uncertainties(&facts, normalized_review.as_ref(), &verified);
+    uncertainties.extend(log_uncertainties.iter().cloned());
 
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     files.insert(
@@ -189,6 +268,7 @@ pub fn export_incident_package(
             &facts,
             normalized_review.as_ref(),
             &verified,
+            selected_logs.as_ref(),
             &uncertainties,
             source.session_sha256(),
         )
@@ -206,7 +286,7 @@ pub fn export_incident_package(
     );
     files.insert(
         AGENT_INSTRUCTIONS_FILE.to_owned(),
-        render_agent_instructions(&facts).into_bytes(),
+        render_agent_instructions(&facts, selected_logs.is_some()).into_bytes(),
     );
     files.insert(
         STEPS_FILE.to_owned(),
@@ -219,6 +299,18 @@ pub fn export_incident_package(
         )?
         .into_bytes(),
     );
+    if let Some(logs) = selected_logs.as_ref() {
+        files.insert(
+            FILTERED_LOGS_FILE.to_owned(),
+            render_filtered_logs_json(&facts, logs, &log_uncertainties, source.session_sha256())?
+                .into_bytes(),
+        );
+        files.insert(
+            LOG_REFERENCES_FILE.to_owned(),
+            render_log_references(&facts, logs, &log_uncertainties, source.session_sha256())
+                .into_bytes(),
+        );
+    }
     for screenshot in &verified {
         if let Some(existing) = files.get(&screenshot.path) {
             if existing != &screenshot.bytes {
@@ -297,6 +389,22 @@ pub fn export_incident_package(
             sha256: screenshot.sha256.clone(),
         })
         .collect();
+    let exported_logs = selected_logs
+        .as_ref()
+        .map(|logs| {
+            logs.entries
+                .iter()
+                .map(|entry| ExportedLogEntry {
+                    entry_id: entry.entry_id.clone(),
+                    at_ms: entry.at_ms,
+                    timestamp_utc: entry.timestamp_utc.clone(),
+                    level: entry.level.as_str().to_owned(),
+                    source_id: entry.source_id.clone(),
+                    correlated_evidence_count: entry.correlated_evidence.len(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     Ok(IncidentExport {
         package_dir: plain_path(package_dir),
@@ -307,6 +415,7 @@ pub fn export_incident_package(
         session_id: facts.session_id,
         contract_version: facts.contract_version,
         selected_screenshots: exported_screenshots,
+        selected_log_entries: exported_logs,
     })
 }
 
