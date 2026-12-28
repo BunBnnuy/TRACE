@@ -1,0 +1,20 @@
+[package]
+name = "trace-repro"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "TRACE: plan de reproducción declarativo y acotado derivado de un paquete de incidente validado"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "=0.11.3"
+trace-analysis = { path = "../trace-analysis" }
+
+[dev-dependencies]
+png = "=0.18.1"
+trace-evidence = { path = "../trace-evidence" }
+trace-incident = { path = "../trace-incident" }
+
+[lints.rust]
+unsafe_code = "forbid"
