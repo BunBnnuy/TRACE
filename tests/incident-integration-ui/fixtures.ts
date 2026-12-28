@@ -6,6 +6,7 @@ import type {
 } from "../../src/features/review";
 import type {
   IncidentExportResult,
+  IncidentExportedLogEntry,
   IncidentExportedScreenshot,
 } from "../../src/features/incident-export";
 
@@ -234,6 +235,7 @@ function exportedScreenshot(shot: ScreenshotReference): IncidentExportedScreensh
 export function createExportResult(
   session: { session_id: string; contract_version: "0.2" | "0.3"; screenshots: ScreenshotReference[] },
   selectedIds: readonly string[],
+  selectedLogEntries: readonly IncidentExportedLogEntry[] = [],
   zipSha: string = ZIP_SHA,
 ): IncidentExportResult {
   const selected = new Set(selectedIds);
@@ -249,5 +251,6 @@ export function createExportResult(
     selected_screenshots: session.screenshots
       .filter((shot) => selected.has(shot.id))
       .map(exportedScreenshot),
+    selected_log_entries: [...selectedLogEntries],
   };
 }

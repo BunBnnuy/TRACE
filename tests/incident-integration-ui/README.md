@@ -33,9 +33,19 @@ La prueba headless limpia su directorio temporal y devuelve código distinto de
   exportación visibles a la vez; estado sucio combinado de notas y selección
   de logs; exportación bloqueada mientras hay cambios pendientes y
   desbloqueada al guardar o descartar cada panel.
-- Sin selección implícita: las entradas de log aparecen sin marcar, las
-  capturas no se incluyen por defecto y la petición de exportación solo lleva
-  `selected_screenshots`, sin selección de logs.
+- Sin selección implícita: las entradas guardadas de logs.json aparecen
+  saneadas y sin marcar, las capturas no se incluyen por defecto y la
+  exportación sin logs conserva el paquete anterior con
+  `selected_log_entries: []`.
+- Selección parcial de logs guardados: solo se envían a Tauri los IDs elegidos
+  en orden guardado; el resultado y el resumen muestran solo esas entradas y
+  nunca mensajes, `logs.json` crudo ni rutas.
+- Reemplazo de logs.json desde el panel de logs: la selección anterior de
+  exportación queda obsoleta, bloquea el botón de exportar, exige descartarla
+  o reseleccionar entradas vigentes y después exporta solo las nuevas.
+- Errores de backend con códigos estáticos (`unknown_selected_log_entry`,
+  `saved_logs_session_mismatch`) sin filtrar rutas ni mensajes crudos, con
+  reintento válido.
 - Cambio de sesión con logs pendientes: confirmación de descarte, cancelación
   que conserva el bloqueo, y apertura confirmada que reinicia los paneles y el
   estado sucio con la nueva sesión.

@@ -2,16 +2,20 @@ import { createRoot, type Root } from "react-dom/client";
 import {
   AGENT_INSTRUCTIONS_FILE,
   BUG_REPORT_FILE,
+  FILTERED_LOGS_FILE,
   INCIDENT_ERROR_CODES,
   INCIDENT_ERROR_MESSAGES,
   INCIDENT_FIXED_DOCUMENTS,
+  LOG_REFERENCES_FILE,
   MANIFEST_FILE,
   MANIFEST_SCHEMA,
   MANIFEST_VERSION,
   MAX_DECODED_PNG_BYTES,
+  MAX_LOG_ENTRY_ID_CHARS,
   MAX_REVIEW_JSON_BYTES,
   MAX_REVIEW_MARKERS,
   MAX_SCREENSHOT_BYTES,
+  MAX_SELECTED_LOG_ENTRIES,
   MAX_SELECTED_SCREENSHOTS,
   MAX_SESSION_JSON_BYTES,
   MAX_TOTAL_SCREENSHOT_BYTES,
@@ -38,11 +42,16 @@ import type {
   ExportIncidentHandler,
   IncidentDestinationSelection,
   IncidentErrorCode,
+  IncidentExportedLogEntry,
   IncidentExportProps,
   IncidentExportResult,
   IncidentExportSubmission,
   IncidentThumbnailLoader,
 } from "../../src/features/incident-export";
+import type {
+  LogPreviewEntry,
+  SavedApplicationLogs,
+} from "../../src/features/logs";
 import {
   validateInteractionSession,
   type InteractionSessionV02,
@@ -284,6 +293,80 @@ function listLength(list: readonly unknown[]): number {
   return list.length;
 }
 
+function makeSavedLogs(
+  sessionId: string,
+  entries: LogPreviewEntry[],
+): SavedApplicationLogs {
+  return {
+    savedVersion: "1",
+    sessionId,
+    policy: {
+      filters: { minimum_level: "info" },
+      limits: {
+        max_bytes_per_file: 2 * 1024 * 1024,
+        max_total_bytes: 8 * 1024 * 1024,
+        max_line_bytes: 16 * 1024,
+        max_entries: 2_000,
+        max_sources: 16,
+        max_message_chars: 2_000,
+      },
+    },
+    entries,
+  };
+}
+
+function makeLogEntry(
+  entryId: string,
+  overrides: Partial<LogPreviewEntry> = {},
+): LogPreviewEntry {
+  return {
+    entry_id: entryId,
+    at_ms: 100,
+    timestamp_utc: "2026-12-28T10:00:01.000Z",
+    timestamp_offset_minutes: 0,
+    level: "info",
+    original_level: "INFO",
+    source_id: "source-01",
+    message: `Mensaje saneado ${entryId}`,
+    anonymized: false,
+    message_truncated: false,
+    correlated_evidence: [],
+    ...overrides,
+  };
+}
+
+function exportedLogEntry(entry: LogPreviewEntry): IncidentExportedLogEntry {
+  return {
+    entry_id: entry.entry_id,
+    at_ms: entry.at_ms,
+    timestamp_utc: entry.timestamp_utc,
+    level: entry.level,
+    source_id: entry.source_id,
+    correlated_evidence_count: entry.correlated_evidence.length,
+  };
+}
+
+function logSection(container: ParentNode): HTMLElement {
+  return requireElement<HTMLElement>(container, '[data-incident-logs-section="true"]');
+}
+
+function logCheckbox(container: ParentNode, entryId: string): HTMLInputElement {
+  return requireElement<HTMLInputElement>(
+    container,
+    `li[data-log-entry-id="${entryId}"] input[type="checkbox"]`,
+    `Casilla de log guardado ${entryId}`,
+  );
+}
+
+function logSelectionCount(container: ParentNode): string {
+  return cleanText(
+    query<HTMLElement>(
+      logSection(container),
+      ".trace-incident-export__selection-count",
+    )?.textContent,
+  );
+}
+
 function makeBaseCallbacks(session: ReviewableSession) {
   const chooseCalls: unknown[][] = [];
   const exportCalls: IncidentExportSubmission[] = [];
@@ -395,10 +478,17 @@ async function testInitialSummaryAndWarning(): Promise<void> {
     );
     assert(pageText.includes("No declara compatibilidad con JUMP"), "Sin promesa de JUMP");
     assert(
-      pageText.includes("No se leen ni copian logs ni capturas no seleccionadas"),
-      "Sin logs ni capturas no seleccionadas",
+      pageText.includes("Ninguna captura no seleccionada se incluye en el paquete"),
+      "Sin capturas no seleccionadas",
     );
-    assert(pageText.includes("El paquete no incluye logs"), "Aviso explícito sobre logs");
+    assert(
+      pageText.includes("El paquete no incluye logs por defecto"),
+      "Aviso explícito sobre logs por defecto",
+    );
+    assert(
+      pageText.includes("Ninguna entrada de log seleccionada"),
+      "Sin selección de logs por defecto",
+    );
 
     const warning = requireElement<HTMLElement>(
       mounted.container,
@@ -729,13 +819,17 @@ async function testSelectionDestinationAndExport(): Promise<void> {
     assert(submission.destinationId === "destino-opaco-7", "destinationId opaco en la petición");
     assert(
       JSON.stringify(Object.keys(submission.request)) ===
-        JSON.stringify(["selected_screenshots"]),
+        JSON.stringify(["selected_screenshots", "selected_log_entries"]),
       "Solicitud equivalente a IncidentExportRequest",
     );
     assert(
       JSON.stringify(submission.request.selected_screenshots) ===
         JSON.stringify(["cap-b", "cap-a"]),
       "Selección explícita en orden del catálogo",
+    );
+    assert(
+      JSON.stringify(submission.request.selected_log_entries) === JSON.stringify([]),
+      "Sin selección de logs por defecto en la petición",
     );
     assert(
       !JSON.stringify(submission).includes("capturas/") &&
@@ -801,6 +895,10 @@ async function testSelectionDestinationAndExport(): Promise<void> {
     assert(
       JSON.stringify(exportCalls[1].request.selected_screenshots) === JSON.stringify([]),
       "Selección vacía válida en la petición",
+    );
+    assert(
+      JSON.stringify(exportCalls[1].request.selected_log_entries) === JSON.stringify([]),
+      "Selección de logs vacía en la petición",
     );
     exportDeferreds[1].resolve(makeIncidentExportResult(session, []));
     await tick(20);
@@ -1187,6 +1285,7 @@ async function testDestinationAndExportErrors(): Promise<void> {
       exportCalls.every(
         (call) =>
           JSON.stringify(call.request.selected_screenshots) === JSON.stringify([]) &&
+          JSON.stringify(call.request.selected_log_entries) === JSON.stringify([]) &&
           call.review === null,
       ),
       "Peticiones vacías con revisión nula",
@@ -1471,6 +1570,10 @@ async function testContractValidatorsAndScopedCss(): Promise<void> {
   assert(AGENT_INSTRUCTIONS_FILE === "AGENT_INSTRUCTIONS.md", "AGENT_INSTRUCTIONS.md");
   assert(STEPS_FILE === "steps.json", "steps.json");
   assert(MANIFEST_FILE === "manifest.json", "manifest.json");
+  assert(FILTERED_LOGS_FILE === "filtered-logs.json", "filtered-logs.json");
+  assert(LOG_REFERENCES_FILE === "LOG_REFERENCES.md", "LOG_REFERENCES.md");
+  assert(MAX_SELECTED_LOG_ENTRIES === 10_000, "Límite de entradas de log");
+  assert(MAX_LOG_ENTRY_ID_CHARS === 128, "Longitud máxima de ID de log");
   assert(STEPS_SCHEMA === "trace-incident-steps", "Esquema de pasos");
   assert(STEPS_SCHEMA_VERSION === "1", "Versión de pasos");
   assert(MANIFEST_SCHEMA === "trace-incident-manifest", "Esquema de manifiesto");
@@ -1488,7 +1591,7 @@ async function testContractValidatorsAndScopedCss(): Promise<void> {
     "Documentos fijos del resumen",
   );
 
-  assert(INCIDENT_ERROR_CODES.length === 27, "27 códigos de error de IncidentError");
+  assert(INCIDENT_ERROR_CODES.length === 36, "36 códigos de error de IncidentError");
   for (const code of INCIDENT_ERROR_CODES) {
     const message = INCIDENT_ERROR_MESSAGES[code];
     assert(typeof message === "string" && message.length > 10, `Mensaje para ${code}`);
@@ -1668,6 +1771,148 @@ async function testContractValidatorsAndScopedCss(): Promise<void> {
     "sha256",
   );
 
+  const logEntryA = makeLogEntry("log-entry-a", {
+    at_ms: 1_250,
+    timestamp_utc: "2026-12-28T10:00:02.250Z",
+    correlated_evidence: [
+      { at_ms: 1_250, kind: "action", label: "Clic saneado" },
+    ],
+  });
+  const logEntryB = makeLogEntry("log-entry-b", {
+    at_ms: 2_500,
+    timestamp_utc: "2026-12-28T10:00:03.500Z",
+    level: "error",
+    original_level: "ERROR",
+    source_id: "source-02",
+    message: "Fallo saneado",
+    anonymized: true,
+    message_truncated: true,
+  });
+  const resultWithLogs = makeIncidentExportResult(session, [], {
+    selectedLogEntries: [logEntryA, logEntryB].map(exportedLogEntry),
+  });
+  const validatedLogs = validateIncidentExportResult(resultWithLogs, {
+    session,
+    selectedScreenshotIds: [],
+    selectedLogEntries: [logEntryA, logEntryB],
+  });
+  assert(
+    JSON.stringify(validatedLogs.selected_log_entries) ===
+      JSON.stringify([exportedLogEntry(logEntryA), exportedLogEntry(logEntryB)]),
+    "Resultado con entradas de log validadas en orden guardado",
+  );
+  const withoutSelectedLogs = clone(validResult) as unknown as Record<string, unknown>;
+  delete withoutSelectedLogs.selected_log_entries;
+  expectThrows(
+    () => validateIncidentExportResult(withoutSelectedLogs),
+    "selected_log_entries",
+  );
+  expectThrows(
+    () =>
+      validateIncidentExportResult(
+        {
+          ...resultWithLogs,
+          selected_log_entries: resultWithLogs.selected_log_entries.map((entry) => ({
+            ...entry,
+            extra: true,
+          })),
+        },
+        {
+          session,
+          selectedScreenshotIds: [],
+          selectedLogEntries: [logEntryA, logEntryB],
+        },
+      ),
+    "extra",
+  );
+  expectThrows(
+    () =>
+      validateIncidentExportResult({
+        ...resultWithLogs,
+        selected_log_entries: resultWithLogs.selected_log_entries.map((entry) => ({
+          ...entry,
+          entry_id: "../logs.json",
+        })),
+      }),
+    "entry_id",
+  );
+  expectThrows(
+    () =>
+      validateIncidentExportResult({
+        ...resultWithLogs,
+        selected_log_entries: resultWithLogs.selected_log_entries.map((entry) => ({
+          ...entry,
+          timestamp_utc: "2026-12-28T10:00:02",
+        })),
+      }),
+    "timestamp_utc",
+  );
+  expectThrows(
+    () =>
+      validateIncidentExportResult({
+        ...resultWithLogs,
+        selected_log_entries: resultWithLogs.selected_log_entries.map((entry) => ({
+          ...entry,
+          level: "fatal",
+        })),
+      }),
+    "level",
+  );
+  expectThrows(
+    () =>
+      validateIncidentExportResult({
+        ...resultWithLogs,
+        selected_log_entries: resultWithLogs.selected_log_entries.map((entry) => ({
+          ...entry,
+          source_id: "app.log",
+        })),
+      }),
+    "source_id",
+  );
+  expectThrows(
+    () =>
+      validateIncidentExportResult(
+        {
+          ...resultWithLogs,
+          selected_log_entries: [...resultWithLogs.selected_log_entries].reverse(),
+        },
+        {
+          session,
+          selectedScreenshotIds: [],
+          selectedLogEntries: [logEntryA, logEntryB],
+        },
+      ),
+    "entry_id",
+  );
+  expectThrows(
+    () =>
+      validateIncidentExportResult(resultWithLogs, {
+        session,
+        selectedScreenshotIds: [],
+        selectedLogEntries: [logEntryA],
+      }),
+    "selected_log_entries",
+  );
+  expectThrows(
+    () =>
+      validateIncidentExportResult(resultWithLogs, {
+        session,
+        selectedScreenshotIds: [],
+      }),
+    "selected_log_entries",
+  );
+  const badCorrelationCount = clone(resultWithLogs);
+  badCorrelationCount.selected_log_entries[0].correlated_evidence_count = 0;
+  expectThrows(
+    () =>
+      validateIncidentExportResult(badCorrelationCount, {
+        session,
+        selectedScreenshotIds: [],
+        selectedLogEntries: [logEntryA, logEntryB],
+      }),
+    "correlated_evidence_count",
+  );
+
   const absentReview = normalizeIncidentReview(null, session);
   assert(absentReview.review === null && absentReview.error === null, "Revisión nula válida");
   const foreign = normalizeIncidentReview(
@@ -1797,6 +2042,396 @@ async function testInvalidSessionFatal(): Promise<void> {
   }
 }
 
+async function testSavedLogsPartialAndNoSelection(): Promise<void> {
+  const session = createV02Session();
+  const entries = [
+    makeLogEntry("log-a", { at_ms: 100, timestamp_utc: "2026-12-28T10:00:01.000Z" }),
+    makeLogEntry("log-b", {
+      at_ms: 1_250,
+      timestamp_utc: "2026-12-28T10:00:02.250Z",
+      level: "error",
+      original_level: "ERROR",
+      source_id: "source-02",
+      message: "Fallo saneado password=[REDACTADO]",
+      anonymized: true,
+      message_truncated: true,
+      correlated_evidence: [{ at_ms: 1_250, kind: "action", label: "Clic" }],
+    }),
+    makeLogEntry("log-c", {
+      at_ms: 2_500,
+      timestamp_utc: "2026-12-28T10:00:03.500Z",
+      level: "warning",
+      original_level: "WARN",
+      message: "Aviso guardado final",
+    }),
+  ];
+  const savedLogs = makeSavedLogs(session.session_id, entries);
+  const exportCalls: IncidentExportSubmission[] = [];
+  const onExportIncident: ExportIncidentHandler = (submission) => {
+    exportCalls.push(clone(submission));
+    const chosen = new Set(submission.request.selected_log_entries);
+    return makeIncidentExportResult(session, [], {
+      selectedLogEntries: entries
+        .filter((entry) => chosen.has(entry.entry_id))
+        .map(exportedLogEntry),
+    });
+  };
+  const mounted = await mountIncidentExport({
+    session,
+    savedLogs,
+    loadScreenshotThumbnail: () => ({ url: PNG_DATA_URL }),
+    onChooseDestination: () => ({
+      destinationId: "destino-logs-ui",
+      displayName: "Destino logs UI",
+    }),
+    onExportIncident,
+  });
+  try {
+    const section = logSection(mounted.container);
+    assert(
+      queryAll(section, "li[data-log-entry-id]").length === 3,
+      "tres entradas guardadas visibles",
+    );
+    assert(
+      queryAll<HTMLInputElement>(section, 'li[data-log-entry-id] input[type="checkbox"]').every(
+        (checkbox) => !checkbox.checked,
+      ),
+      "ninguna entrada de log seleccionada por defecto",
+    );
+    assert(
+      logSelectionCount(mounted.container) === "Ninguna entrada de log seleccionada",
+      "contador de logs vacío por defecto",
+    );
+    const sectionText = scopeText(section);
+    assert(
+      sectionText.includes("Fallo saneado password=[REDACTADO]"),
+      "mensaje guardado saneado visible",
+    );
+    assert(sectionText.includes("Anonimizada"), "marca de anonimización visible");
+    assert(sectionText.includes("Mensaje recortado"), "marca de mensaje recortado visible");
+    assert(sectionText.includes("source-02"), "fuente opaca visible");
+    const summaryText = scopeText(mounted.container);
+    assert(
+      summaryText.includes(FILTERED_LOGS_FILE) &&
+        summaryText.includes(LOG_REFERENCES_FILE),
+      "resumen nombra los archivos de logs condicionales",
+    );
+
+    destinationButton(mounted.container).click();
+    await waitFor(
+      () =>
+        destinationStatus(mounted.container).getAttribute("data-destination-selected") ===
+        "true",
+      "destino elegido para logs",
+    );
+    assert(!exportButton(mounted.container).disabled, "exportar habilitado sin logs");
+    exportButton(mounted.container).click();
+    await waitFor(() => exportCalls.length === 1, "exportación sin logs");
+    const first = exportCalls[0];
+    assert(
+      JSON.stringify(Object.keys(first.request)) ===
+        JSON.stringify(["selected_screenshots", "selected_log_entries"]),
+      "petición con ambos campos de selección",
+    );
+    assert(
+      JSON.stringify(first.request) ===
+        JSON.stringify({ selected_screenshots: [], selected_log_entries: [] }),
+      "sin selección no se envían logs",
+    );
+    const emptySuccess = await waitFor(
+      () => successNotice(mounted.container),
+      "éxito sin logs",
+    );
+    assert(
+      scopeText(emptySuccess).includes("Ninguno (paquete sin logs)"),
+      "éxito indica ausencia de logs",
+    );
+
+    // Selección parcial en orden guardado aunque se marque en orden inverso.
+    logCheckbox(mounted.container, "log-c").click();
+    await tick(20);
+    logCheckbox(mounted.container, "log-a").click();
+    await waitFor(
+      () =>
+        logSelectionCount(mounted.container) ===
+        "2 entradas de log seleccionadas de 3",
+      "dos de tres entradas seleccionadas",
+    );
+    await waitFor(() => !successNotice(mounted.container), "el éxito se limpia al seleccionar logs");
+    exportButton(mounted.container).click();
+    await waitFor(() => exportCalls.length === 2, "segunda exportación con logs parciales");
+    assert(
+      JSON.stringify(exportCalls[1].request) ===
+        JSON.stringify({
+          selected_screenshots: [],
+          selected_log_entries: ["log-a", "log-c"],
+        }),
+      "solo se exportan las entradas elegidas en orden guardado",
+    );
+    const logSuccess = await waitFor(
+      () => successNotice(mounted.container),
+      "éxito con logs parciales",
+    );
+    assert(
+      scopeText(logSuccess).includes("2 entradas de log incluidas"),
+      "éxito indica dos entradas incluidas",
+    );
+    const resultLogs = scopeText(
+      requireElement(mounted.container, ".trace-incident-export__result-logs"),
+    );
+    assert(resultLogs.includes("log-a") && resultLogs.includes("log-c"), "resultado lista elegidas");
+    assert(!resultLogs.includes("log-b"), "resultado omite entrada no elegida");
+
+    const selectAllLogs = queryAll<HTMLButtonElement>(
+      logSection(mounted.container),
+      ".trace-incident-export__selection-actions button",
+    ).find((button) => cleanText(button.textContent) === "Seleccionar todas");
+    assert(selectAllLogs, "botón Seleccionar todas de logs");
+    selectAllLogs.click();
+    await waitFor(
+      () =>
+        logSelectionCount(mounted.container) ===
+        "3 entradas de log seleccionadas de 3",
+      "selección de todas las entradas guardadas",
+    );
+    const clearLogs = queryAll<HTMLButtonElement>(
+      logSection(mounted.container),
+      ".trace-incident-export__selection-actions button",
+    ).find((button) => cleanText(button.textContent) === "Quitar selección");
+    assert(clearLogs, "botón Quitar selección de logs");
+    clearLogs.click();
+    await waitFor(
+      () =>
+        logSelectionCount(mounted.container) ===
+        "Ninguna entrada de log seleccionada",
+      "selección de logs vacía tras limpiar",
+    );
+  } finally {
+    await mounted.unmount();
+  }
+}
+
+async function testSavedLogsInvalidationStaleAndErrors(): Promise<void> {
+  const sessionA = createV02Session();
+  const sessionB = createV03Session();
+  const entriesA = [
+    makeLogEntry("log-a", { message: "Mensaje A saneado" }),
+    makeLogEntry("log-b", { message: "Mensaje B saneado" }),
+  ];
+  const entriesB = [
+    makeLogEntry("log-new-1", { message: "Mensaje nuevo 1 saneado" }),
+    makeLogEntry("log-new-2", { message: "Mensaje nuevo 2 saneado" }),
+  ];
+  const entriesSessionB = [
+    makeLogEntry("log-b-session", { message: "Mensaje sesión B saneado" }),
+  ];
+  const savedLogsA = makeSavedLogs(sessionA.session_id, entriesA);
+  const savedLogsB = makeSavedLogs(sessionA.session_id, entriesB);
+  const savedLogsSessionB = makeSavedLogs(sessionB.session_id, entriesSessionB);
+
+  let currentSession: ReviewableSession = sessionA;
+  let currentSavedLogs = savedLogsA;
+  let exportMode: "ok" | "host-error" | "bad-result" = "ok";
+  const exportCalls: IncidentExportSubmission[] = [];
+  const onExportIncident: ExportIncidentHandler = (submission) => {
+    exportCalls.push(clone(submission));
+    if (exportMode === "host-error") {
+      throw new IncidentExportHostError("saved_logs_session_mismatch");
+    }
+    if (exportMode === "bad-result") {
+      return makeIncidentExportResult(currentSession, [], { selectedLogEntries: [] });
+    }
+    const chosen = new Set(submission.request.selected_log_entries);
+    return makeIncidentExportResult(currentSession, [], {
+      selectedLogEntries: currentSavedLogs.entries
+        .filter((entry) => chosen.has(entry.entry_id))
+        .map(exportedLogEntry),
+    });
+  };
+  const propsFor = (
+    session: ReviewableSession,
+    savedLogs: SavedApplicationLogs | null,
+    overrides: Partial<IncidentExportProps> = {},
+  ): IncidentExportProps => ({
+    session,
+    savedLogs,
+    loadScreenshotThumbnail: () => ({ url: PNG_DATA_URL }),
+    onChooseDestination: () => ({
+      destinationId: "destino-logs-invalido",
+      displayName: "Destino logs",
+    }),
+    onExportIncident,
+    ...overrides,
+  });
+
+  const mounted = await mountIncidentExport(propsFor(sessionA, savedLogsA));
+  try {
+    destinationButton(mounted.container).click();
+    await waitFor(
+      () =>
+        destinationStatus(mounted.container).getAttribute("data-destination-selected") ===
+        "true",
+      "destino elegido antes de reemplazar logs",
+    );
+    logCheckbox(mounted.container, "log-a").click();
+    await waitFor(
+      () => logSelectionCount(mounted.container) === "1 entrada de log seleccionada de 2",
+      "selección inicial de log",
+    );
+
+    // Reemplazo de logs: la selección anterior queda obsoleta y bloquea.
+    currentSavedLogs = savedLogsB;
+    await mounted.render(propsFor(sessionA, savedLogsB));
+    await waitFor(
+      () => query<HTMLElement>(mounted.container, '[data-log-selection-stale="true"]'),
+      "aviso de selección obsoleta tras cambiar logs",
+    );
+    const staleNotice = requireElement<HTMLElement>(
+      mounted.container,
+      '[data-log-selection-stale="true"]',
+    );
+    assert(scopeText(staleNotice).includes("obsoleta"), "copy de selección obsoleta");
+    assert(
+      logSelectionCount(mounted.container) === "Ninguna entrada de log seleccionada",
+      "contador de logs invalidado",
+    );
+    const newCheckbox = logCheckbox(mounted.container, "log-new-2");
+    assert(!newCheckbox.checked, "nueva entrada no aparece marcada");
+    assert(newCheckbox.disabled, "nueva entrada bloqueada mientras la selección es obsoleta");
+    assert(exportButton(mounted.container).disabled, "exportación bloqueada por selección obsoleta");
+    exportButton(mounted.container).click();
+    await tick(20);
+    assert(exportCalls.length === 0, "no se exporta con selección obsoleta");
+
+    const staleClear = queryAll<HTMLButtonElement>(
+      logSection(mounted.container),
+      ".trace-incident-export__selection-actions button",
+    ).find((button) => cleanText(button.textContent) === "Quitar selección");
+    assert(staleClear && !staleClear.disabled, "botón para descartar selección obsoleta");
+    staleClear.click();
+    await waitFor(
+      () => !query(mounted.container, '[data-log-selection-stale="true"]'),
+      "aviso obsoleto retirado",
+    );
+    assert(!exportButton(mounted.container).disabled, "exportación rehabilitada sin selección");
+
+    // Errores del backend y resultado incoherente con la selección.
+    logCheckbox(mounted.container, "log-new-2").click();
+    await waitFor(
+      () => logSelectionCount(mounted.container) === "1 entrada de log seleccionada de 2",
+      "entrada nueva seleccionada",
+    );
+    exportMode = "host-error";
+    exportButton(mounted.container).click();
+    await waitFor(
+      () => exportErrorNotice(mounted.container),
+      "error tipado de logs en backend",
+    );
+    const hostError = requireElement<HTMLElement>(
+      mounted.container,
+      '[data-export-status="error"]',
+    );
+    assert(
+      hostError.getAttribute("data-error-code") === "saved_logs_session_mismatch",
+      "código estático de logs de otra sesión",
+    );
+    assert(
+      scopeText(hostError).includes("pertenecen a otra sesión"),
+      "copy estático de logs de otra sesión",
+    );
+    exportMode = "bad-result";
+    exportButton(mounted.container).click();
+    await waitFor(
+      () =>
+        scopeText(exportErrorNotice(mounted.container) ?? document.createElement("div")).includes(
+          "La respuesta de exportación no cumple el contrato de trace-incident",
+        ),
+      "resultado sin las entradas elegidas rechazado",
+    );
+    assert(!successNotice(mounted.container), "resultado inválido no marca éxito");
+    exportMode = "ok";
+    exportButton(mounted.container).click();
+    await waitFor(() => successNotice(mounted.container), "reintento válido con logs nuevos");
+    assert(
+      JSON.stringify(exportCalls[2].request.selected_log_entries) === '["log-new-2"]',
+      "solo la entrada nueva se envía al reintento",
+    );
+
+    // Logs guardados de otra sesión o inválidos bloquean sin mostrarse.
+    await mounted.render(
+      propsFor(sessionA, {
+        ...savedLogsB,
+        sessionId: sessionB.session_id,
+      }),
+    );
+    const invalidAlert = await waitFor(
+      () => query<HTMLElement>(mounted.container, '[data-saved-logs-error="true"]'),
+      "alerta de logs de otra sesión en el componente",
+    );
+    assert(
+      scopeText(invalidAlert).includes("pertenecen a otra sesión"),
+      "mensaje de sesión ajena en logs",
+    );
+    assert(
+      !logSection(mounted.container).querySelector("li[data-log-entry-id]"),
+      "no se muestran entradas de logs ajenos",
+    );
+    assert(exportButton(mounted.container).disabled, "exportación bloqueada con logs ajenos");
+
+    await mounted.render(
+      propsFor(sessionA, makeSavedLogs(sessionA.session_id, [
+        makeLogEntry("log-malo", { source_id: "app.log" }),
+      ])),
+    );
+    const malformedAlert = await waitFor(
+      () => query<HTMLElement>(mounted.container, '[data-saved-logs-error="true"]'),
+      "alerta de entradas guardadas mal formadas",
+    );
+    assert(
+      scopeText(malformedAlert).includes("no son válidas para esta sesión"),
+      "entradas no saneadas o inválidas rechazadas",
+    );
+    assert(
+      !logSection(mounted.container).querySelector("li[data-log-entry-id]"),
+      "no se muestran entradas inválidas",
+    );
+
+    // Cambio de sesión reinicia la selección y el destino.
+    currentSession = sessionB;
+    currentSavedLogs = savedLogsSessionB;
+    await mounted.render(propsFor(sessionB, savedLogsSessionB));
+    await waitFor(
+      () =>
+        requireElement<HTMLElement>(mounted.container, ".trace-incident-export").getAttribute(
+          "data-session-id",
+        ) === sessionB.session_id,
+      "cambio a sesión B en exportación",
+    );
+    assert(
+      scopeText(destinationStatus(mounted.container)).includes(
+        "Ningún destino elegido todavía.",
+      ),
+      "destino invalidado al cambiar de sesión",
+    );
+    assert(
+      logSelectionCount(mounted.container) === "Ninguna entrada de log seleccionada",
+      "selección de logs reiniciada al cambiar de sesión",
+    );
+    assert(!query(mounted.container, '[data-log-selection-stale="true"]'), "sin obsoletos en sesión B");
+    assert(!query(mounted.container, '[data-saved-logs-error="true"]'), "sin alertas en sesión B");
+    assert(
+      logSection(mounted.container).querySelector('li[data-log-entry-id="log-b-session"]'),
+      "entradas guardadas de sesión B visibles",
+    );
+    assert(
+      !logSection(mounted.container).querySelector('li[data-log-entry-id="log-new-2"]'),
+      "entradas de sesión A no contaminan B",
+    );
+  } finally {
+    await mounted.unmount();
+  }
+}
+
 async function run(): Promise<void> {
   const tests: Array<[string, () => Promise<void>]> = [
     ["estado inicial, resumen de documentos y advertencia", testInitialSummaryAndWarning],
@@ -1810,6 +2445,14 @@ async function run(): Promise<void> {
     ["invalidación al cambiar de sesión y respuestas asíncronas obsoletas", testSessionInvalidationAndStaleAsync],
     ["contrato, validadores y CSS acotado", testContractValidatorsAndScopedCss],
     ["sesión inválida: error fatal sin callbacks", testInvalidSessionFatal],
+    [
+      "logs guardados: sin selección por defecto y selección parcial por ID",
+      testSavedLogsPartialAndNoSelection,
+    ],
+    [
+      "logs guardados: reemplazo, selección obsoleta, errores y cambio de sesión",
+      testSavedLogsInvalidationStaleAndErrors,
+    ],
   ];
   for (const [name, test] of tests) {
     try {

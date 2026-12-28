@@ -10,6 +10,14 @@ import {
   type SessionReviewDraft,
 } from "../review/reviewDraft";
 import {
+  HARD_MAX_ENTRIES,
+  validateAppliedLogPolicy,
+  validateLogPreviewEntry,
+  type LogPreviewEntry,
+} from "../logs/contract";
+import type { SavedApplicationLogs } from "../logs/integration";
+import { isOpaqueLogId } from "../logs/reviewModel";
+import {
   AGENT_INSTRUCTIONS_FILE,
   BUG_REPORT_FILE,
   MANIFEST_FILE,
@@ -129,6 +137,108 @@ export function orderedSelectedScreenshotIds(
   return screenshots
     .filter((screenshot) => selected.has(screenshot.id))
     .map((screenshot) => screenshot.id);
+}
+
+/**
+ * Devuelve las entradas guardadas seleccionadas en el orden persistido. Los
+ * IDs ajenos o duplicados se ignoran; la selección vacía es válida.
+ */
+export function orderedSelectedLogEntries(
+  entries: readonly LogPreviewEntry[],
+  selectedIds: Iterable<string>,
+): LogPreviewEntry[] {
+  const selected = new Set(selectedIds);
+  return entries.filter((entry) => selected.has(entry.entry_id));
+}
+
+/** Devuelve los IDs opacos seleccionados en el orden guardado. */
+export function orderedSelectedLogEntryIds(
+  entries: readonly LogPreviewEntry[],
+  selectedIds: Iterable<string>,
+): string[] {
+  return orderedSelectedLogEntries(entries, selectedIds).map((entry) => entry.entry_id);
+}
+
+export interface NormalizedIncidentSavedLogs {
+  /** Solo entradas guardadas validadas y ya saneadas; nunca logs crudos. */
+  entries: LogPreviewEntry[];
+  error: string | null;
+  /** Firma estable de sesión, política y entradas para invalidar selección. */
+  signature: string;
+}
+
+/**
+ * Valida estructuralmente las entradas guardadas que entrega el anfitrión y
+ * las vincula a la sesión abierta. No vuelve a sanear mensajes: solo acepta
+ * las entradas ya saneadas de `logs.json` y rechaza formas o sesiones ajenas.
+ */
+export function normalizeIncidentSavedLogs(
+  saved: SavedApplicationLogs | null | undefined,
+  session: ReviewableSession,
+): NormalizedIncidentSavedLogs {
+  if (saved === null || saved === undefined) {
+    return { entries: [], error: null, signature: "none" };
+  }
+  const invalid = (message: string): NormalizedIncidentSavedLogs => ({
+    entries: [],
+    error: message,
+    signature: `invalid:${message}`,
+  });
+  if (typeof saved !== "object" || Array.isArray(saved)) {
+    return invalid("Las entradas guardadas de logs.json no tienen un formato válido.");
+  }
+  if (saved.savedVersion !== "1") {
+    return invalid("La versión de logs.json no está admitida para exportar.");
+  }
+  if (saved.sessionId !== session.session_id) {
+    return invalid(
+      "Las entradas guardadas de logs.json pertenecen a otra sesión. Reabre el paquete o actualiza logs.json.",
+    );
+  }
+  let policy;
+  try {
+    policy = validateAppliedLogPolicy(saved.policy);
+  } catch {
+    return invalid("La política guardada de logs.json no es válida.");
+  }
+  if (
+    !Array.isArray(saved.entries) ||
+    saved.entries.length === 0 ||
+    saved.entries.length > HARD_MAX_ENTRIES ||
+    saved.entries.length > policy.limits.max_entries
+  ) {
+    return invalid("Las entradas guardadas de logs.json no son válidas para esta sesión.");
+  }
+  const entries: LogPreviewEntry[] = [];
+  const seen = new Set<string>();
+  for (const candidate of saved.entries) {
+    let entry: LogPreviewEntry;
+    try {
+      entry = validateLogPreviewEntry(candidate);
+    } catch {
+      return invalid("Las entradas guardadas de logs.json no son válidas para esta sesión.");
+    }
+    if (
+      !isOpaqueLogId(entry.entry_id) ||
+      seen.has(entry.entry_id) ||
+      !/^source-\d{1,4}$/.test(entry.source_id) ||
+      entry.message.length === 0
+    ) {
+      return invalid("Las entradas guardadas de logs.json no son válidas para esta sesión.");
+    }
+    seen.add(entry.entry_id);
+    entries.push(entry);
+  }
+  return {
+    entries,
+    error: null,
+    signature: JSON.stringify({
+      sessionId: saved.sessionId,
+      savedVersion: saved.savedVersion,
+      policy,
+      entries,
+    }),
+  };
 }
 
 /**

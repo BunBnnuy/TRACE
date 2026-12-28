@@ -2,8 +2,9 @@
  * Contrato TypeScript de la exportación de incidentes TRACE.
  *
  * Refleja la API pública real de `crates/trace-incident`:
- * - `IncidentExportRequest` (`selected_screenshots` en orden del catálogo),
- * - `IncidentExport` / `ExportedScreenshot`,
+ * - `IncidentExportRequest` (`selected_screenshots` en orden del catálogo y
+ *   `selected_log_entries` opcional en orden guardado),
+ * - `IncidentExport` / `ExportedScreenshot` / `ExportedLogEntry`,
  * - nombres fijos de archivos, esquemas, límites duros y códigos estables de
  *   `IncidentError::code()`.
  *
@@ -13,8 +14,11 @@
  */
 
 import type { ReviewableSession } from "../review/contract";
+import { LOG_LEVELS, type LogLevel, type LogPreviewEntry } from "../logs/contract";
 
 export const MAX_SELECTED_SCREENSHOTS = 500;
+export const MAX_SELECTED_LOG_ENTRIES = 10_000;
+export const MAX_LOG_ENTRY_ID_CHARS = 128;
 export const MAX_SESSION_JSON_BYTES = 32 * 1024 * 1024;
 export const MAX_REVIEW_JSON_BYTES = 8 * 1024 * 1024;
 export const MAX_SCREENSHOT_BYTES = 32 * 1024 * 1024;
@@ -32,6 +36,8 @@ export const REPRODUCTION_FILE = "REPRODUCTION.md";
 export const AGENT_INSTRUCTIONS_FILE = "AGENT_INSTRUCTIONS.md";
 export const STEPS_FILE = "steps.json";
 export const MANIFEST_FILE = "manifest.json";
+export const FILTERED_LOGS_FILE = "filtered-logs.json";
+export const LOG_REFERENCES_FILE = "LOG_REFERENCES.md";
 
 export const STEPS_SCHEMA = "trace-incident-steps";
 export const STEPS_SCHEMA_VERSION = "1";
@@ -49,6 +55,15 @@ export const INCIDENT_ERROR_CODES = [
   "invalid_session_json",
   "unsupported_session_contract",
   "invalid_session_contract",
+  "invalid_saved_logs_json",
+  "unsupported_saved_logs_version",
+  "saved_logs_session_mismatch",
+  "saved_logs_session_digest_mismatch",
+  "invalid_saved_logs",
+  "too_many_selected_log_entries",
+  "duplicate_selected_log_entry",
+  "invalid_selected_log_entry",
+  "unknown_selected_log_entry",
   "invalid_review_json",
   "unsupported_review_version",
   "invalid_review",
@@ -84,6 +99,21 @@ export const INCIDENT_ERROR_MESSAGES: Record<IncidentErrorCode, string> = {
   invalid_session_json: "session.json no es un JSON válido o no se pudo leer.",
   unsupported_session_contract: "Solo se admiten sesiones TRACE v0.2 o v0.3.",
   invalid_session_contract: "La sesión no cumple el contrato de trace-evidence.",
+  invalid_saved_logs_json: "logs.json no tiene el formato esperado o no se pudo leer.",
+  unsupported_saved_logs_version: "La versión de logs.json no está admitida.",
+  saved_logs_session_mismatch:
+    "Las entradas guardadas de logs.json pertenecen a otra sesión.",
+  saved_logs_session_digest_mismatch:
+    "El resumen de la sesión no coincide con el contenido guardado en logs.json.",
+  invalid_saved_logs:
+    "El contenido de logs.json no cumple el contrato de entradas guardadas.",
+  too_many_selected_log_entries:
+    "Se seleccionaron demasiadas entradas de log; reduce la selección antes de exportar.",
+  duplicate_selected_log_entry: "La selección contiene una entrada de log duplicada.",
+  invalid_selected_log_entry:
+    "La selección incluye una entrada de log con formato inválido.",
+  unknown_selected_log_entry:
+    "La selección incluye una entrada de log que ya no existe en logs.json.",
   invalid_review_json: "review.json no tiene el formato esperado.",
   unsupported_review_version: "La versión de review.json no está admitida.",
   invalid_review: "Las anotaciones de revisión no cumplen el contrato.",
@@ -123,6 +153,11 @@ export interface IncidentDestinationSelection {
 export interface IncidentExportRequest {
   /** IDs de capturas del catálogo seleccionados explícitamente, en orden de catálogo. */
   selected_screenshots: string[];
+  /**
+   * IDs opacos de entradas guardadas en logs.json seleccionadas explícitamente,
+   * en el orden guardado. Vacío desactiva la exportación de logs.
+   */
+  selected_log_entries: string[];
 }
 
 /** Metadatos de una captura validada incluida en el paquete. */
@@ -132,6 +167,16 @@ export interface IncidentExportedScreenshot {
   width: number;
   height: number;
   sha256: string;
+}
+
+/** Metadatos de una entrada guardada incluida en el paquete. */
+export interface IncidentExportedLogEntry {
+  entry_id: string;
+  at_ms: number;
+  timestamp_utc: string;
+  level: LogLevel;
+  source_id: string;
+  correlated_evidence_count: number;
 }
 
 /** Resultado equivalente a `IncidentExport` de Rust. */
@@ -146,6 +191,8 @@ export interface IncidentExportResult {
   session_id: string;
   contract_version: "0.2" | "0.3";
   selected_screenshots: IncidentExportedScreenshot[];
+  /** Entradas guardadas seleccionadas efectivamente incluidas; vacío sin logs. */
+  selected_log_entries: IncidentExportedLogEntry[];
 }
 
 /** Error estructural con campo y motivo estáticos (sin valores crudos). */
@@ -343,10 +390,81 @@ export function validateIncidentDestination(
   return selection;
 }
 
+const LOG_ENTRY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const LOG_SOURCE_ID_RE = /^source-\d{1,4}$/;
+const UTC_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
+
+function expectLogEntryId(value: unknown, field: string): string {
+  const text = expectString(value, field);
+  if (text.length > MAX_LOG_ENTRY_ID_CHARS || !LOG_ENTRY_ID_RE.test(text) || text.includes("..")) {
+    fail(field, "no es un identificador opaco de entrada de log válido");
+  }
+  return text;
+}
+
+function expectLogLevel(value: unknown, field: string): LogLevel {
+  if (typeof value !== "string" || !(LOG_LEVELS as readonly string[]).includes(value)) {
+    fail(field, "nivel de log no permitido por el contrato");
+  }
+  return value as LogLevel;
+}
+
+function expectLogSourceId(value: unknown, field: string): string {
+  const text = expectString(value, field);
+  if (!LOG_SOURCE_ID_RE.test(text)) {
+    fail(field, "fuente de log opaca no válida");
+  }
+  return text;
+}
+
+function expectUtcTimestamp(value: unknown, field: string): string {
+  const text = expectString(value, field);
+  const match = UTC_TIMESTAMP_RE.exec(text);
+  if (!match) fail(field, "debe ser un instante UTC RFC 3339 canónico");
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const monthDays = [
+    31,
+    leap ? 29 : 28,
+    31,
+    30,
+    31,
+    30,
+    31,
+    31,
+    30,
+    31,
+    30,
+    31,
+  ];
+  const maxDay = month >= 1 && month <= 12 ? monthDays[month - 1] : 0;
+  if (
+    day < 1 ||
+    day > maxDay ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    fail(field, "debe ser un instante UTC RFC 3339 canónico");
+  }
+  return text;
+}
+
 /** Expectativa para contrastar el resultado con la sesión y selección explícita. */
 export interface IncidentExportResultExpectation {
   session: Pick<ReviewableSession, "session_id" | "contract_version" | "screenshots">;
   selectedScreenshotIds: readonly string[];
+  /**
+   * Entradas guardadas seleccionadas explícitamente, en el orden guardado.
+   * Si se omite se asume selección vacía (paquete sin logs).
+   */
+  selectedLogEntries?: readonly LogPreviewEntry[];
 }
 
 /**
@@ -367,6 +485,7 @@ export function validateIncidentExportResult(
     "session_id",
     "contract_version",
     "selected_screenshots",
+    "selected_log_entries",
   ]);
 
   const package_dir = expectNonEmptyStringNoControl(root.package_dir, "package_dir", 4096);
@@ -416,6 +535,53 @@ export function validateIncidentExportResult(
       width: expectIntegerInRange(item.width, `${path}.width`, 1, 32_768),
       height: expectIntegerInRange(item.height, `${path}.height`, 1, 32_768),
       sha256: expectSha256(item.sha256, `${path}.sha256`),
+    });
+  }
+
+  if (!Array.isArray(root.selected_log_entries)) {
+    fail("selected_log_entries", "debe ser una lista");
+  }
+  if (root.selected_log_entries.length > MAX_SELECTED_LOG_ENTRIES) {
+    fail(
+      "selected_log_entries",
+      `no puede superar ${MAX_SELECTED_LOG_ENTRIES} entradas`,
+    );
+  }
+  const seenLogIds = new Set<string>();
+  const selected_log_entries: IncidentExportedLogEntry[] = [];
+  for (let index = 0; index < root.selected_log_entries.length; index += 1) {
+    const path = `selected_log_entries[${index}]`;
+    const item = expectRecord(root.selected_log_entries[index], path);
+    assertExactKeys(item, path, [
+      "entry_id",
+      "at_ms",
+      "timestamp_utc",
+      "level",
+      "source_id",
+      "correlated_evidence_count",
+    ]);
+    const entry_id = expectLogEntryId(item.entry_id, `${path}.entry_id`);
+    if (seenLogIds.has(entry_id)) {
+      fail(`${path}.entry_id`, "identificador de entrada de log duplicado");
+    }
+    seenLogIds.add(entry_id);
+    selected_log_entries.push({
+      entry_id,
+      at_ms: expectIntegerInRange(
+        item.at_ms,
+        `${path}.at_ms`,
+        0,
+        Number.MAX_SAFE_INTEGER,
+      ),
+      timestamp_utc: expectUtcTimestamp(item.timestamp_utc, `${path}.timestamp_utc`),
+      level: expectLogLevel(item.level, `${path}.level`),
+      source_id: expectLogSourceId(item.source_id, `${path}.source_id`),
+      correlated_evidence_count: expectIntegerInRange(
+        item.correlated_evidence_count,
+        `${path}.correlated_evidence_count`,
+        0,
+        MAX_SELECTED_LOG_ENTRIES,
+      ),
     });
   }
 
@@ -472,6 +638,58 @@ export function validateIncidentExportResult(
         fail(`${path}.sha256`, "no coincide con el SHA-256 del catálogo");
       }
     }
+
+    const expectedLogs = expected.selectedLogEntries ?? [];
+    if (expectedLogs.length > MAX_SELECTED_LOG_ENTRIES) {
+      fail(
+        "selectedLogEntries",
+        `no puede superar ${MAX_SELECTED_LOG_ENTRIES} entradas`,
+      );
+    }
+    const expectedLogIds = new Set<string>();
+    for (let index = 0; index < expectedLogs.length; index += 1) {
+      const expectedLog = expectedLogs[index];
+      if (!expectedLog || !Array.isArray(expectedLog.correlated_evidence)) {
+        fail(`selectedLogEntries[${index}]`, "entrada guardada esperada inválida");
+      }
+      const id = expectLogEntryId(
+        expectedLog.entry_id,
+        `selectedLogEntries[${index}].entry_id`,
+      );
+      if (expectedLogIds.has(id)) {
+        fail(`selectedLogEntries[${index}].entry_id`, "identificador de log duplicado");
+      }
+      expectedLogIds.add(id);
+    }
+    if (selected_log_entries.length !== expectedLogs.length) {
+      fail("selected_log_entries", "no coincide con la selección explícita de logs");
+    }
+    for (let index = 0; index < expectedLogs.length; index += 1) {
+      const expectedLog = expectedLogs[index];
+      const exported = selected_log_entries[index];
+      const path = `selected_log_entries[${index}]`;
+      if (exported.entry_id !== expectedLog.entry_id) {
+        fail(`${path}.entry_id`, "debe seguir el orden guardado de las entradas");
+      }
+      if (exported.at_ms !== expectedLog.at_ms) {
+        fail(`${path}.at_ms`, "no coincide con la entrada guardada");
+      }
+      if (exported.timestamp_utc !== expectedLog.timestamp_utc) {
+        fail(`${path}.timestamp_utc`, "no coincide con la entrada guardada");
+      }
+      if (exported.level !== expectedLog.level) {
+        fail(`${path}.level`, "no coincide con la entrada guardada");
+      }
+      if (exported.source_id !== expectedLog.source_id) {
+        fail(`${path}.source_id`, "no coincide con la fuente guardada");
+      }
+      if (exported.correlated_evidence_count !== expectedLog.correlated_evidence.length) {
+        fail(
+          `${path}.correlated_evidence_count`,
+          "no coincide con la evidencia correlacionada guardada",
+        );
+      }
+    }
   }
 
   return {
@@ -483,6 +701,7 @@ export function validateIncidentExportResult(
     session_id,
     contract_version,
     selected_screenshots,
+    selected_log_entries,
   };
 }
 

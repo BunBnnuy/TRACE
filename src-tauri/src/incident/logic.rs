@@ -45,6 +45,10 @@ pub(crate) struct DestinationSelection {
 #[serde(deny_unknown_fields)]
 pub(crate) struct IncidentExportRequestPayload {
     pub(crate) selected_screenshots: Vec<String>,
+    /// IDs opacos de entradas guardadas en `logs.json`. Vacío preserva la
+    /// exportación sin logs.
+    #[serde(default)]
+    pub(crate) selected_log_entries: Vec<String>,
 }
 
 /// Envío tipado desde `IncidentExport` al backend real.
@@ -70,6 +74,17 @@ pub(crate) struct IncidentExportedScreenshotView {
     pub(crate) sha256: String,
 }
 
+/// Metadatos serializados de una entrada guardada incluida en el paquete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct IncidentExportedLogEntryView {
+    pub(crate) entry_id: String,
+    pub(crate) at_ms: u64,
+    pub(crate) timestamp_utc: String,
+    pub(crate) level: String,
+    pub(crate) source_id: String,
+    pub(crate) correlated_evidence_count: usize,
+}
+
 /// Resultado serializado equivalente a `IncidentExport` de `trace-incident`.
 ///
 /// Los campos coinciden exactamente con el contrato TypeScript del frontend.
@@ -83,6 +98,7 @@ pub(crate) struct IncidentExportView {
     pub(crate) session_id: String,
     pub(crate) contract_version: String,
     pub(crate) selected_screenshots: Vec<IncidentExportedScreenshotView>,
+    pub(crate) selected_log_entries: Vec<IncidentExportedLogEntryView>,
 }
 
 #[derive(Default)]
@@ -181,7 +197,10 @@ pub(crate) fn export_incident_for_tokens(
         &bundle.session_id,
     )?;
 
-    let request = build_export_request(&submission.request.selected_screenshots)?;
+    let request = build_export_request(
+        &submission.request.selected_screenshots,
+        &submission.request.selected_log_entries,
+    )?;
     let export = export_incident_package(&source, &request, &output_parent)
         .map_err(|error| error.code().to_owned())?;
 
@@ -202,6 +221,18 @@ pub(crate) fn export_incident_for_tokens(
                 width: screenshot.width,
                 height: screenshot.height,
                 sha256: screenshot.sha256,
+            })
+            .collect(),
+        selected_log_entries: export
+            .selected_log_entries
+            .into_iter()
+            .map(|entry| IncidentExportedLogEntryView {
+                entry_id: entry.entry_id,
+                at_ms: entry.at_ms,
+                timestamp_utc: entry.timestamp_utc,
+                level: entry.level,
+                source_id: entry.source_id,
+                correlated_evidence_count: entry.correlated_evidence_count,
             })
             .collect(),
     })
@@ -265,13 +296,17 @@ fn review_matches_persisted(draft: &ReviewDraft, persisted: &ReviewAnnotations) 
         })
 }
 
-fn build_export_request(selected_screenshots: &[String]) -> Result<IncidentExportRequest, String> {
+fn build_export_request(
+    selected_screenshots: &[String],
+    selected_log_entries: &[String],
+) -> Result<IncidentExportRequest, String> {
     let mut request = IncidentExportRequest::new();
     for raw_id in selected_screenshots {
         let identifier = Identifier::new(raw_id.clone())
             .map_err(|_| ERROR_UNKNOWN_SELECTED_SCREENSHOT.to_owned())?;
         request = request.with_screenshot(identifier);
     }
+    request = request.with_log_entries(selected_log_entries.iter().cloned());
     Ok(request)
 }
 

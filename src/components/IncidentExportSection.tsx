@@ -9,6 +9,7 @@ import type {
   ScreenshotImageLoader,
   SessionReviewDraft,
 } from "../features/review";
+import type { SavedApplicationLogs } from "../features/logs";
 import { chooseIncidentDestination, exportIncident } from "../lib/incident";
 import { loadReviewScreenshot } from "../lib/review";
 
@@ -16,6 +17,7 @@ interface IncidentExportSectionProps {
   token: string;
   session: ReviewableSession;
   savedReview: SessionReviewDraft | null;
+  savedLogs: SavedApplicationLogs | null;
   hasPendingReviewChanges: boolean;
 }
 
@@ -27,6 +29,7 @@ export function IncidentExportSection({
   token,
   session,
   savedReview,
+  savedLogs,
   hasPendingReviewChanges,
 }: IncidentExportSectionProps) {
   const thumbnailCacheRef = useRef(new Map<string, Promise<ReviewImageResource>>());
@@ -56,6 +59,7 @@ export function IncidentExportSection({
     <IncidentExport
       session={session}
       review={savedReview}
+      savedLogs={savedLogs}
       hasPendingReviewChanges={hasPendingReviewChanges}
       loadScreenshotThumbnail={loadThumbnail}
       onChooseDestination={handleChooseDestination}

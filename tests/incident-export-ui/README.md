@@ -19,8 +19,9 @@ comprobación falla.
 
 ## Cobertura
 
-- Estado inicial sin capturas seleccionadas, resumen de documentos fijos,
-  nombres de salida, revisión incluida, ausencia de promesas de JUMP/logs y
+- Estado inicial sin capturas ni entradas de logs seleccionadas, resumen de
+  documentos fijos, nombres de salida, revisión incluida, ausencia de promesas
+  de JUMP, logs condicionales (`filtered-logs.json` y `LOG_REFERENCES.md`) y
   advertencia sobre metadatos y texto.
 - Miniaturas por callback seguro solo con IDs del catálogo: carga, ausente,
   error, URL vacía, reintento y ausencia de loader sin imágenes inventadas.
@@ -37,3 +38,8 @@ comprobación falla.
   códigos de error y comprobación de CSS acotado al prefijo
   `.trace-incident-export`.
 - Sesión inválida: error fatal accesible sin invocar callbacks ni miniaturas.
+- Logs guardados opcionales: selección parcial por ID en orden guardado,
+  exportación sin logs, selección total/limpieza, reemplazo de logs que
+  invalida selección obsoleta y bloquea la exportación, alertas por logs de
+  otra sesión o mal formados, errores de backend tipados y rechazo de
+  resultados cuyo `selected_log_entries` no coincide con la selección.
