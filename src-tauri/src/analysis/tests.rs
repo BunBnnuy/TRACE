@@ -10,17 +10,18 @@ use std::time::Duration;
 use trace_analysis::{FindingKind, ModelResponse, ResponseFinding};
 use trace_cli::DiscoveryRequest;
 use trace_runner::{
-    ApprovedAnalysis, CancellationToken, ClaudeEffort, RunMetadata, RunOutcome, RunnerError,
+    ApprovedAnalysis, CancellationToken, ClaudeEffort, ClaudeExecutable, RunMetadata, RunOutcome,
+    RunnerError,
 };
 
 use super::logic::{
     claude_availability_with_request, open_package_view, prepare_preview,
     provider_views_with_availability, resolve_claude_executable_with_request, run_analysis_core,
-    save_report, AnalysisExecutor, AnalysisManager, PrepareAnalysisSubmission,
-    RunAnalysisSubmission, ERROR_BUSY, ERROR_CONTEXT_MISMATCH, ERROR_PREVIEW_MISSING,
-    ERROR_PROVIDER_UNAVAILABLE, ERROR_REPORT_MISSING, ERROR_SESSION_MISMATCH,
-    REASON_CLAUDE_NOT_DETECTED, REASON_CODEX_BLOCKED, REASON_NATIVE_NOT_FOUND,
-    REASON_OPENCODE_UNSUPPORTED,
+    save_report, validate_confirmed_submission, AnalysisExecutor, AnalysisManager,
+    ClaudeProcessExecutor, PrepareAnalysisSubmission, RunAnalysisSubmission, ERROR_BUSY,
+    ERROR_CONTEXT_MISMATCH, ERROR_PREVIEW_MISSING, ERROR_PROVIDER_UNAVAILABLE,
+    ERROR_REPORT_MISSING, ERROR_SESSION_MISMATCH, REASON_CLAUDE_NOT_DETECTED, REASON_CODEX_BLOCKED,
+    REASON_NATIVE_NOT_FOUND, REASON_OPENCODE_UNSUPPORTED,
 };
 use crate::cli_discovery::CliDiscoveryManager;
 use crate::incident::logic::{ExportedPackageRef, ExportedPackageSelection, IncidentManager};
@@ -853,4 +854,256 @@ fn analysis_preview_uses_only_censored_derivative_from_exported_package() {
     assert!(!preview.selected_images[0]
         .package_path
         .contains("02-despues"));
+}
+
+fn simulated_claude(mode: &str) -> (common::TempDir, ClaudeExecutable) {
+    let dir = common::TempDir::new(&format!("claude-{mode}"));
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("crates")
+        .join("trace-runner")
+        .join("tests")
+        .join("support")
+        .join("fake_claude.rs");
+    let file_name = if cfg!(windows) {
+        format!("trace-runner-fake-claude-{mode}.exe")
+    } else {
+        format!("trace-runner-fake-claude-{mode}")
+    };
+    let target = dir.path().join(file_name);
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = std::process::Command::new(rustc)
+        .arg("--edition=2021")
+        .arg("--crate-name")
+        .arg("trace_runner_fake_claude")
+        .arg("-C")
+        .arg("debuginfo=0")
+        .arg("-o")
+        .arg(&target)
+        .arg(&source)
+        .output()
+        .expect("invocar rustc para compilar el proceso simulado");
+    assert!(
+        output.status.success(),
+        "no se pudo compilar el proceso simulado: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let executable = ClaudeExecutable::select(&target).expect("ejecutable simulado verificado");
+    (dir, executable)
+}
+
+fn sibling(exe: &Path, suffix: &str) -> PathBuf {
+    let file_name = exe
+        .file_name()
+        .expect("nombre de ejecutable")
+        .to_string_lossy();
+    exe.with_file_name(format!("{file_name}.{suffix}"))
+}
+
+fn workspace_root_from_log(exe: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(sibling(exe, "cwdtxt")).ok()?;
+    let cwd = PathBuf::from(text.trim());
+    cwd.parent().map(Path::to_path_buf)
+}
+
+#[test]
+fn simulated_claude_process_end_to_end_generates_publishable_report() {
+    let (temp, package_dir) = make_package();
+    let package = package_ref("pkg-offline-flow", &package_dir);
+    let manager = AnalysisManager::default();
+    let preview = prepare_preview(
+        &manager,
+        &package,
+        &prepare_submission(&["shot-inicial"], &["entry-10-aaaaaaaaaaaaaaaa"]),
+    )
+    .expect("vista previa autorizada");
+    assert_eq!(preview.selected_images.len(), 1);
+    assert!(preview.context_json.contains("image:shot-inicial"));
+    assert!(!preview.context_json.contains("image:shot-despues"));
+    assert!(!preview
+        .context_json
+        .contains("log:entry-12-cccccccccccccccc"));
+    assert!(!preview
+        .context_json
+        .contains("ENTRADA_NO_SELECCIONADA_SENTINEL"));
+
+    let (_exe_dir, executable) = simulated_claude("success-image");
+    let exe_path = executable.path().to_path_buf();
+    let executor = ClaudeProcessExecutor::new(executable);
+    let mut submission = run_submission(&preview.context_json);
+    submission.model = Some("sonnet".to_owned());
+    submission.effort = Some("high".to_owned());
+    let before = tree_snapshot(&package_dir);
+
+    let result =
+        run_analysis_core(&manager, &package, &submission, &executor).expect("análisis simulado");
+    assert_eq!(result.response.summary, "Respuesta sintética validada");
+    assert_eq!(
+        result.response.findings[0].evidence_ids,
+        ["image:shot-inicial"]
+    );
+    assert!(result.report.available);
+    assert_eq!(result.report.session_id, SESSION_ID);
+    assert_eq!(result.report.markdown_file_name, "AI_ANALYSIS.md");
+    assert_eq!(result.report.json_file_name, "ai-analysis.json");
+    assert!(result.report.markdown_bytes > 0);
+    assert!(result.report.json_bytes > 0);
+    assert_eq!(result.report.context_sha256.len(), 64);
+    assert_eq!(result.report.manifest_sha256.len(), 64);
+    let workspace_root =
+        workspace_root_from_log(&exe_path).expect("el proceso simulado registró su cwd");
+    assert!(
+        !workspace_root.exists(),
+        "el entorno temporal debe eliminarse tras el éxito"
+    );
+    assert_eq!(
+        tree_snapshot(&package_dir),
+        before,
+        "el paquete no cambia durante el análisis"
+    );
+
+    let published = save_report(&manager, &package).expect("guardar informe");
+    assert_eq!(
+        published.directory_name,
+        format!("trace-report-{SESSION_ID}")
+    );
+    let report_dir = package_dir
+        .parent()
+        .expect("padre")
+        .join(&published.directory_name);
+    let markdown = fs::read_to_string(report_dir.join("AI_ANALYSIS.md")).expect("markdown");
+    let report_json = fs::read_to_string(report_dir.join("ai-analysis.json")).expect("json");
+    assert_eq!(published.markdown_bytes, markdown.len());
+    assert_eq!(published.json_bytes, report_json.len());
+    assert!(markdown.contains("Respuesta sintética validada"));
+    assert!(markdown.contains("Hallazgo sintético con imagen aprobada"));
+    assert!(markdown.contains("image:shot-inicial"));
+    assert!(report_json.contains("\"provider_id\": \"claude_code\""));
+    assert!(report_json.contains("\"model\": \"sonnet\""));
+    let temp_text = temp.path().to_string_lossy().into_owned();
+    for artifact in [&markdown, &report_json] {
+        for forbidden in [
+            "screenshots/02-despues.png",
+            "ENTRADA_NO_SELECCIONADA_SENTINEL",
+            "SECRET_STDERR_SINTETICO",
+            "SECRET_RESPONSE_SINTETICO",
+            temp_text.as_str(),
+        ] {
+            assert!(!artifact.contains(forbidden), "{forbidden}");
+        }
+    }
+    assert_eq!(
+        tree_snapshot(&package_dir),
+        before,
+        "el paquete original intacto"
+    );
+}
+
+#[test]
+fn analysis_without_prepared_confirmation_is_denied_before_process() {
+    let (_temp, package_dir) = make_package();
+    let package = package_ref("pkg-denied", &package_dir);
+    let manager = AnalysisManager::default();
+    let (_exe_dir, executable) = simulated_claude("success-image");
+    let exe_path = executable.path().to_path_buf();
+    let before = tree_snapshot(&package_dir);
+
+    let unconfirmed = run_submission("{}");
+    assert_eq!(
+        validate_confirmed_submission(&manager, &package, &unconfirmed).unwrap_err(),
+        ERROR_PREVIEW_MISSING
+    );
+    let executor = ClaudeProcessExecutor::new(executable);
+    assert_eq!(
+        run_analysis_core(&manager, &package, &unconfirmed, &executor).unwrap_err(),
+        ERROR_PREVIEW_MISSING
+    );
+    assert!(
+        !sibling(&exe_path, "cwdtxt").exists(),
+        "no debe lanzarse el proceso sin vista previa preparada"
+    );
+    assert_eq!(
+        save_report(&manager, &package).unwrap_err(),
+        ERROR_REPORT_MISSING
+    );
+    assert_eq!(tree_snapshot(&package_dir), before);
+
+    let preview = prepare_preview(
+        &manager,
+        &package,
+        &prepare_submission(&["shot-inicial"], &["entry-10-aaaaaaaaaaaaaaaa"]),
+    )
+    .expect("vista previa autorizada");
+    let mut tampered = run_submission(&preview.context_json);
+    tampered.context_json.push(' ');
+    assert_eq!(
+        validate_confirmed_submission(&manager, &package, &tampered).unwrap_err(),
+        ERROR_CONTEXT_MISMATCH
+    );
+    assert_eq!(
+        run_analysis_core(&manager, &package, &tampered, &executor).unwrap_err(),
+        ERROR_CONTEXT_MISMATCH
+    );
+    let mut other_selection = run_submission(&preview.context_json);
+    other_selection.request.selected_log_entries.clear();
+    assert_eq!(
+        run_analysis_core(&manager, &package, &other_selection, &executor).unwrap_err(),
+        ERROR_CONTEXT_MISMATCH
+    );
+    assert!(
+        !sibling(&exe_path, "cwdtxt").exists(),
+        "no debe lanzarse el proceso con confirmación alterada"
+    );
+    assert_eq!(
+        save_report(&manager, &package).unwrap_err(),
+        ERROR_REPORT_MISSING
+    );
+    assert_eq!(tree_snapshot(&package_dir), before);
+}
+
+#[test]
+fn simulated_claude_process_failure_is_safe_and_leaves_no_report() {
+    let (temp, package_dir) = make_package();
+    let package = package_ref("pkg-process-failure", &package_dir);
+    let manager = AnalysisManager::default();
+    let preview = prepare_preview(
+        &manager,
+        &package,
+        &prepare_submission(&["shot-inicial"], &["entry-10-aaaaaaaaaaaaaaaa"]),
+    )
+    .expect("vista previa autorizada");
+    let submission = run_submission(&preview.context_json);
+    let (_exe_dir, executable) = simulated_claude("exit-error");
+    let exe_path = executable.path().to_path_buf();
+    let executor = ClaudeProcessExecutor::new(executable);
+    let before = tree_snapshot(&package_dir);
+
+    let error = run_analysis_core(&manager, &package, &submission, &executor)
+        .expect_err("fallo del proceso simulado");
+    assert_eq!(error, "process_failed");
+    let temp_text = temp.path().to_string_lossy().into_owned();
+    for secret in [
+        "SECRET_STDERR_SINTETICO",
+        "SECRET_RESPONSE_SINTETICO",
+        "IGNORA",
+        temp_text.as_str(),
+    ] {
+        assert!(!error.contains(secret), "{secret}");
+    }
+    let workspace_root =
+        workspace_root_from_log(&exe_path).expect("el proceso simulado llegó a ejecutarse");
+    assert!(
+        !workspace_root.exists(),
+        "el entorno temporal debe eliminarse tras el fallo"
+    );
+    assert_eq!(
+        save_report(&manager, &package).unwrap_err(),
+        ERROR_REPORT_MISSING
+    );
+    assert!(!package_dir
+        .parent()
+        .expect("padre")
+        .join(format!("trace-report-{SESSION_ID}"))
+        .exists());
+    assert_eq!(tree_snapshot(&package_dir), before);
 }
