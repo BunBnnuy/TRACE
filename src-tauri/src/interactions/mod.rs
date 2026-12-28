@@ -97,11 +97,13 @@ use crate::capture;
 
 pub use logic::InteractionExportResult;
 use logic::{
-    encode_frame, AcceptedClick, AfterCaptureOutcome, FinishedSession, FrameImage,
+    encode_frame, AcceptedClick, AfterAttempt, AfterCaptureOutcome, FinishedSession, FrameImage,
     InteractionRecorder, RecordClickError, ScreenRect, SessionMeta, StopReason,
 };
 use platform::{IndicatorState, ProcessWatch, TargetLiveness};
-use uia::{UiaAttempt, UiaAttemptOutcome, UiaRequest, UiaRuntime, UIA_STOP_GRACE_MS};
+use uia::{
+    attempt_status, UiaAttempt, UiaAttemptOutcome, UiaRequest, UiaRuntime, UIA_STOP_GRACE_MS,
+};
 
 const STATE_ACTIVE: u8 = 1;
 const STATE_PAUSED: u8 = 2;
@@ -298,12 +300,6 @@ fn update_counts(shared: &SharedSession, recorder: &InteractionRecorder) {
         .screenshots
         .store(recorder.screenshots_recorded(), Ordering::Release);
     shared
-        .uia_captured
-        .store(recorder.uia_captured_recorded(), Ordering::Release);
-    shared
-        .uia_degraded
-        .store(recorder.uia_degraded_recorded(), Ordering::Release);
-    shared
         .initial_capture_available
         .store(recorder.initial_capture_available(), Ordering::Release);
 }
@@ -317,10 +313,7 @@ fn merge_notices(first: Option<String>, second: Option<String>) -> Option<String
     }
 }
 
-fn note_uia_degraded(shared: &SharedSession, recorder: &InteractionRecorder) {
-    if recorder.uia_degraded_recorded() == 0 {
-        return;
-    }
+fn note_uia_degraded(shared: &SharedSession) {
     let mut notice = shared
         .notice
         .lock()
@@ -342,10 +335,29 @@ fn note_uia_degraded(shared: &SharedSession, recorder: &InteractionRecorder) {
     }
 }
 
+fn note_uia_attempt_observed(shared: &SharedSession, attempt: &UiaAttempt) {
+    if attempt_status(attempt) == UiaCaptureStatus::Captured {
+        shared.uia_captured.fetch_add(1, Ordering::AcqRel);
+    } else {
+        shared.uia_degraded.fetch_add(1, Ordering::AcqRel);
+        note_uia_degraded(shared);
+    }
+}
+
+/// Publica cada intento UIA en el estado compartido en cuanto se resuelve;
+/// usa una referencia débil para no retener la sesión si el proveedor queda colgado.
+fn attach_uia_feedback(runtime: &UiaRuntime, shared: &Arc<SharedSession>) {
+    let shared = Arc::downgrade(shared);
+    runtime.set_feedback(move |attempt| {
+        if let Some(shared) = shared.upgrade() {
+            note_uia_attempt_observed(&shared, attempt);
+        }
+    });
+}
+
 fn consume_uia_attempt(
     attempt: UiaAttempt,
     recorder: &mut InteractionRecorder,
-    shared: &SharedSession,
     pending_uia: &mut VecDeque<u64>,
     max_uia_observed: &mut u64,
 ) {
@@ -356,20 +368,17 @@ fn consume_uia_attempt(
     }
     if recorder.record_uia_attempt(attempt) {
         *max_uia_observed = (*max_uia_observed).max(observed_at_ms);
-        update_counts(shared, recorder);
-        note_uia_degraded(shared, recorder);
     }
 }
 
 fn drain_uia_results(
     uia: &Option<UiaRuntime>,
     recorder: &mut InteractionRecorder,
-    shared: &SharedSession,
     pending_uia: &mut VecDeque<u64>,
     max_uia_observed: &mut u64,
 ) {
     while let Some(attempt) = uia.as_ref().and_then(UiaRuntime::try_recv) {
-        consume_uia_attempt(attempt, recorder, shared, pending_uia, max_uia_observed);
+        consume_uia_attempt(attempt, recorder, pending_uia, max_uia_observed);
     }
 }
 
@@ -395,7 +404,8 @@ fn submit_uia_request(
                 target_geometry: geometry,
                 outcome: UiaAttemptOutcome::Degraded(status),
             };
-            consume_uia_attempt(attempt, recorder, shared, pending_uia, max_uia_observed);
+            note_uia_attempt_observed(shared, &attempt);
+            consume_uia_attempt(attempt, recorder, pending_uia, max_uia_observed);
         }
     }
 }
@@ -413,28 +423,61 @@ fn request_from_click(click: &AcceptedClick, hwnd: usize, process_id: u32) -> Ui
     }
 }
 
+struct WorkerPlatform<O, L, C, I, S> {
+    open_process: O,
+    target_liveness: L,
+    capture_after_target: C,
+    indicator_set: I,
+    stop_hook_thread: S,
+}
+
 fn run_worker(
+    recorder: InteractionRecorder,
+    shared: Arc<SharedSession>,
+    control_rx: Receiver<ControlCommand>,
+    click_rx: Receiver<AcceptedClick>,
+    uia: Option<UiaRuntime>,
+) {
+    let platform = WorkerPlatform {
+        open_process: ProcessWatch::open,
+        target_liveness: platform::target_liveness,
+        capture_after_target: platform::capture_after_target,
+        indicator_set: platform::indicator_set,
+        stop_hook_thread: |shared: &SharedSession| platform::stop_hook_thread(shared),
+    };
+    run_worker_with(recorder, shared, control_rx, click_rx, uia, platform);
+}
+
+fn run_worker_with<O, L, C, I, S>(
     mut recorder: InteractionRecorder,
     shared: Arc<SharedSession>,
     control_rx: Receiver<ControlCommand>,
     click_rx: Receiver<AcceptedClick>,
     mut uia: Option<UiaRuntime>,
-) {
+    platform: WorkerPlatform<O, L, C, I, S>,
+) where
+    O: FnMut(u32) -> Option<ProcessWatch>,
+    L: FnMut(usize, u32, &mut Option<ProcessWatch>) -> TargetLiveness,
+    C: FnMut(usize, u32, ScreenRect) -> AfterAttempt,
+    I: Fn(IndicatorState),
+    S: Fn(&SharedSession),
+{
+    let WorkerPlatform {
+        mut open_process,
+        mut target_liveness,
+        mut capture_after_target,
+        indicator_set,
+        stop_hook_thread,
+    } = platform;
     let process_id = shared.target_pid.load(Ordering::Acquire);
     let hwnd = shared.target_hwnd.load(Ordering::Acquire);
-    let mut process = ProcessWatch::open(process_id);
+    let mut process = open_process(process_id);
 
     let mut pending_click: Option<AcceptedClick> = None;
     let mut pending_uia: VecDeque<u64> = VecDeque::new();
     let mut max_uia_observed: u64 = 0;
     let (reason, stop_at_ms) = 'worker: loop {
-        drain_uia_results(
-            &uia,
-            &mut recorder,
-            &shared,
-            &mut pending_uia,
-            &mut max_uia_observed,
-        );
+        drain_uia_results(&uia, &mut recorder, &mut pending_uia, &mut max_uia_observed);
         // Los comandos de control se aplican antes que cualquier clic ya
         // recibido para respetar el orden pausa/reanudación frente al hook.
         loop {
@@ -499,7 +542,7 @@ fn run_worker(
 
         let state = shared.state.load(Ordering::Acquire);
         if state == STATE_ACTIVE || state == STATE_PAUSED {
-            match platform::target_liveness(hwnd, process_id, &mut process) {
+            match target_liveness(hwnd, process_id, &mut process) {
                 TargetLiveness::Alive => {}
                 liveness => {
                     begin_stopping(&shared);
@@ -529,7 +572,7 @@ fn run_worker(
                     let Some(geometry) = recorder.pending_geometry() else {
                         continue;
                     };
-                    let attempt = platform::capture_after_target(hwnd, process_id, geometry);
+                    let attempt = capture_after_target(hwnd, process_id, geometry);
                     let after_state = shared.state.load(Ordering::Acquire);
                     if after_state != STATE_ACTIVE {
                         let status = if after_state == STATE_PAUSED {
@@ -576,7 +619,6 @@ fn run_worker(
                 consume_uia_attempt(
                     attempt,
                     &mut recorder,
-                    &shared,
                     &mut pending_uia,
                     &mut max_uia_observed,
                 );
@@ -595,17 +637,16 @@ fn run_worker(
                 consume_uia_attempt(
                     attempt,
                     &mut recorder,
-                    &shared,
                     &mut pending_uia,
                     &mut max_uia_observed,
                 );
             }
         }
+        runtime.shutdown();
         while let Some(attempt) = runtime.try_recv() {
             consume_uia_attempt(
                 attempt,
                 &mut recorder,
-                &shared,
                 &mut pending_uia,
                 &mut max_uia_observed,
             );
@@ -622,15 +663,14 @@ fn run_worker(
                 },
                 outcome: UiaAttemptOutcome::Degraded(UiaCaptureStatus::Stopped),
             };
+            note_uia_attempt_observed(&shared, &attempt);
             consume_uia_attempt(
                 attempt,
                 &mut recorder,
-                &shared,
                 &mut pending_uia,
                 &mut max_uia_observed,
             );
         }
-        runtime.shutdown();
         runtime.join_if_finished();
     }
     let final_stop_ms = stop_at_ms.max(max_uia_observed);
@@ -643,6 +683,12 @@ fn run_worker(
             shared
                 .screenshots
                 .store(built.screenshot_count, Ordering::Release);
+            shared
+                .uia_captured
+                .store(built.uia_captured_count, Ordering::Release);
+            shared
+                .uia_degraded
+                .store(built.uia_degraded_count, Ordering::Release);
             *shared
                 .stop_reason
                 .lock()
@@ -671,8 +717,8 @@ fn run_worker(
         .final_elapsed_ms
         .store(duration_ms, Ordering::Release);
     shared.state.store(STATE_STOPPED, Ordering::Release);
-    platform::indicator_set(IndicatorState::Hidden);
-    platform::stop_hook_thread(&shared);
+    indicator_set(IndicatorState::Hidden);
+    stop_hook_thread(&shared);
 }
 
 fn state_view(current: &CurrentSession) -> InteractionStateView {
@@ -903,6 +949,9 @@ pub(crate) fn start_session(
         request.uia_enabled,
         notice,
     ));
+    if let Some(runtime) = uia_runtime.as_ref() {
+        attach_uia_feedback(runtime, &shared);
+    }
 
     let (control_tx, control_rx) = mpsc::channel::<ControlCommand>();
     let (click_tx, click_rx) = mpsc::sync_channel::<AcceptedClick>(CLICK_QUEUE_CAPACITY);
