@@ -1,0 +1,17 @@
+[package]
+name = "trace-replay-buffer"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "TRACE: núcleo Rust en memoria de captura retroactiva opt-in, acotada y coherente con evidencia v0.2/v0.3"
+
+[dependencies]
+base64 = "0.22.1"
+png = "=0.18.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "=0.11.3"
+trace-evidence = { path = "../trace-evidence" }
+
+[lints.rust]
+unsafe_code = "forbid"
