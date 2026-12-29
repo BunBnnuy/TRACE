@@ -67,6 +67,7 @@ import {
   type OpenedReviewBundle,
 } from "./lib/review";
 import { openCatalogReferenceInReview } from "./lib/catalog";
+import { useAppVersion } from "./lib/appVersion";
 import { CatalogHostError } from "./features/catalog";
 import { filterWindows } from "./lib/windows";
 import { cancelAnalysis } from "./lib/analysis";
@@ -117,6 +118,7 @@ async function fetchNativeWindows(): Promise<WindowInfo[]> {
 }
 
 function App() {
+  const appVersion = useAppVersion();
   const [windows, setWindows] = useState<WindowInfo[]>([]);
   const [phase, setPhase] = useState<LoadPhase>("loading");
   const [isRefreshing, setIsRefreshing] = useState(true);
@@ -1149,6 +1151,7 @@ function App() {
       <Sidebar
         activeView={view}
         reviewDirty={reviewDirty}
+        appVersion={appVersion}
         onSelectView={handleSelectView}
       />
 
@@ -1334,6 +1337,7 @@ function App() {
           windowCount={windows.length}
           lastUpdated={lastUpdated}
           isRefreshing={isRefreshing}
+          appVersion={appVersion}
         />
       </div>
     </div>

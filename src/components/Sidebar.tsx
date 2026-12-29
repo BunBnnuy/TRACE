@@ -1,14 +1,14 @@
-import { APP_VERSION } from "../config";
 import type { AppView } from "../types";
 import { IconFolder, IconSearch, IconShield, IconTarget, TraceMark } from "./Icons";
 
 interface SidebarProps {
   activeView: AppView;
   reviewDirty: boolean;
+  appVersion: string;
   onSelectView: (view: AppView) => void;
 }
 
-export function Sidebar({ activeView, reviewDirty, onSelectView }: SidebarProps) {
+export function Sidebar({ activeView, reviewDirty, appVersion, onSelectView }: SidebarProps) {
   return (
     <aside className="sidebar" aria-label="Contexto de la sesión">
       <div className="brand">
@@ -161,7 +161,7 @@ export function Sidebar({ activeView, reviewDirty, onSelectView }: SidebarProps)
       </section>
 
       <footer className="sidebar__footer">
-        <span>TRACE {APP_VERSION}</span>
+        <span>TRACE {appVersion}</span>
         <span>Windows</span>
       </footer>
     </aside>

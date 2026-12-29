@@ -1,4 +1,3 @@
-import { APP_VERSION } from "../config";
 import type { LoadPhase } from "../types";
 import { formatTime } from "../lib/windows";
 
@@ -7,9 +6,16 @@ interface StatusBarProps {
   windowCount: number;
   lastUpdated: Date | null;
   isRefreshing: boolean;
+  appVersion: string;
 }
 
-export function StatusBar({ phase, windowCount, lastUpdated, isRefreshing }: StatusBarProps) {
+export function StatusBar({
+  phase,
+  windowCount,
+  lastUpdated,
+  isRefreshing,
+  appVersion,
+}: StatusBarProps) {
   let statusKind: "ok" | "busy" | "error" = "ok";
   let statusText = "Motor nativo conectado";
 
@@ -50,7 +56,7 @@ export function StatusBar({ phase, windowCount, lastUpdated, isRefreshing }: Sta
         )}
       </div>
 
-      <span className="statusbar__right">TRACE {APP_VERSION} · Windows</span>
+      <span className="statusbar__right">TRACE {appVersion} · Windows</span>
     </footer>
   );
 }
