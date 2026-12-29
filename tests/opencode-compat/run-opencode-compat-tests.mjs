@@ -38,6 +38,17 @@ import {
   buildRealDockerRunArgs,
   evaluateRealDockerOptIn,
 } from "./real-docker-plan.mjs";
+import {
+  WINDOWS_SANDBOX_ALLOWED_STAGE_FILES,
+  WINDOWS_SANDBOX_BLOCKED_EXIT,
+  WINDOWS_SANDBOX_OPT_IN_ENV,
+  WINDOWS_SANDBOX_PREP_OPT_IN_ENV,
+  assertWindowsSandboxStageFilesSafe,
+  buildWindowsSandboxConfig,
+  evaluateWindowsSandboxGate,
+  evaluateWindowsSandboxPrepGate,
+  validateWindowsSandboxConfig,
+} from "./real-windows-sandbox-plan.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, "..", "..");
@@ -682,6 +693,230 @@ try {
     );
     assert.equal(prepBlocked.status, REAL_DOCKER_BLOCKED_EXIT);
     assert.match(`${prepBlocked.stdout ?? ""}${prepBlocked.stderr ?? ""}`, /real_docker_prep_opt_in_required/);
+  });
+
+  await test("Windows Sandbox: plan puro, red desactivada, mappings read-only y staging mínimo sin perfiles", async () => {
+    const base = {
+      env: { [WINDOWS_SANDBOX_OPT_IN_ENV]: "1" },
+      platform: "win32",
+      sandboxAvailable: true,
+      binaryPinned: true,
+    };
+    assert.equal(evaluateWindowsSandboxGate(base).allowed, true);
+    assert.equal(evaluateWindowsSandboxGate(base).code, "windows_sandbox_preflight_ok");
+    assert.equal(
+      evaluateWindowsSandboxGate({ ...base, env: {} }).code,
+      "real_windows_sandbox_opt_in_required",
+    );
+    assert.equal(
+      evaluateWindowsSandboxGate({ ...base, platform: "linux" }).code,
+      "windows_sandbox_host_windows_required",
+    );
+    assert.equal(
+      evaluateWindowsSandboxGate({ ...base, sandboxAvailable: false }).code,
+      "windows_sandbox_unavailable",
+    );
+    assert.equal(
+      evaluateWindowsSandboxGate({ ...base, binaryPinned: false }).code,
+      "windows_sandbox_binary_pin_required",
+    );
+    assert.equal(
+      evaluateWindowsSandboxPrepGate({ env: {}, platform: "win32", sandboxAvailable: true }).code,
+      "real_windows_sandbox_prep_opt_in_required",
+    );
+    assert.equal(
+      evaluateWindowsSandboxPrepGate({
+        env: { [WINDOWS_SANDBOX_PREP_OPT_IN_ENV]: "1" },
+        platform: "win32",
+        sandboxAvailable: false,
+      }).code,
+      "windows_sandbox_unavailable",
+    );
+    assert.equal(
+      evaluateWindowsSandboxPrepGate({
+        env: { [WINDOWS_SANDBOX_PREP_OPT_IN_ENV]: "1" },
+        platform: "linux",
+        sandboxAvailable: true,
+      }).code,
+      "windows_sandbox_host_windows_required",
+    );
+    assert.equal(
+      evaluateWindowsSandboxPrepGate({
+        env: { [WINDOWS_SANDBOX_PREP_OPT_IN_ENV]: "1" },
+        platform: "win32",
+        sandboxAvailable: true,
+      }).allowed,
+      true,
+    );
+
+    const stageDir = "C:\\trace-opencode-winlab-test\\stage";
+    const xml = buildWindowsSandboxConfig({ stageDir });
+    const valid = validateWindowsSandboxConfig(xml, { stageDir });
+    assert.equal(valid.safe, true);
+    assert.equal(valid.code, "windows_sandbox_config_safe");
+    assert.match(xml, /<Networking>Disable<\/Networking>/);
+    assert.match(xml, /<VGpu>Disable<\/VGpu>/);
+    assert.match(xml, /<ClipboardRedirection>Disable<\/ClipboardRedirection>/);
+    assert.match(xml, /<AudioInput>Disable<\/AudioInput>/);
+    assert.match(xml, /<VideoInput>Disable<\/VideoInput>/);
+    assert.match(xml, /<PrinterRedirection>Disable<\/PrinterRedirection>/);
+    assert.match(xml, /<ProtectedClient>Enable<\/ProtectedClient>/);
+    assert.equal((xml.match(/<ReadOnly>true<\/ReadOnly>/g) ?? []).length, 3);
+    assert.equal((xml.match(/<MappedFolder>/g) ?? []).length, 3);
+    for (const expected of ["C:\\TRACE\\lab", "C:\\TRACE\\tools", "C:\\TRACE\\opencode"]) {
+      assert.ok(xml.includes(`<SandboxFolder>${expected}</SandboxFolder>`));
+    }
+    for (const name of ["lab", "tools", "opencode"]) {
+      assert.ok(xml.includes(`<HostFolder>${path.win32.join(stageDir, name)}</HostFolder>`));
+    }
+    assert.ok(!xml.includes("Users\\Admin"));
+    assert.ok(!xml.includes(".ssh") && !xml.includes(".aws") && !xml.includes(".config"));
+    assert.equal(
+      validateWindowsSandboxConfig(
+        xml.replace("<Networking>Disable</Networking>", "<Networking>Enable</Networking>"),
+        { stageDir },
+      ).safe,
+      false,
+    );
+    assert.equal(
+      validateWindowsSandboxConfig(xml.replace("<ReadOnly>true</ReadOnly>", "<ReadOnly>false</ReadOnly>"), {
+        stageDir,
+      }).code,
+      "windows_sandbox_mapping_writable",
+    );
+    assert.equal(
+      validateWindowsSandboxConfig(
+        xml.replace(
+          `<HostFolder>${path.win32.join(stageDir, "lab")}</HostFolder>`,
+          "<HostFolder>C:\\Users\\Admin</HostFolder>",
+        ),
+        { stageDir },
+      ).safe,
+      false,
+    );
+    assert.equal(
+      validateWindowsSandboxConfig(
+        xml.replace("C:\\Windows\\System32\\cmd.exe /k C:\\TRACE\\lab\\guest.cmd", "C:\\Windows\\System32\\cmd.exe"),
+        { stageDir },
+      ).code,
+      "windows_sandbox_logon_command_invalid",
+    );
+
+    assert.equal(assertWindowsSandboxStageFilesSafe().safe, true);
+    const joined = WINDOWS_SANDBOX_ALLOWED_STAGE_FILES.join("|").toLowerCase();
+    for (const forbidden of [".ssh", ".aws", ".azure", ".config", "credential", "cookie", "login data", "ntuser"]) {
+      assert.ok(!joined.includes(forbidden), forbidden);
+    }
+    assert.equal(
+      assertWindowsSandboxStageFilesSafe([
+        ...WINDOWS_SANDBOX_ALLOWED_STAGE_FILES,
+        "C:\\Users\\Admin\\.ssh\\id_rsa",
+      ]).safe,
+      false,
+    );
+    assert.equal(
+      assertWindowsSandboxStageFilesSafe(
+        WINDOWS_SANDBOX_ALLOWED_STAGE_FILES.filter((file) => !file.endsWith("opencode.exe")),
+      ).code,
+      "windows_sandbox_stage_files_incomplete",
+    );
+
+    for (const name of [
+      "real-windows-sandbox-plan.mjs",
+      "check-real-opencode-windows-sandbox.mjs",
+      "prepare-real-opencode-windows-sandbox.mjs",
+      "run-real-opencode-windows-sandbox.mjs",
+      "run-real-opencode-windows-sandbox-guest.mjs",
+    ]) {
+      const syntax = spawnSync(process.execPath, ["--check", path.join(scriptDir, name)], {
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      assert.equal(syntax.status, 0, `${name}: ${syntax.stderr ?? ""}`);
+    }
+  });
+
+  await test("Windows Sandbox: compuertas por defecto bloqueadas sin lanzar Sandbox ni leer configuración", async () => {
+    const baseEnv = {
+      SystemRoot: process.env.SystemRoot ?? "",
+      WINDIR: process.env.WINDIR ?? "",
+      SystemDrive: process.env.SystemDrive ?? "",
+      TEMP: tmpDir,
+      TMP: tmpDir,
+      TMPDIR: tmpDir,
+    };
+    const launchBlocked = spawnSync(
+      process.execPath,
+      [path.join(scriptDir, "run-real-opencode-windows-sandbox.mjs")],
+      {
+        encoding: "utf8",
+        windowsHide: true,
+        env: { ...baseEnv, TRACE_OPENCODE_WINDOWS_SANDBOX_CONFIG: path.join(tempRoot, "missing.wsb") },
+      },
+    );
+    assert.equal(launchBlocked.status, WINDOWS_SANDBOX_BLOCKED_EXIT);
+    assert.match(`${launchBlocked.stdout ?? ""}${launchBlocked.stderr ?? ""}`, /real_windows_sandbox_opt_in_required/);
+    assert.equal(fs.existsSync(path.join(tempRoot, "missing.wsb")), false);
+
+    const prepBlocked = spawnSync(
+      process.execPath,
+      [path.join(scriptDir, "prepare-real-opencode-windows-sandbox.mjs")],
+      {
+        encoding: "utf8",
+        windowsHide: true,
+        env: {
+          ...baseEnv,
+          TRACE_OPENCODE_WINDOWS_BIN: path.join(tempRoot, "synthetic-opencode.exe"),
+          TRACE_OPENCODE_WINDOWS_BIN_SHA256: "0".repeat(64),
+        },
+      },
+    );
+    assert.equal(prepBlocked.status, WINDOWS_SANDBOX_BLOCKED_EXIT);
+    assert.match(`${prepBlocked.stdout ?? ""}${prepBlocked.stderr ?? ""}`, /real_windows_sandbox_prep_opt_in_required/);
+
+    const checkBlocked = spawnSync(
+      process.execPath,
+      [path.join(scriptDir, "check-real-opencode-windows-sandbox.mjs")],
+      { encoding: "utf8", windowsHide: true, env: baseEnv },
+    );
+    assert.equal(checkBlocked.status, WINDOWS_SANDBOX_BLOCKED_EXIT);
+    assert.match(`${checkBlocked.stdout ?? ""}${checkBlocked.stderr ?? ""}`, /real_windows_sandbox_opt_in_required/);
+
+    const checkOptIn = spawnSync(
+      process.execPath,
+      [path.join(scriptDir, "check-real-opencode-windows-sandbox.mjs")],
+      {
+        encoding: "utf8",
+        windowsHide: true,
+        env: { ...baseEnv, [WINDOWS_SANDBOX_OPT_IN_ENV]: "1" },
+      },
+    );
+    assert.ok(checkOptIn.status === 0 || checkOptIn.status === WINDOWS_SANDBOX_BLOCKED_EXIT);
+    if (checkOptIn.status === WINDOWS_SANDBOX_BLOCKED_EXIT) {
+      assert.match(`${checkOptIn.stdout ?? ""}${checkOptIn.stderr ?? ""}`, /BLOQUEADO/);
+    }
+
+    const invalidConfig = path.join(tempRoot, "invalid-config.wsb");
+    fs.writeFileSync(
+      invalidConfig,
+      "<Configuration><Networking>Enable</Networking><VGpu>Disable</VGpu></Configuration>",
+      "utf8",
+    );
+    const launchInvalid = spawnSync(
+      process.execPath,
+      [path.join(scriptDir, "run-real-opencode-windows-sandbox.mjs")],
+      {
+        encoding: "utf8",
+        windowsHide: true,
+        env: {
+          ...baseEnv,
+          [WINDOWS_SANDBOX_OPT_IN_ENV]: "1",
+          TRACE_OPENCODE_WINDOWS_SANDBOX_CONFIG: invalidConfig,
+        },
+      },
+    );
+    assert.equal(launchInvalid.status, WINDOWS_SANDBOX_BLOCKED_EXIT);
+    assert.match(`${launchInvalid.stdout ?? ""}${launchInvalid.stderr ?? ""}`, /BLOQUEADO/);
   });
 
   await test("limpieza: workspace vacío y sesiones del simulador cerradas", async () => {

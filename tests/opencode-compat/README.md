@@ -101,6 +101,41 @@ y la valida con el helper Rust real de TRACE. Al terminar retira solo su
 contenedor propio y su temporal. Requiere Docker local ya iniciado; no inicia
 ni detiene el motor ni toca contenedores ajenos.
 
+### Arnés Windows Sandbox (opt-in, preparado y bloqueado por defecto)
+
+En este host Windows Sandbox está deshabilitado (`Containers-DisposableClientVM`
+en estado 2 y `WindowsSandbox.exe` ausente), no hay VM desechable verificada sin
+elevación y no se arrancó ningún servicio, VM, Docker ni OpenCode real. El arnés
+queda preparado con compuerta por defecto (`exit 78`) y pruebas offline; la guía
+completa está en
+[`REAL-OPENCODE-WINDOWS-SANDBOX.md`](REAL-OPENCODE-WINDOWS-SANDBOX.md).
+
+- `real-windows-sandbox-plan.mjs`: plan puro, XML `.wsb` con
+  `<Networking>Disable</Networking>`, `VGpu`/clipboard/audio/vídeo/impresora
+  desactivados, exactamente tres `MappedFolder` con `<ReadOnly>true</ReadOnly>`
+  (`C:\TRACE\lab`, `C:\TRACE\tools`, `C:\TRACE\opencode`), comando de logon fijo
+  y lista blanca de staging sin perfiles ni secretos.
+- `check-real-opencode-windows-sandbox.mjs`: preflight sin arrancar nada;
+  bloquea por defecto y si falta Sandbox/plataforma.
+- `prepare-real-opencode-windows-sandbox.mjs`: opt-in explícito
+  (`TRACE_OPENCODE_WINDOWS_SANDBOX_PREP_OPT_IN=1`), verifica SHA-256 del `.exe`
+  Windows oficial 2.6.7, compila el helper Rust offline, copia solo la lista
+  blanca a staging read-only y genera el `.wsb`; no arranca Sandbox.
+- `run-real-opencode-windows-sandbox.mjs`: opt-in explícito
+  (`TRACE_OPENCODE_WINDOWS_SANDBOX_OPT_IN=1`), revalida el `.wsb` y solo
+  entonces lanza `WindowsSandbox.exe <config>`; sin opt-in sale `78` antes de
+  leer la configuración o ejecutar nada.
+- `run-real-opencode-windows-sandbox-guest.mjs` + `windows-sandbox-guest.cmd`:
+  prueba dentro de la VM desechable con proveedor simulado loopback, auth,
+  sesión/prompt PNG/wait/mensajes/DELETE, auditoría de herramientas/imagen,
+  rechazo >20 MiB, centinela de proyecto y validación con el helper Rust real;
+  imprime JSON seguro en la consola sin escribir en el host.
+
+`OpenCodeServeSupervisor::run` sigue bloqueado y el transporte Rust experimental
+`PreWriteVerifiedTransport` es privado `#[cfg(test)]`; la guía documenta cómo
+extender el invitado para ejecutar el protocolo real a través de ese transporte
+sin habilitar producción ni relajar controles.
+
 ## Casos cubiertos
 
 1. **Fixture real y aprobación:** construye un paquete sintético, selecciona
@@ -137,7 +172,13 @@ ni detiene el motor ni toca contenedores ajenos.
 7. **Arnés Docker real:** opt-in bloqueado por defecto, script de preparación
    bloqueado por defecto y plan de ejecución Docker verificado sin puertos,
    socket, privilegios ni montaje del repositorio completo.
-8. **Limpieza:** el workspace sigue vacío, no quedan sesiones en el mock y el
+8. **Arnés Windows Sandbox:** compuertas por defecto bloqueadas (`exit 78`) sin
+   leer configuración ni lanzar procesos; XML con red desactivada, tres mappings
+   read-only y sin perfiles/secretos; staging con lista blanca; validación de
+   configuración manipulada; sintaxis de scripts y pureza de las pruebas
+   offline. La corrida real queda pendiente porque Sandbox no está disponible
+   en este host y no se habilitó ni se elevó nada.
+9. **Limpieza:** el workspace sigue vacío, no quedan sesiones en el mock y el
    directorio temporal se elimina.
 
 ## Límites explícitos
@@ -181,5 +222,12 @@ ni detiene el motor ni toca contenedores ajenos.
   `run-real-opencode-docker.mjs`, `run-real-opencode-container.mjs`: arnés
   Docker opt-in con dependencias públicas verificadas, ejecución aislada y
   validación posterior con TRACE.
+- `real-windows-sandbox-plan.mjs`, `check-real-opencode-windows-sandbox.mjs`,
+  `prepare-real-opencode-windows-sandbox.mjs`,
+  `run-real-opencode-windows-sandbox.mjs`,
+  `run-real-opencode-windows-sandbox-guest.mjs`, `windows-sandbox-guest.cmd`,
+  `REAL-OPENCODE-WINDOWS-SANDBOX.md`: arnés Windows Sandbox opt-in, bloqueado
+  por defecto, con staging read-only mínimo, red desactivada y guía de prueba
+  del protocolo real/limitaciones.
 - `contract-helper/`: binario Rust offline que usa los crates reales de TRACE;
   `Cargo.lock` fija las dependencias locales/cacheadas.
