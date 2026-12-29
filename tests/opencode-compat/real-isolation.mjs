@@ -55,7 +55,10 @@ export function evaluateStaticIsolationPreflight({
   if (!Array.isArray(routes)) {
     return fail("routes", "network_routes_unverifiable");
   }
-  if (routes.some((route) => route?.default === true)) {
+  // En un network namespace con solo `lo`, el kernel puede publicar una ruta
+  // IPv6 por defecto unreachable sobre `lo`; no sale del host. Una ruta por
+  // defecto o cualquier ruta por una interfaz distinta de `lo` sí bloquea.
+  if (routes.some((route) => route?.default === true && route?.iface !== LOOPBACK_INTERFACE)) {
     return fail("routes", "default_route_present");
   }
   if (routes.some((route) => typeof route?.iface !== "string" || route.iface.length === 0 || route.iface !== LOOPBACK_INTERFACE)) {

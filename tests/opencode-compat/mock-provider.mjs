@@ -151,15 +151,45 @@ export async function createMockProvider({ fixture }) {
         sequence: requests.length + 1,
         scenario,
         model: payload.model,
+        stream: payload.stream === true,
+        requestKeys: Object.keys(payload).sort(),
         tools: Array.isArray(payload.tools) ? payload.tools.map((tool) => tool?.function?.name ?? tool?.name ?? "unknown") : null,
         toolChoice: payload.tool_choice ?? null,
         textSha256: sha256Hex(Buffer.from(combinedText, "utf8")),
         textLength: Buffer.byteLength(combinedText, "utf8"),
+        contextJsonPresent: typeof fixture?.context_json === "string" && combinedText.includes(fixture.context_json),
+        imageEvidenceIdPresent:
+          Array.isArray(fixture?.selected_images) &&
+          fixture.selected_images.some((image) => combinedText.includes(image.evidence_id)),
+        unexpectedProjectTextPresent:
+          typeof fixture?.pocSentinelText === "string" && combinedText.includes(fixture.pocSentinelText),
         images,
         remoteAddress: request.socket.remoteAddress ?? null,
       };
       requests.push(record);
       const assistantText = buildScenarioText(fixture, scenario);
+      if (payload.stream === true) {
+        const id = `poccmpl_${record.sequence}`;
+        const created = Math.floor(Date.now() / 1000);
+        const middle = Math.floor(assistantText.length / 2);
+        const chunks = [
+          { choices: [{ index: 0, delta: { role: "assistant", content: assistantText.slice(0, middle) }, finish_reason: null }] },
+          { choices: [{ index: 0, delta: { content: assistantText.slice(middle) }, finish_reason: null }] },
+          { choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 } },
+        ];
+        response.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache",
+          connection: "close",
+        });
+        for (const chunk of chunks) {
+          response.write(
+            `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model: payload.model, ...chunk })}\n\n`,
+          );
+        }
+        response.end("data: [DONE]\n\n");
+        return;
+      }
       sendJson(response, 200, {
         id: `poccmpl_${record.sequence}`,
         object: "chat.completion",

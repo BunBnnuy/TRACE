@@ -11,9 +11,12 @@ barrera de red del sistema operativo. Por ello la compuerta
 `check-real-opencode-isolation.mjs` falla cerrada antes de inspeccionar o
 arrancar el binario real.
 
-Esta guía prepara la ejecución futura en un **entorno Linux desechable con
-solo loopback** (contenedor `--network none` o network namespace). No se ejecutó
-en este host Windows; no debe habilitarse el proveedor `opencode` en producción.
+Esta guía prepara la ejecución en un **entorno Linux desechable con
+solo loopback** (contenedor `--network none` o network namespace). La variante
+Docker local está automatizada en `run-real-opencode-docker.mjs` y
+`prepare-real-opencode-image.mjs`; el resto de esta guía sirve como protocolo
+manual/alternativa en namespace Linux. No debe habilitarse el proveedor
+`opencode` en producción.
 
 ## Condiciones obligatorias antes de arrancar
 

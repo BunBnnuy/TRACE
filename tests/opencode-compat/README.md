@@ -60,8 +60,46 @@ node tests\opencode-compat\check-real-opencode-isolation.mjs
 ```
 
 La guía reproducible para un contenedor/namespace Linux desechable con solo
-loopback (no ejecutada en este host) está en
-[`REAL-OPENCODE-ISOLATED.md`](REAL-OPENCODE-ISOLATED.md).
+loopback está en [`REAL-OPENCODE-ISOLATED.md`](REAL-OPENCODE-ISOLATED.md).
+
+### Arnés Docker real (opt-in, validado en este host)
+
+La ruta Docker ejecuta el binario Linux real 2.6.7 dentro de un contenedor
+desechable con `--network none`, usuario `1000:1000`, `--read-only`,
+`--cap-drop ALL`, `--security-opt no-new-privileges`, sin puertos publicados,
+sin socket Docker, sin perfiles y montando solo un staging mínimo de la prueba
+y un directorio de salida temporal. Sin `TRACE_OPENCODE_REAL_DOCKER_OPT_IN=1`
+el arnés se bloquea (salida 78) antes de llamar a Docker.
+
+Preparación separada (red pública solo para la imagen Node oficial fijada por
+digest y el paquete npm público `@opencode/cli-linux-x64@2.6.7`, con
+verificación SHA-512/SHA-1 del tarball y SHA-256 del binario; no envía datos
+del proyecto):
+
+```powershell
+$env:TRACE_OPENCODE_DOCKER_PREP_OPT_IN = '1'
+try { node tests\opencode-compat\prepare-real-opencode-image.mjs } finally {
+  Remove-Item Env:TRACE_OPENCODE_DOCKER_PREP_OPT_IN
+}
+```
+
+Ejecución real aislada:
+
+```powershell
+$env:TRACE_OPENCODE_REAL_DOCKER_OPT_IN = '1'
+try { node tests\opencode-compat\run-real-opencode-docker.mjs } finally {
+  Remove-Item Env:TRACE_OPENCODE_REAL_DOCKER_OPT_IN
+}
+```
+
+El arnés levanta el proveedor simulado local dentro del contenedor, arranca
+`opencode serve` en loopback, comprueba auth 401/200, sesión y agente
+`trace-analysis`, prompt con PNG sintético inline, ausencia de herramientas en
+el request al proveedor, digest exacto, rechazo HTTP de un adjunto >20 MiB,
+ignorado de un plugin/instrucción centinela de proyecto, ensambla la respuesta
+y la valida con el helper Rust real de TRACE. Al terminar retira solo su
+contenedor propio y su temporal. Requiere Docker local ya iniciado; no inicia
+ni detiene el motor ni toca contenedores ajenos.
 
 ## Casos cubiertos
 
@@ -96,7 +134,10 @@ loopback (no ejecutada en este host) está en
    UID, interfaces, rutas `/proc/net/{route,ipv6_route}`, pin SHA-256 del
    binario y ejecución bloqueada del script con un binario centinela que nunca
    se ejecuta.
-7. **Limpieza:** el workspace sigue vacío, no quedan sesiones en el mock y el
+7. **Arnés Docker real:** opt-in bloqueado por defecto, script de preparación
+   bloqueado por defecto y plan de ejecución Docker verificado sin puertos,
+   socket, privilegios ni montaje del repositorio completo.
+8. **Limpieza:** el workspace sigue vacío, no quedan sesiones en el mock y el
    directorio temporal se elimina.
 
 ## Límites explícitos
@@ -135,6 +176,10 @@ loopback (no ejecutada en este host) está en
   de la POC y puertas de entorno/loopback.
 - `real-isolation.mjs`, `check-real-opencode-isolation.mjs`,
   `REAL-OPENCODE-ISOLATED.md`: compuerta opt-in por defecto bloqueada y guía
-  para un entorno Linux desechable aislado (no ejecutada en este host).
+  para un entorno Linux desechable aislado.
+- `real-docker-plan.mjs`, `prepare-real-opencode-image.mjs`,
+  `run-real-opencode-docker.mjs`, `run-real-opencode-container.mjs`: arnés
+  Docker opt-in con dependencias públicas verificadas, ejecución aislada y
+  validación posterior con TRACE.
 - `contract-helper/`: binario Rust offline que usa los crates reales de TRACE;
   `Cargo.lock` fija las dependencias locales/cacheadas.

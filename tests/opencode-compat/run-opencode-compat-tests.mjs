@@ -31,6 +31,13 @@ import {
   parseProcNetRoute,
   verifyPinnedBinary,
 } from "./real-isolation.mjs";
+import {
+  REAL_DOCKER_BLOCKED_EXIT,
+  REAL_DOCKER_IMAGE_DEFAULT,
+  assertRealDockerRunArgsSafe,
+  buildRealDockerRunArgs,
+  evaluateRealDockerOptIn,
+} from "./real-docker-plan.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, "..", "..");
@@ -517,7 +524,7 @@ try {
     assert.equal(
       evaluateStaticIsolationPreflight({
         ...base,
-        routes: [{ family: 4, iface: "lo", default: true }],
+        routes: [{ family: 4, iface: "eth0", default: true }],
       }).code,
       "default_route_present",
     );
@@ -527,6 +534,13 @@ try {
         routes: [{ family: 4, iface: "eth0", default: false }],
       }).code,
       "non_loopback_route_present",
+    );
+    assert.equal(
+      evaluateStaticIsolationPreflight({
+        ...base,
+        routes: [{ family: 6, iface: "lo", default: true }],
+      }).allowed,
+      true,
     );
 
     const ipv4Routes = parseProcNetRoute(
@@ -618,6 +632,56 @@ try {
     } else {
       assert.equal(optIn.status, REAL_ISOLATION_EXIT_BLOCKED);
     }
+  });
+
+  await test("arnés Docker real: opt-in bloqueado por defecto y especificación aislada", async () => {
+    assert.equal(evaluateRealDockerOptIn({}).allowed, false);
+    assert.equal(evaluateRealDockerOptIn({}).code, "real_docker_opt_in_required");
+    assert.equal(
+      evaluateRealDockerOptIn({ TRACE_OPENCODE_REAL_DOCKER_OPT_IN: "1" }).allowed,
+      true,
+    );
+    const args = buildRealDockerRunArgs({
+      image: REAL_DOCKER_IMAGE_DEFAULT,
+      containerName: "trace-opencode-poc-0123456789ab",
+      mountDir: path.join(tempRoot, "trace-opencode-docker-mount"),
+      outDir: path.join(tempRoot, "trace-opencode-docker-out"),
+    });
+    const plan = assertRealDockerRunArgsSafe(args);
+    assert.equal(plan.safe, true);
+    assert.equal(plan.code, "docker_run_args_safe");
+    assert.equal(args[args.indexOf("--network") + 1], "none");
+    assert.ok(args.includes("--read-only"));
+    assert.ok(args.includes("--cap-drop"));
+    assert.ok(args.includes("ALL"));
+    assert.ok(!args.includes("-p") && !args.includes("--publish"));
+    assert.ok(!args.some((token) => String(token).includes("docker.sock")));
+    assert.equal(assertRealDockerRunArgsSafe([...args, "-p", "8080:8080"]).safe, false);
+    assert.equal(assertRealDockerRunArgsSafe([...args, "--privileged"]).safe, false);
+
+    const baseEnv = {
+      SystemRoot: process.env.SystemRoot ?? "",
+      WINDIR: process.env.WINDIR ?? "",
+      SystemDrive: process.env.SystemDrive ?? "",
+      TEMP: tmpDir,
+      TMP: tmpDir,
+      TMPDIR: tmpDir,
+    };
+    const blocked = spawnSync(
+      process.execPath,
+      [path.join(scriptDir, "run-real-opencode-docker.mjs")],
+      { encoding: "utf8", windowsHide: true, env: baseEnv },
+    );
+    assert.equal(blocked.status, REAL_DOCKER_BLOCKED_EXIT);
+    assert.match(`${blocked.stdout ?? ""}${blocked.stderr ?? ""}`, /real_docker_opt_in_required/);
+
+    const prepBlocked = spawnSync(
+      process.execPath,
+      [path.join(scriptDir, "prepare-real-opencode-image.mjs")],
+      { encoding: "utf8", windowsHide: true, env: baseEnv },
+    );
+    assert.equal(prepBlocked.status, REAL_DOCKER_BLOCKED_EXIT);
+    assert.match(`${prepBlocked.stdout ?? ""}${prepBlocked.stderr ?? ""}`, /real_docker_prep_opt_in_required/);
   });
 
   await test("limpieza: workspace vacío y sesiones del simulador cerradas", async () => {
