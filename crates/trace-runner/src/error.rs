@@ -93,7 +93,12 @@ pub enum RunnerError {
         /// Máximo permitido en bytes.
         max: usize,
     },
-    /// El proceso terminó con código distinto de cero.
+    /// La comprobación previa `--help` terminó con código distinto de cero.
+    HelpProcessFailed {
+        /// Código de salida numérico, si existe.
+        exit_code: Option<i32>,
+    },
+    /// El proceso de análisis terminó con código distinto de cero.
     ProcessFailed {
         /// Código de salida numérico, si existe.
         exit_code: Option<i32>,
@@ -147,6 +152,7 @@ impl RunnerError {
             Self::ProcessTimedOut => "process_timed_out",
             Self::ProcessCancelled => "process_cancelled",
             Self::ProcessOutputLimitExceeded { .. } => "process_output_limit_exceeded",
+            Self::HelpProcessFailed { .. } => "help_process_failed",
             Self::ProcessFailed { .. } => "process_failed",
             Self::ResponseTooLarge { .. } => "response_too_large",
             Self::ResponseMissing => "response_missing",
@@ -228,6 +234,15 @@ impl fmt::Display for RunnerError {
             Self::ProcessOutputLimitExceeded { stream, max } => {
                 write!(f, "el flujo {stream} superó el máximo de {max} bytes")
             }
+            Self::HelpProcessFailed { exit_code } => match exit_code {
+                Some(code) => write!(
+                    f,
+                    "la comprobación previa --help del CLI terminó con código {code}"
+                ),
+                None => f.write_str(
+                    "la comprobación previa --help del CLI terminó sin código de salida",
+                ),
+            },
             Self::ProcessFailed { exit_code } => match exit_code {
                 Some(code) => write!(f, "el proceso terminó con código {code}"),
                 None => f.write_str("el proceso terminó sin código de salida"),

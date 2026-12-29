@@ -81,6 +81,7 @@ export const ANALYSIS_ERROR_MESSAGES: Record<AnalysisErrorCode, string> = {
   process_timed_out: "El análisis superó el tiempo máximo permitido y se detuvo.",
   process_cancelled: "El análisis fue cancelado y el proceso se detuvo.",
   process_output_limit_exceeded: "La salida del analizador superó el límite permitido y se detuvo.",
+  help_process_failed: "La comprobación previa de opciones de Claude (--help) terminó con un error.",
   process_failed: "El analizador terminó con un error.",
   response_too_large: "La respuesta del análisis supera el tamaño máximo permitido.",
   response_missing: "El analizador no devolvió una respuesta final.",

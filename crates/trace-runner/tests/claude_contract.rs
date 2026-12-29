@@ -352,6 +352,73 @@ fn claude_cli_error_output_limits_and_timeout_are_safe() {
 }
 
 #[test]
+fn claude_help_and_main_process_failures_are_safe_and_distinguishable() {
+    let (_temp, approved) = synthetic_approved(false);
+
+    let (_help_dir, help_executable) = simulated_claude("help-exit-error");
+    let help_path = help_executable.path().to_path_buf();
+    let help_error = run_with_timeout(
+        &ClaudeRunner::new(help_executable),
+        &approved,
+        Duration::from_secs(10),
+    )
+    .expect_err("fallo de la fase de ayuda");
+    assert_eq!(
+        help_error,
+        RunnerError::HelpProcessFailed {
+            exit_code: Some(23)
+        }
+    );
+    assert_eq!(help_error.code(), "help_process_failed");
+    let help_rendered = format!("{help_error} {help_error:?}");
+    let help_path_text = help_path.to_string_lossy().into_owned();
+    for forbidden in [
+        "SECRET_HELP_STDOUT_SINTETICO",
+        "SECRET_HELP_STDERR_SINTETICO",
+        "IGNORA",
+        "ruta\\sintetica",
+        "--arg-secreto",
+        help_path_text.as_str(),
+    ] {
+        assert!(!help_rendered.contains(forbidden), "{forbidden}");
+    }
+    assert!(
+        !sibling(&help_path, "main-ran").exists(),
+        "no debe lanzarse el proceso principal cuando falla --help"
+    );
+    assert!(
+        !sibling(&help_path, "cwdtxt").exists(),
+        "solo debe ejecutarse la comprobación --help"
+    );
+
+    let (_main_dir, main_executable) = simulated_claude("exit-error");
+    let main_path = main_executable.path().to_path_buf();
+    let main_error = run_with_timeout(
+        &ClaudeRunner::new(main_executable),
+        &approved,
+        Duration::from_secs(10),
+    )
+    .expect_err("fallo de la fase principal");
+    assert_eq!(
+        main_error,
+        RunnerError::ProcessFailed { exit_code: Some(7) }
+    );
+    assert_eq!(main_error.code(), "process_failed");
+    assert_ne!(help_error.code(), main_error.code());
+    let main_rendered = format!("{main_error} {main_error:?}");
+    let main_path_text = main_path.to_string_lossy().into_owned();
+    for forbidden in [
+        "SECRET_STDERR_SINTETICO",
+        "SECRET_RESPONSE_SINTETICO",
+        "IGNORA",
+        main_path_text.as_str(),
+    ] {
+        assert!(!main_rendered.contains(forbidden), "{forbidden}");
+    }
+    assert_workspace_cleaned(&main_path);
+}
+
+#[test]
 fn claude_cancellation_stops_process_and_cleans_temp() {
     let (_temp, approved) = synthetic_approved(false);
     let (_exe_dir, executable) = simulated_claude("cancel");

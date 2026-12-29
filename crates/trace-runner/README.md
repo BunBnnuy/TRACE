@@ -162,7 +162,11 @@ La respuesta también se puede validar de forma independiente con
   3. Ejecuta `claude --help` en un temporal aislado con plazo de 10 s y salida
      acotada (256 KiB `stdout`, 64 KiB `stderr`), y comprueba que aparecen como
      tokens todas las `CLAUDE_REQUIRED_HELP_OPTIONS`. Si falta una opción
-     devuelve `RestrictedOptionsMissing { option }` sin lanzar el análisis.
+     devuelve `RestrictedOptionsMissing { option }` sin lanzar el análisis. Si
+     el proceso `--help` termina con código distinto de cero devuelve
+     `HelpProcessFailed { exit_code }` (`help_process_failed`), distinto del
+     fallo del proceso principal (`ProcessFailed` / `process_failed`), sin
+     incluir su salida ni argumentos.
   4. Construye un único mensaje de usuario `stream-json` con el contexto
      aprobado y las imágenes PNG en base64 en línea; cada imagen va precedida
      por un bloque de texto con
@@ -286,9 +290,10 @@ configuración de agente. La comprobación de `--help` usa además un
   `selected_image_bytes_exceeded`, `selected_image_reverification_failed`,
   `approved_input_mismatch`, `temp_workspace_failed`, `temp_io_error`,
   `process_spawn_failed`, `process_wait_failed`, `process_timed_out`,
-  `process_cancelled`, `process_output_limit_exceeded`, `process_failed`,
-  `response_too_large`, `response_missing`, `response_not_regular`,
-  `response_read_failed`, `response_envelope_invalid` y los códigos estáticos
+  `process_cancelled`, `process_output_limit_exceeded`, `help_process_failed`,
+  `process_failed`, `response_too_large`, `response_missing`,
+  `response_not_regular`, `response_read_failed`, `response_envelope_invalid`
+  y los códigos estáticos
   de `AnalysisError`.
 - Razones estáticas de `response_envelope_invalid`: `empty_stdout`,
   `invalid_line`, `event_not_object`, `missing_event_type`, `duplicate_init`,
@@ -446,7 +451,9 @@ Cobertura:
 - árbol de procesos: nieto con latido que deja de avanzar tras timeout,
   cancelación y también tras éxito; limpieza temporal en todos los casos;
 - opciones restringidas ausentes en `--help` (incluida `--verbose`) bloquean
-  antes de lanzar el análisis; SHA-256 alterado en el mismo tamaño se detecta
+  antes de lanzar el análisis; un fallo de proceso en `--help` se distingue de
+  `process_failed` como `help_process_failed` sin exponer su salida y sin
+  lanzar el proceso principal; SHA-256 alterado en el mismo tamaño se detecta
   antes de `--help` y del proceso principal;
 - privacidad: entorno del hijo sin `PATH`/API keys/proveedores/proxies,
   valores fijos `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` y

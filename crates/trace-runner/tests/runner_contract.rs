@@ -363,6 +363,9 @@ fn limits_are_public_bounded_and_errors_are_static() {
             stream: "stdout",
             max: 10,
         },
+        RunnerError::HelpProcessFailed {
+            exit_code: Some(23),
+        },
         RunnerError::ProcessFailed { exit_code: Some(3) },
         RunnerError::SelectedImageReverificationFailed {
             reason: "sha256_mismatch",

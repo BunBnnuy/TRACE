@@ -253,6 +253,7 @@ export const ANALYSIS_ERROR_CODES = [
   "process_timed_out",
   "process_cancelled",
   "process_output_limit_exceeded",
+  "help_process_failed",
   "process_failed",
   "response_too_large",
   "response_missing",

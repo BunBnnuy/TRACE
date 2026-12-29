@@ -504,7 +504,7 @@ fn verify_claude_help(
     };
     let result = run_process_checked(spec, || executable.reverify_sha256())?;
     if result.exit_code != Some(0) {
-        return Err(RunnerError::ProcessFailed {
+        return Err(RunnerError::HelpProcessFailed {
             exit_code: result.exit_code,
         });
     }

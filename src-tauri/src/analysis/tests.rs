@@ -656,6 +656,15 @@ fn errors_are_static_safe_codes_and_invalid_response_is_not_reported() {
         "restricted_mode_unavailable"
     );
     let failing = ErrorExecutor {
+        error: RunnerError::HelpProcessFailed {
+            exit_code: Some(23),
+        },
+    };
+    assert_eq!(
+        run_analysis_core(&manager, &package, &base, &failing).unwrap_err(),
+        "help_process_failed"
+    );
+    let failing = ErrorExecutor {
         error: RunnerError::ProcessFailed { exit_code: Some(7) },
     };
     assert_eq!(
@@ -1097,6 +1106,56 @@ fn simulated_claude_process_failure_is_safe_and_leaves_no_report() {
     assert!(
         !workspace_root.exists(),
         "el entorno temporal debe eliminarse tras el fallo"
+    );
+    assert_eq!(
+        save_report(&manager, &package).unwrap_err(),
+        ERROR_REPORT_MISSING
+    );
+    assert!(!package_dir
+        .parent()
+        .expect("padre")
+        .join(format!("trace-report-{SESSION_ID}"))
+        .exists());
+    assert_eq!(tree_snapshot(&package_dir), before);
+}
+
+#[test]
+fn simulated_help_phase_failure_is_distinct_and_never_launches_main_process() {
+    let (_temp, package_dir) = make_package();
+    let package = package_ref("pkg-help-failure", &package_dir);
+    let manager = AnalysisManager::default();
+    let preview = prepare_preview(
+        &manager,
+        &package,
+        &prepare_submission(&["shot-inicial"], &["entry-10-aaaaaaaaaaaaaaaa"]),
+    )
+    .expect("vista previa autorizada");
+    let submission = run_submission(&preview.context_json);
+    let (_exe_dir, executable) = simulated_claude("help-exit-error");
+    let exe_path = executable.path().to_path_buf();
+    let executor = ClaudeProcessExecutor::new(executable);
+    let before = tree_snapshot(&package_dir);
+
+    let error = run_analysis_core(&manager, &package, &submission, &executor)
+        .expect_err("fallo de la fase de ayuda simulado");
+    assert_eq!(error, "help_process_failed");
+    assert_ne!(error, "process_failed");
+    for secret in [
+        "SECRET_HELP_STDOUT_SINTETICO",
+        "SECRET_HELP_STDERR_SINTETICO",
+        "IGNORA",
+        "ruta\\sintetica",
+        "--arg-secreto",
+    ] {
+        assert!(!error.contains(secret), "{secret}");
+    }
+    assert!(
+        !sibling(&exe_path, "main-ran").exists(),
+        "no debe lanzarse el proceso principal si falla --help"
+    );
+    assert!(
+        !sibling(&exe_path, "cwdtxt").exists(),
+        "solo debe ejecutarse la comprobación --help"
     );
     assert_eq!(
         save_report(&manager, &package).unwrap_err(),
