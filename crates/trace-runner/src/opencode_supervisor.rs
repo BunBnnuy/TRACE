@@ -14,9 +14,32 @@
 //! /api/info` autenticado con versión 2.6.7 y URLs loopback del mismo puerto,
 //! flujo de sesión real, cancelación, cierre del árbol y limpieza temporal.
 //!
+//! La contraseña efímera se obtiene del CSPRNG del sistema mediante
+//! `getrandom` 0.3.4 (32 bytes -> 64 hexadecimales; `ProcessPrng` en Windows),
+//! antes de crear el workspace o lanzar el proceso. Cualquier fallo devuelve
+//! `OpenCodeSupervisorInvalid { reason: "rng_failed" }` sin alternativa
+//! predecible; la contraseña y `Authorization` nunca aparecen en errores,
+//! `Debug`, metadatos ni salida.
+//!
+//! Antes de enviar autenticación o datos en Windows se verifica la propiedad
+//! del listener TCP IPv4 mediante `GetExtendedTcpTable` en el crate local
+//! `trace-win-net`: debe existir una única fila `LISTEN` exactamente en
+//! `127.0.0.1:<puerto>` cuyo PID sea el del hijo vivo. Se rechazan wildcard
+//! (`0.0.0.0`), direcciones no loopback, puerto ausente, filas ambiguas, PID
+//! ajeno, proceso no vivo, errores de API y tablas inválidas con motivos
+//! estáticos `listener_owner`, `listener_wildcard`, `listener_ambiguous` o
+//! `listener_identity`. La comprobación se repite antes y después de cada
+//! envío HTTP del preflight y del flujo.
+//!
+//! La consulta de tabla es una fotografía: queda una ventana TOCTOU residual
+//! entre la comprobación y el `connect`, y otra durante una petición ya
+//! iniciada. La revalidación y el fallo cerrado acotan esa ventana, pero no
+//! constituyen aislamiento de red del sistema operativo ni garantizan que un
+//! proceso ajeno no pudiera ocupar el puerto en esa carrera; por eso el
+//! supervisor sigue deshabilitado en producción.
+//!
 //! No se inventan flags adicionales de CLI ni se heredan credenciales,
-//! perfiles, proxies o variables de entorno ajenas. La contraseña local se
-//! genera en memoria y nunca aparece en errores, `Debug` ni salida.
+//! perfiles, proxies o variables de entorno ajenas.
 
 use std::fmt;
 use std::time::Duration;
@@ -234,31 +257,33 @@ mod pipeline {
     use std::ffi::OsString;
     use std::fs;
     use std::io::Read;
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver};
     use std::sync::Arc;
     use std::thread::{self, JoinHandle};
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant};
+
+    use trace_win_net::{verify_ipv4_loopback_listener_owner, ListenerOwnershipError};
 
     use super::{
-        opencode_supervisor_capability, OpenCodeExecutable, OpenCodeSupervisorLimits,
-        OpenCodeSupervisorMetadata, OpenCodeSupervisorOutcome, OPENCODE_SERVE_ARGS,
+        OpenCodeExecutable, OpenCodeSupervisorLimits, OpenCodeSupervisorMetadata,
+        OpenCodeSupervisorOutcome, OPENCODE_SERVE_ARGS,
         OPENCODE_SUPERVISOR_MAX_INFO_RESPONSE_BYTES, OPENCODE_SUPERVISOR_MAX_STDERR_BYTES,
         OPENCODE_SUPERVISOR_MAX_STDOUT_BYTES,
     };
-    use crate::approval::{sha256_hex, ApprovedAnalysis};
+    use crate::approval::ApprovedAnalysis;
     use crate::error::RunnerError;
     use crate::opencode::{OpenCodeHttpContract, OpenCodeRequestOptions};
     use crate::opencode_flow::{
-        OpenCodeHttpRequest, OpenCodeHttpTransport, OpenCodeLocalAuth, OpenCodeLocalEndpoint,
-        OpenCodeLoopbackTransport, OpenCodeSessionFlow,
+        OpenCodeHttpRequest, OpenCodeHttpResponse, OpenCodeHttpTransport, OpenCodeLocalAuth,
+        OpenCodeLocalEndpoint, OpenCodeLoopbackTransport, OpenCodeSessionFlow,
     };
     use crate::opencode_response::parse_strict_json;
     use crate::process::{CancellationToken, ManagedExit, ManagedProcess};
     use crate::workspace::TempWorkspace;
 
     const POLL_INTERVAL: Duration = Duration::from_millis(5);
-    static PASSWORD_COUNTER: AtomicU64 = AtomicU64::new(0);
+    const PASSWORD_BYTES: usize = 32;
 
     pub(crate) fn execute_simulated_with_executable(
         executable: &OpenCodeExecutable,
@@ -267,12 +292,36 @@ mod pipeline {
         limits: &OpenCodeSupervisorLimits,
         cancel: &CancellationToken,
     ) -> Result<OpenCodeSupervisorOutcome, RunnerError> {
+        execute_simulated_with_executable_and_rng(
+            executable,
+            approved,
+            options,
+            limits,
+            cancel,
+            getrandom::fill,
+        )
+    }
+
+    pub(super) fn execute_simulated_with_executable_and_rng<F, E>(
+        executable: &OpenCodeExecutable,
+        approved: &ApprovedAnalysis,
+        options: &OpenCodeRequestOptions,
+        limits: &OpenCodeSupervisorLimits,
+        cancel: &CancellationToken,
+        fill: F,
+    ) -> Result<OpenCodeSupervisorOutcome, RunnerError>
+    where
+        F: FnOnce(&mut [u8]) -> Result<(), E>,
+    {
         limits.validate()?;
         if cancel.is_cancelled() {
             return Err(RunnerError::ProcessCancelled);
         }
         let contract = OpenCodeHttpContract::build(approved, options)?;
         let run_started = Instant::now();
+        // CSPRNG del sistema antes de crear el workspace o lanzar el proceso:
+        // si falla, se rechaza en cerrado sin material predecible ni spawn.
+        let password = generate_password_with(fill)?;
 
         let workspace = TempWorkspace::create()?;
         for relative in [
@@ -291,7 +340,6 @@ mod pipeline {
                 }
             })?;
         }
-        let password = generate_password(workspace.root());
         let auth = OpenCodeLocalAuth::new(&password)?;
         let env = build_opencode_env(
             |key| std::env::var_os(key),
@@ -307,6 +355,12 @@ mod pipeline {
             .checked_add(limits.startup_timeout)
             .ok_or(RunnerError::ProcessTimedOut)?;
         let port = child.wait_for_url(startup_deadline, cancel)?;
+        if cancel.is_cancelled() {
+            return Err(RunnerError::ProcessCancelled);
+        }
+        let server_pid = child.pid()?;
+        child.ensure_running()?;
+        verify_listener_owner(port, server_pid)?;
         let base_url = format!("http://127.0.0.1:{port}");
         let endpoint =
             OpenCodeLocalEndpoint::new(&base_url).map_err(|_| supervisor_invalid("server_url"))?;
@@ -317,8 +371,14 @@ mod pipeline {
         let startup_ms = duration_ms(spawn_started.elapsed());
 
         let flow = OpenCodeSessionFlow::new(endpoint, auth, limits.flow_limits.clone())?;
+        let mut flow_transport = VerifiedLoopbackTransport::new(
+            OpenCodeLoopbackTransport::new()?,
+            port,
+            server_pid,
+            verify_listener_owner,
+        );
         let flow_started = Instant::now();
-        let flow_result = flow.run_loopback(approved, options, cancel);
+        let flow_result = flow.run_with_transport(&mut flow_transport, approved, options, cancel);
         let flow_ms = duration_ms(flow_started.elapsed());
 
         let shutdown_started = Instant::now();
@@ -358,21 +418,89 @@ mod pipeline {
         })
     }
 
-    fn generate_password(root: &std::path::Path) -> String {
-        let counter = PASSWORD_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        let seed = format!(
-            "{}:{}:{}:{}:{}",
-            std::process::id(),
-            counter,
-            nanos,
-            root.display(),
-            opencode_supervisor_capability().blocking_reason
-        );
-        sha256_hex(seed.as_bytes())
+    pub(super) fn generate_password() -> Result<String, RunnerError> {
+        generate_password_with(getrandom::fill)
+    }
+
+    pub(super) fn generate_password_with<F, E>(fill: F) -> Result<String, RunnerError>
+    where
+        F: FnOnce(&mut [u8]) -> Result<(), E>,
+    {
+        let mut bytes = [0u8; PASSWORD_BYTES];
+        fill(&mut bytes).map_err(|_| supervisor_invalid("rng_failed"))?;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut password = String::with_capacity(PASSWORD_BYTES * 2);
+        for byte in bytes {
+            password.push(HEX[(byte >> 4) as usize] as char);
+            password.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+        Ok(password)
+    }
+
+    fn verify_listener_owner(port: u16, pid: u32) -> Result<(), RunnerError> {
+        verify_ipv4_loopback_listener_owner(port, pid).map_err(listener_ownership_error)
+    }
+
+    pub(super) fn listener_ownership_error(error: ListenerOwnershipError) -> RunnerError {
+        match error {
+            ListenerOwnershipError::WildcardListener => supervisor_invalid("listener_wildcard"),
+            ListenerOwnershipError::AmbiguousListeners => supervisor_invalid("listener_ambiguous"),
+            ListenerOwnershipError::ForeignProcess
+            | ListenerOwnershipError::NonLoopbackListener
+            | ListenerOwnershipError::PortNotFound => supervisor_invalid("listener_owner"),
+            ListenerOwnershipError::ProcessNotAlive
+            | ListenerOwnershipError::ApiFailure(_)
+            | ListenerOwnershipError::InvalidTable
+            | ListenerOwnershipError::UnsupportedPlatform
+            | ListenerOwnershipError::InvalidArguments => supervisor_invalid("listener_identity"),
+        }
+    }
+
+    /// Transporte loopback que revalida la propiedad del listener por PID del
+    /// hijo vivo antes y después de cada envío. La comprobación previa impide
+    /// abrir la conexión si el puerto ya no pertenece al hijo; la posterior
+    /// detecta una sustitución durante la petición y falla en cerrado.
+    struct VerifiedLoopbackTransport<T, F> {
+        inner: T,
+        port: u16,
+        pid: u32,
+        verify: F,
+    }
+
+    impl<T, F> VerifiedLoopbackTransport<T, F>
+    where
+        T: OpenCodeHttpTransport,
+        F: Fn(u16, u32) -> Result<(), RunnerError>,
+    {
+        fn new(inner: T, port: u16, pid: u32, verify: F) -> Self {
+            Self {
+                inner,
+                port,
+                pid,
+                verify,
+            }
+        }
+    }
+
+    impl<T, F> OpenCodeHttpTransport for VerifiedLoopbackTransport<T, F>
+    where
+        T: OpenCodeHttpTransport,
+        F: Fn(u16, u32) -> Result<(), RunnerError>,
+    {
+        fn send(
+            &mut self,
+            request: OpenCodeHttpRequest,
+            cancel: &CancellationToken,
+        ) -> Result<OpenCodeHttpResponse, RunnerError> {
+            (self.verify)(self.port, self.pid)?;
+            let result = self.inner.send(request, cancel);
+            let after = (self.verify)(self.port, self.pid);
+            match (result, after) {
+                (_, Err(error)) => Err(error),
+                (Ok(response), Ok(())) => Ok(response),
+                (Err(error), Ok(())) => Err(error),
+            }
+        }
     }
 
     pub(super) fn build_opencode_env<F>(
@@ -501,6 +629,12 @@ mod pipeline {
             }
         }
 
+        fn pid(&self) -> Result<u32, RunnerError> {
+            self.process
+                .pid()
+                .map_err(|_| supervisor_invalid("listener_identity"))
+        }
+
         fn wait_for_url(
             &mut self,
             deadline: Instant,
@@ -536,6 +670,8 @@ mod pipeline {
             }
             self.check_output_limits()?;
             self.ensure_running()?;
+            let pid = self.pid()?;
+            verify_listener_owner(endpoint.port(), pid)?;
             let remaining = active_remaining(deadline)?;
             let url = endpoint
                 .url_for("/api/info")
@@ -548,8 +684,13 @@ mod pipeline {
                 remaining,
                 OPENCODE_SUPERVISOR_MAX_INFO_RESPONSE_BYTES,
             );
-            let mut transport = OpenCodeLoopbackTransport::new()
-                .map_err(|_| supervisor_invalid("server_identity"))?;
+            let mut transport = VerifiedLoopbackTransport::new(
+                OpenCodeLoopbackTransport::new()
+                    .map_err(|_| supervisor_invalid("server_identity"))?,
+                endpoint.port(),
+                pid,
+                verify_listener_owner,
+            );
             let response = match transport.send(request, cancel) {
                 Ok(response) => response,
                 Err(RunnerError::OpenCodeFlowCancelled) => {
@@ -560,6 +701,9 @@ mod pipeline {
                 }
                 Err(RunnerError::ResponseTooLarge { max }) => {
                     return Err(RunnerError::ResponseTooLarge { max });
+                }
+                Err(error @ RunnerError::OpenCodeSupervisorInvalid { .. }) => {
+                    return Err(error);
                 }
                 Err(_) => return Err(supervisor_invalid("server_identity")),
             };
@@ -812,6 +956,103 @@ mod pipeline {
     fn duration_ms(duration: Duration) -> u64 {
         u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
     }
+
+    mod ownership_transport_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct RecordingTransport {
+            sends: usize,
+        }
+
+        impl OpenCodeHttpTransport for RecordingTransport {
+            fn send(
+                &mut self,
+                _request: OpenCodeHttpRequest,
+                _cancel: &CancellationToken,
+            ) -> Result<OpenCodeHttpResponse, RunnerError> {
+                self.sends += 1;
+                Ok(OpenCodeHttpResponse::new(204, Vec::new()))
+            }
+        }
+
+        fn request(port: u16) -> OpenCodeHttpRequest {
+            OpenCodeHttpRequest::new(
+                "GET",
+                format!("http://127.0.0.1:{port}/api/info"),
+                "Basic sintético".to_owned(),
+                None,
+                Duration::from_millis(100),
+                1024,
+            )
+        }
+
+        #[test]
+        fn transport_verifies_before_and_after_each_send_and_blocks_failures() {
+            let checks = Arc::new(AtomicUsize::new(0));
+            let checks_for_closure = Arc::clone(&checks);
+            let mut transport = VerifiedLoopbackTransport::new(
+                RecordingTransport { sends: 0 },
+                4321,
+                99,
+                move |port, pid| {
+                    assert_eq!(port, 4321);
+                    assert_eq!(pid, 99);
+                    checks_for_closure.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            );
+            transport
+                .send(request(4321), &CancellationToken::new())
+                .expect("envío con propiedad válida");
+            assert_eq!(checks.load(Ordering::SeqCst), 2);
+            assert_eq!(transport.inner.sends, 1);
+
+            let mut transport = VerifiedLoopbackTransport::new(
+                RecordingTransport { sends: 0 },
+                4321,
+                99,
+                |_, _| Err(supervisor_invalid("listener_owner")),
+            );
+            let error = transport
+                .send(request(4321), &CancellationToken::new())
+                .expect_err("la comprobación previa debe bloquear el envío");
+            assert_eq!(
+                error,
+                RunnerError::OpenCodeSupervisorInvalid {
+                    reason: "listener_owner"
+                }
+            );
+            assert_eq!(transport.inner.sends, 0);
+
+            let checks = Arc::new(AtomicUsize::new(0));
+            let checks_for_closure = Arc::clone(&checks);
+            let mut transport = VerifiedLoopbackTransport::new(
+                RecordingTransport { sends: 0 },
+                4321,
+                99,
+                move |_, _| {
+                    if checks_for_closure.fetch_add(1, Ordering::SeqCst) == 0 {
+                        Ok(())
+                    } else {
+                        Err(supervisor_invalid("listener_ambiguous"))
+                    }
+                },
+            );
+            let error = transport
+                .send(request(4321), &CancellationToken::new())
+                .expect_err("la comprobación posterior debe detectar el cambio");
+            assert_eq!(
+                error,
+                RunnerError::OpenCodeSupervisorInvalid {
+                    reason: "listener_ambiguous"
+                }
+            );
+            assert_eq!(checks.load(Ordering::SeqCst), 2);
+            assert_eq!(transport.inner.sends, 1);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -827,7 +1068,9 @@ mod tests {
     use trace_analysis::{AnalysisRequest, IncidentPackage};
 
     use super::pipeline::{
-        build_opencode_env, execute_simulated_with_executable, parse_ready_line,
+        build_opencode_env, execute_simulated_with_executable,
+        execute_simulated_with_executable_and_rng, generate_password, generate_password_with,
+        listener_ownership_error, parse_ready_line,
     };
     use super::*;
     use crate::opencode::OpenCodeModel;
@@ -884,6 +1127,20 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         path.exists()
+    }
+
+    fn parse_foreign_ready(text: &str) -> (u16, u32) {
+        let mut port = None;
+        let mut pid = None;
+        for field in text.split_whitespace() {
+            if let Some(value) = field.strip_prefix("port=") {
+                port = value.parse::<u16>().ok();
+            }
+            if let Some(value) = field.strip_prefix("pid=") {
+                pid = value.parse::<u32>().ok();
+            }
+        }
+        (port.expect("puerto ajeno"), pid.expect("pid ajeno"))
     }
 
     fn assert_workspace_gone(exe: &Path) {
@@ -1583,6 +1840,194 @@ mod tests {
                     reason: "server_url"
                 }
             );
+        }
+    }
+
+    #[test]
+    fn csprng_password_is_64_hex_independent_and_deterministic_when_injected() {
+        let first = generate_password().expect("primer password CSPRNG");
+        let second = generate_password().expect("segundo password CSPRNG");
+        for password in [&first, &second] {
+            assert_eq!(password.len(), 64);
+            assert!(password
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+            crate::opencode_flow::OpenCodeLocalAuth::new(password)
+                .expect("password CSPRNG válido para auth local");
+        }
+        assert_ne!(first, second);
+        let derived = generate_password_with(|bytes| {
+            assert_eq!(bytes.len(), 32);
+            for (index, byte) in bytes.iter_mut().enumerate() {
+                *byte = index as u8;
+            }
+            Ok::<(), ()>(())
+        })
+        .expect("password con relleno sintético");
+        assert_eq!(
+            derived,
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        );
+    }
+
+    #[test]
+    fn rng_failure_is_closed_before_workspace_or_process_spawn() {
+        let (_exe_dir, executable) = simulated_opencode("success");
+        let exe_path = executable.path().to_path_buf();
+        let (_temp, approved, options) = synthetic_approved();
+        let error = execute_simulated_with_executable_and_rng(
+            &executable,
+            &approved,
+            &options,
+            &limits(),
+            &CancellationToken::new(),
+            |bytes| {
+                assert_eq!(bytes.len(), 32);
+                Err::<(), ()>(())
+            },
+        )
+        .expect_err("el fallo del CSPRNG debe rechazarse");
+        assert_eq!(
+            error,
+            RunnerError::OpenCodeSupervisorInvalid {
+                reason: "rng_failed"
+            }
+        );
+        assert_eq!(error.code(), "opencode_supervisor_invalid");
+        for suffix in [".started", ".cwd", ".requests"] {
+            assert!(
+                !sidecar_path(&exe_path, suffix).exists(),
+                "no debe iniciar ni crear {suffix}"
+            );
+        }
+        let rendered = format!("{error} {error:?}");
+        for forbidden in ["Basic ", "OPENCODE_PASSWORD", "trace-runner-opencode-sim"] {
+            assert!(
+                !rendered.contains(forbidden),
+                "error RNG filtró {forbidden}: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn listener_ownership_errors_map_to_static_reasons_without_details() {
+        use trace_win_net::ListenerOwnershipError;
+        let cases = [
+            (
+                ListenerOwnershipError::WildcardListener,
+                "listener_wildcard",
+            ),
+            (
+                ListenerOwnershipError::AmbiguousListeners,
+                "listener_ambiguous",
+            ),
+            (ListenerOwnershipError::ForeignProcess, "listener_owner"),
+            (
+                ListenerOwnershipError::NonLoopbackListener,
+                "listener_owner",
+            ),
+            (ListenerOwnershipError::PortNotFound, "listener_owner"),
+            (ListenerOwnershipError::ProcessNotAlive, "listener_identity"),
+            (ListenerOwnershipError::ApiFailure(5), "listener_identity"),
+            (ListenerOwnershipError::InvalidTable, "listener_identity"),
+            (
+                ListenerOwnershipError::UnsupportedPlatform,
+                "listener_identity",
+            ),
+            (
+                ListenerOwnershipError::InvalidArguments,
+                "listener_identity",
+            ),
+        ];
+        for (problem, reason) in cases {
+            let mapped = listener_ownership_error(problem);
+            assert_eq!(
+                mapped,
+                RunnerError::OpenCodeSupervisorInvalid { reason },
+                "problema {problem:?}"
+            );
+            let rendered = format!("{mapped} {mapped:?}");
+            for forbidden in ["ApiFailure", "5", "http://", "Basic "] {
+                assert!(
+                    !rendered.contains(forbidden),
+                    "error mapeado filtró {forbidden}: {rendered}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn foreign_wildcard_and_swapped_listeners_receive_no_credentials_or_evidence() {
+        let (_temp, approved, options) = synthetic_approved();
+        let cases = [
+            ("foreign-listener", "listener_owner", false),
+            ("foreign-wildcard", "listener_wildcard", false),
+            ("listener-swap", "listener_owner", true),
+        ];
+        for (mode, reason, preflight_to_child) in cases {
+            let (_exe_dir, executable) = simulated_opencode(mode);
+            let exe_path = executable.path().to_path_buf();
+            let error = execute_simulated_with_executable(
+                &executable,
+                &approved,
+                &options,
+                &limits(),
+                &CancellationToken::new(),
+            )
+            .expect_err("el listener ajeno debe rechazarse");
+            assert_eq!(
+                error,
+                RunnerError::OpenCodeSupervisorInvalid { reason },
+                "modo {mode}"
+            );
+            let ready = fs::read_to_string(sidecar_path(&exe_path, ".foreign-ready"))
+                .unwrap_or_else(|_| panic!("modo {mode}: falta .foreign-ready"));
+            let (foreign_port, foreign_pid) = parse_foreign_ready(&ready);
+            assert_ne!(foreign_port, 0, "modo {mode}");
+            let child_pid: u32 = fs::read_to_string(sidecar_path(&exe_path, ".child-pid"))
+                .expect("pid hijo sintético")
+                .trim()
+                .parse()
+                .expect("pid numérico");
+            assert_ne!(
+                foreign_pid, child_pid,
+                "modo {mode}: el listener debe pertenecer a otro proceso"
+            );
+            let trace = fs::read_to_string(sidecar_path(&exe_path, ".foreign-trace"))
+                .unwrap_or_else(|_| panic!("modo {mode}: falta traza del listener ajeno"));
+            assert!(
+                trace.is_empty(),
+                "modo {mode}: el listener ajeno recibió datos: {trace}"
+            );
+            let requests = request_lines(&exe_path);
+            if preflight_to_child {
+                assert_eq!(requests.len(), 1, "modo {mode}: {requests:?}");
+                assert!(requests[0].starts_with("GET /api/info"));
+                assert!(requests[0].ends_with("auth=ok present=yes"));
+            } else {
+                assert!(requests.is_empty(), "modo {mode}: {requests:?}");
+            }
+            assert!(
+                requests.iter().all(|line| !line.contains("/api/session")),
+                "modo {mode}: se enviaron datos de sesión: {requests:?}"
+            );
+            let rendered = format!("{error} {error:?}");
+            for forbidden in [
+                "http://",
+                "Basic ",
+                "OPENCODE_PASSWORD",
+                "ses_supervisor",
+                "shot-inicial",
+                "entry-10-",
+                "Respuesta sintética",
+                "trace-runner-opencode-sim",
+            ] {
+                assert!(
+                    !rendered.contains(forbidden),
+                    "modo {mode}: error filtró {forbidden}: {rendered}"
+                );
+            }
+            assert_workspace_gone(&exe_path);
         }
     }
 }

@@ -27,14 +27,20 @@ Estado de los proveedores:
   autenticación local de prueba, sin TLS/proxy/redirecciones y con limpieza de
   sesión, y `OpenCodeServeSupervisor` experimental para el ciclo de vida de un
   proceso `serve` **solo en pruebas con un hijo nativo sintético**. El
-  proveedor sigue bloqueado en producción: el backend no invoca este flujo ni
-  se habilitan credenciales reales, procesos OpenCode, Docker o red externa.
+  supervisor experimental genera la contraseña efímera con el CSPRNG del
+  sistema y verifica en Windows la propiedad del listener TCP loopback por PID
+  del hijo vivo antes de enviar autenticación o datos, revalidándola en cada
+  petición; aun así permanece deshabilitado en producción. El proveedor sigue
+  bloqueado: el backend no invoca este flujo ni se habilitan credenciales
+  reales, procesos OpenCode, Docker o red externa.
 
 - Solo biblioteca: no incluye binario, CLI, Tauri, hooks de escritorio ni
   registros. La ejecución real solo ocurre cuando el llamador invoca
   explícitamente `ClaudeRunner::run`.
-- `#![forbid(unsafe_code)]`. El job object de Windows usa `win32job` (API
-  segura, licencia MIT OR Apache-2.0).
+- `#![forbid(unsafe_code)]` en `trace-runner`. El job object de Windows usa
+  `win32job` (API segura, licencia MIT OR Apache-2.0); la única consulta FFI
+  nueva (`GetExtendedTcpTable`) queda aislada en el crate local
+  `crates/trace-win-net`.
 - No escribe imágenes ni rutas del paquete en el entorno temporal; el único
   archivo que puede crear es el árbol temporal vacío de trabajo/`tmp`, que se
   elimina al soltarse incluso ante errores, cancelación o plazo agotado.
@@ -599,24 +605,49 @@ deshabilitado en producción):
   configuración administrada, credenciales o sesiones de OpenCode 2.6.7.
 - En las pruebas internas (`#[cfg(test)]`), el pipeline reutiliza
   `TempWorkspace` y el `ManagedProcess` con Job Object del conducto de procesos:
+  - Contraseña efímera: 32 bytes del CSPRNG del sistema mediante
+    `getrandom = "=0.3.4"` (`ProcessPrng` en Windows), codificados como 64
+    hexadecimales, se generan **antes** de crear el `TempWorkspace` o lanzar el
+    proceso. Cualquier error del CSPRNG devuelve
+    `opencode_supervisor_invalid` (`rng_failed`) sin alternativa predecible ni
+    spawn. La contraseña solo se pasa al entorno hijo (`OPENCODE_PASSWORD`) y
+    nunca aparece en errores, `Debug`, metadatos, trazas ni salida.
   - Entorno hijo construido desde cero (`env_clear`): HOME/USERPROFILE,
     APPDATA/LOCALAPPDATA, XDG_*, TEMP/TMP/TMPDIR y `OPENCODE_CONFIG_DIR`
     temporales; `OPENCODE_DB=:memory:`; `OPENCODE_CONFIG_CONTENT` del contrato;
     `OPENCODE_DISABLE_PROJECT_CONFIG/CLAUDE_CODE/MODELS_FETCH/AUTOUPDATE=1`;
-    `OPENCODE_PASSWORD` local generada en memoria; `PATH` a directorio vacío;
+    `OPENCODE_PASSWORD` local; `PATH` a directorio vacío;
     `NO_COLOR/TERM/LANG/LC_ALL` fijos. Solo se copian del sistema
     `SystemRoot`/`WINDIR`/`SystemDrive` si existen; nunca se heredan proxies,
     API keys, `HOME` real ni variables `OPENCODE_*` ajenas.
+  - Propiedad del listener en Windows: el crate local
+    `crates/trace-win-net` encapsula `GetExtendedTcpTable` con
+    `TCP_TABLE_OWNER_PID_LISTENER`/`AF_INET` y comprueba
+    `OpenProcess`/`GetExitCodeProcess`/`WaitForSingleObject` del PID antes y
+    después de consultar la tabla; `trace-runner` conserva
+    `#![forbid(unsafe_code)]`. Se exige una única fila `LISTEN` exactamente en
+    `127.0.0.1:<puerto>` cuyo PID propietario sea el hijo vivo. Se rechazan
+    wildcard `0.0.0.0`, direcciones no loopback, puerto ausente o ajeno, filas
+    ambiguas, PID ajeno, proceso no vivo, errores de API y tablas inválidas.
+    Los motivos estáticos de `opencode_supervisor_invalid` son
+    `listener_wildcard` (wildcard), `listener_ambiguous` (varias filas),
+    `listener_owner` (puerto ausente, no loopback o PID ajeno) y
+    `listener_identity` (proceso no vivo, error de API, tabla inválida o
+    plataforma sin verificación). Se comprueba tras parsear la URL y antes de
+    `/api/info`, y un transporte envolvente revalida antes y después de cada
+    envío del preflight y de cada petición del flujo (`reqwest` sin pool
+    persistente, por lo que cada envío abre conexión nueva).
   - Tras `ManagedProcess::spawn` (con reverificación SHA-256 del ejecutable
     inmediatamente antes), se lee `stdout` acotado (64 KiB) hasta obtener una
     única URL estricta `http://127.0.0.1:<puerto>`; se rechazan URLs externas,
     `https`, puertos inválidos o ambiguos y salida excesiva. Se comprueba que el
-    hijo sigue vivo y, antes de enviar contexto/datos, se realiza un preflight
-    autenticado `GET /api/info`: exige 200, JSON estricto sin duplicados,
-    `version == "2.6.7"` y `urls` no vacío con todas las URLs loopback
-    idénticas al endpoint y puerto descubiertos. Un 401 produce
-    `opencode_supervisor_invalid` (`unauthorized`); versión/URLs/identidad
-    inválidas se rechazan antes de crear sesión o prompt.
+    hijo sigue vivo, su PID y la propiedad del listener y, antes de enviar
+    contexto/datos, se realiza un preflight autenticado `GET /api/info`: exige
+    200, JSON estricto sin duplicados, `version == "2.6.7"` y `urls` no vacío
+    con todas las URLs loopback idénticas al endpoint y puerto descubiertos. Un
+    401 produce `opencode_supervisor_invalid` (`unauthorized`);
+    versión/URLs/identidad inválidas se rechazan antes de crear sesión o
+    prompt.
   - `OpenCodeSupervisorLimits`: `startup_timeout` por defecto 10 s
     (100 ms..=60 s), `shutdown_timeout` por defecto 3 s (100 ms..=30 s) y
     `flow_limits` del flujo local. El plazo de inicio cubre lanzamiento, URL y
@@ -633,20 +664,35 @@ deshabilitado en producción):
     IDs, contraseña, URL, cuerpos ni salida.
   - Pruebas offline con proceso hijo nativo sintético
     (`tests/support/fake_opencode_serve.rs`) compilado con `rustc`: éxito
-    completo con flujo real, árbol con nieto latiendo (Job Object), alteración
-    del ejecutable antes de `spawn`, `/api/info` con versión/URLs/JSON
-    duplicado/auth incorrecta/puerto externo/URL inválida/cierre temprano/timeout
-    de inicio y de `/api/info`, exceso de stdout/stderr, cancelación en arranque
-    y en `wait`, error de validación de citas y construcción de entorno sin
-    secretos.
+    completo con flujo real y verificación de propiedad, árbol con nieto
+    latiendo (Job Object), alteración del ejecutable antes de `spawn`,
+    `/api/info` con versión/URLs/JSON duplicado/auth incorrecta/puerto
+    externo/URL inválida/cierre temprano/timeout de inicio y de `/api/info`,
+    exceso de stdout/stderr, cancelación en arranque y en `wait`, error de
+    validación de citas, construcción de entorno sin secretos, fallo inyectado
+    del CSPRNG antes de workspace/spawn y contraseñas CSPRNG de 64 hexadecimales
+    independientes. El crate `trace-win-net` prueba el parser de tabla
+    (wildcard, no loopback, PID ajeno, filas ambiguas, puerto ausente, estados
+    y longitudes inválidas) y un listener real loopback/wildcard mediante la API
+    de Windows. En `trace-runner` se añaden: mapeo estático de todos los
+    errores de propiedad, prueba unitaria del transporte que exige
+    verificación previa y posterior a cada envío, y regresiones sintéticas con
+    un proceso nieto distinto como dueño del listener `127.0.0.1` y wildcard,
+    además de un intercambio de listener tras el preflight: el supervisor falla
+    en cerrado (`listener_owner`/`listener_wildcard`) y la traza acotada del
+    proceso ajeno permanece vacía, sin recibir credenciales, rutas `/api/` ni
+    evidencias.
 - Límites del supervisor: no ejecuta OpenCode real ni Docker/modelos/red
-  externa; no hay verificación OS-level de PID dueño del puerto (la identidad se
-  sostiene por la tubería `stdout` del hijo, su SHA-256 reverificado, el proceso
-  vivo y el preflight autenticado `/api/info` con el mismo puerto loopback); no
-  se ha validado en Windows el aislamiento real de configuración
-  administrada/Console, credenciales persistentes, firewall/red ni el
-  comportamiento del binario oficial. La contraseña local se deriva en memoria
-  con SHA-256 de tiempo/pid/contador (no es un CSPRNG); por eso el supervisor
+  externa; la verificación de propiedad es una instantánea de
+  `GetExtendedTcpTable` y persiste una ventana TOCTOU residual entre la
+  comprobación y el `connect`, y durante una petición ya iniciada. Revalidar
+  antes y después de cada conexión y fallar en cerrado acota esa ventana, pero
+  no proporciona aislamiento de red del sistema operativo ni impide por sí sola
+  una sustitución en la carrera; el PID se ancla al handle vivo del hijo y al
+  Job Object, pero la tabla no es una garantía criptográfica de extremo a
+  extremo. Tampoco se ha validado en Windows el aislamiento real de
+  configuración administrada/Console, credenciales persistentes, firewall/red
+  ni el comportamiento del binario oficial. Por todo ello el supervisor
   permanece deshabilitado en producción.
 
 ## Seguridad, privacidad y limitaciones

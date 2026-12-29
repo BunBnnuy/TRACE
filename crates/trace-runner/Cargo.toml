@@ -6,11 +6,13 @@ publish = false
 description = "TRACE: ejecución local restringida y acotada de análisis con Claude Code CLI (y evaluación bloqueada de Codex/OpenCode) sobre entradas aprobadas de trace-analysis"
 
 [dependencies]
+getrandom = "=0.3.4"
 png = "=0.18.1"
 reqwest = { version = "=0.13.5", default-features = false, features = ["blocking"] }
 serde_json = "1.0"
 sha2 = "=0.11.3"
 trace-analysis = { path = "../trace-analysis" }
+trace-win-net = { path = "../trace-win-net" }
 
 [target.'cfg(windows)'.dependencies]
 win32job = "=2.1.0"

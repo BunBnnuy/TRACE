@@ -14,21 +14,29 @@ use std::path::PathBuf;
 use std::process;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MODE_PREFIX: &str = "trace-runner-opencode-sim-";
 const SESSION_ID: &str = "ses_supervisor_synthetic01";
 const TURN_ID: &str = "msg_supervisor_user01";
 
 fn main() {
-    if env::args().nth(1).as_deref() == Some("--grandchild-heartbeat") {
-        let path = PathBuf::from(env::args().nth(2).expect("ruta de latido"));
-        loop {
-            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-                let _ = file.write_all(b".\n");
-                let _ = file.flush();
+    if let Some(flag) = env::args().nth(1) {
+        if flag == "--grandchild-heartbeat" {
+            let path = PathBuf::from(env::args().nth(2).expect("ruta de latido"));
+            loop {
+                if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+                    let _ = file.write_all(b".\n");
+                    let _ = file.flush();
+                }
+                thread::sleep(Duration::from_millis(20));
             }
-            thread::sleep(Duration::from_millis(20));
+        }
+        if flag == "--foreign-listener" || flag == "--foreign-wildcard" {
+            let port = env::args()
+                .nth(2)
+                .and_then(|value| value.parse::<u16>().ok());
+            run_foreign_listener(flag == "--foreign-wildcard", port);
         }
     }
     let exe = env::current_exe().expect("ejecutable sintético");
@@ -54,6 +62,7 @@ fn main() {
         sidecar(".cwd"),
         cwd.as_os_str().to_string_lossy().as_bytes(),
     );
+    let _ = fs::write(sidecar(".child-pid"), process::id().to_string());
 
     let password = env::var("OPENCODE_PASSWORD").expect("password local de prueba");
     let mut expected_auth = format!(
@@ -121,8 +130,195 @@ fn main() {
                 .expect("lanzar nieto sintético");
             run_server(mode, expected_auth);
         }
+        "foreign-listener" | "foreign-wildcard" => {
+            let port = spawn_foreign_process(mode == "foreign-wildcard", None);
+            println!("listening on http://127.0.0.1:{port}");
+            let _ = std::io::stdout().flush();
+            sleep_forever();
+        }
+        "listener-swap" => run_swap_server(expected_auth),
         _ => run_server(mode, expected_auth),
     }
+}
+
+fn spawn_foreign_process(wildcard: bool, port: Option<u16>) -> u16 {
+    let current = env::current_exe().expect("ejecutable actual");
+    let ready = sidecar(".foreign-ready");
+    let _ = fs::remove_file(&ready);
+    let mut command = process::Command::new(current);
+    command
+        .arg(if wildcard {
+            "--foreign-wildcard"
+        } else {
+            "--foreign-listener"
+        })
+        .env_clear()
+        .stdin(process::Stdio::null())
+        .stdout(process::Stdio::null())
+        .stderr(process::Stdio::null());
+    // Winsock necesita el entorno mínimo del sistema; nunca se pasa la
+    // contraseña ni la configuración del servidor sintético a este proceso.
+    for key in ["SystemRoot", "WINDIR", "SystemDrive"] {
+        if let Some(value) = env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    if let Some(port) = port {
+        command.arg(port.to_string());
+    }
+    let _child = command.spawn().expect("lanzar listener sintético ajeno");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(text) = fs::read_to_string(&ready) {
+            if let Some(port) = parse_foreign_ready(&text).map(|(port, _)| port) {
+                return port;
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!("listener sintético ajeno no anunció su puerto");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn parse_foreign_ready(text: &str) -> Option<(u16, u32)> {
+    let mut port = None;
+    let mut pid = None;
+    for field in text.split_whitespace() {
+        if let Some(value) = field.strip_prefix("port=") {
+            port = value.parse::<u16>().ok();
+        }
+        if let Some(value) = field.strip_prefix("pid=") {
+            pid = value.parse::<u32>().ok();
+        }
+    }
+    Some((port?, pid?))
+}
+
+fn bind_foreign_listener(wildcard: bool, port: Option<u16>) -> TcpListener {
+    let host = if wildcard { "0.0.0.0" } else { "127.0.0.1" };
+    match port {
+        Some(port) if port != 0 => {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match TcpListener::bind((host, port)) {
+                    Ok(listener) => return listener,
+                    Err(error) if Instant::now() < deadline => {
+                        let _ = error;
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("no se pudo enlazar el puerto {host}:{port}: {error}"),
+                }
+            }
+        }
+        _ => TcpListener::bind((host, 0)).expect("listener sintético ajeno"),
+    }
+}
+
+fn run_foreign_listener(wildcard: bool, port: Option<u16>) -> ! {
+    let listener = bind_foreign_listener(wildcard, port);
+    let local_port = listener.local_addr().expect("dirección ajena").port();
+    let _ = fs::write(sidecar(".foreign-trace"), b"");
+    let _ = fs::write(
+        sidecar(".foreign-ready"),
+        format!("port={local_port} pid={}\n", process::id()),
+    );
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => handle_foreign_connection(stream),
+            Err(_) => break,
+        }
+    }
+    sleep_forever()
+}
+
+fn handle_foreign_connection(mut stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut total = 0usize;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                total = total.saturating_add(read);
+                if captured.len() < 64 * 1024 {
+                    let remaining = 64 * 1024 - captured.len();
+                    captured.extend_from_slice(&chunk[..read.min(remaining)]);
+                }
+                if total >= 64 * 1024 {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let lower = String::from_utf8_lossy(&captured).to_ascii_lowercase();
+    let authorization = lower.contains("authorization") || lower.contains("basic ");
+    let evidence = lower.contains("shot-inicial")
+        || lower.contains("entry-10-")
+        || lower.contains("image:")
+        || lower.contains("trace-analysis");
+    let api = lower.contains("/api/");
+    append_file(
+        ".foreign-trace",
+        format!(
+            "connection bytes={total} authorization={authorization} evidence={evidence} api={api}\n"
+        )
+        .as_bytes(),
+    );
+    let _ = stream.write_all(
+        b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+    );
+    let _ = stream.flush();
+}
+
+fn run_swap_server(expected_auth: String) -> ! {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener loopback de intercambio");
+    let port = listener.local_addr().expect("dirección local").port();
+    thread::sleep(Duration::from_millis(40));
+    println!("listening on http://127.0.0.1:{port}");
+    let _ = std::io::stdout().flush();
+    let (mut stream, _) = listener.accept().expect("aceptar preflight sintético");
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let Some(request) = read_http_request(&mut stream) else {
+        sleep_forever();
+    };
+    let path = request.target.split('?').next().unwrap_or("").to_owned();
+    let authorization = request
+        .headers
+        .iter()
+        .find(|(name, _)| name == "authorization")
+        .map(|(_, value)| value.as_str());
+    let auth_present = authorization.is_some();
+    let auth_ok = authorization == Some(expected_auth.as_str());
+    append_file(
+        ".requests",
+        format!(
+            "{} {} auth={} present={}\n",
+            request.method,
+            path,
+            if auth_ok { "ok" } else { "bad" },
+            if auth_present { "yes" } else { "no" }
+        )
+        .as_bytes(),
+    );
+    if request.method != "GET" || path != "/api/info" {
+        respond(&mut stream, 404, br#"{"error":{"code":"not_found"}}"#);
+        sleep_forever();
+    }
+    if !auth_ok {
+        respond(&mut stream, 401, br#"{"error":{"code":"unauthorized"}}"#);
+        sleep_forever();
+    }
+    drop(listener);
+    let foreign_port = spawn_foreign_process(false, Some(port));
+    assert_eq!(foreign_port, port);
+    let body = format!(r#"{{"data":{{"version":"2.6.7","urls":["http://127.0.0.1:{port}"]}}}}"#);
+    respond(&mut stream, 200, body.as_bytes());
+    sleep_forever();
 }
 
 fn sleep_forever() -> ! {

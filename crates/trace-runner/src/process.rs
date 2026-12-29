@@ -214,6 +214,14 @@ mod execution {
             })
         }
 
+        pub(crate) fn pid(&self) -> Result<u32, RunnerError> {
+            self.child
+                .as_ref()
+                .and_then(|guard| guard.0.as_ref())
+                .map(Child::id)
+                .ok_or(RunnerError::ProcessWaitFailed)
+        }
+
         pub(crate) fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
             self.child.as_mut()?.child_mut().stdout.take()
         }

@@ -57,9 +57,21 @@
 //!    procesos. Las pruebas internas con un proceso hijo nativo sintético
 //!    simulan `serve` en loopback reutilizando el Job Object y el entorno
 //!    temporal, con argumentos documentados
-//!    `serve --hostname 127.0.0.1 --port 0`, preflight autenticado
-//!    `/api/info` (versión 2.6.7 y URLs loopback del mismo puerto) antes de
-//!    enviar datos, plazos de inicio/cierre, cancelación y limpieza del árbol.
+//!    `serve --hostname 127.0.0.1 --port 0`, contraseña efímera de 64
+//!    hexadecimales generada con el CSPRNG del sistema (`getrandom` 0.3.4,
+//!    sin fallback predecible), preflight autenticado `/api/info` (versión
+//!    2.6.7 y URLs loopback del mismo puerto) antes de enviar datos, plazos de
+//!    inicio/cierre, cancelación y limpieza del árbol. La contraseña se genera
+//!    antes de crear el workspace o lanzar el proceso; un fallo del CSPRNG
+//!    devuelve `rng_failed`. En Windows, antes de enviar autenticación o datos
+//!    y antes/después de cada petición HTTP, se verifica con
+//!    `GetExtendedTcpTable` (crate local `trace-win-net`, aislado de
+//!    `#![forbid(unsafe_code)]`) que el puerto es un único listener TCP IPv4
+//!    `127.0.0.1` del PID del hijo vivo, rechazando wildcard, direcciones no
+//!    loopback, ambigüedad, puerto ausente, PID ajeno, proceso no vivo, error
+//!    de API o tabla inválida. Es una comprobación por instantánea y persiste
+//!    una carrera TOCTOU residual entre comprobación y conexión; no es
+//!    aislamiento de red y el supervisor sigue bloqueado en producción.
 //! 6. El conducto de proceso es código de producción reutilizable entre
 //!    adaptadores: sin shell, con `CREATE_NO_WINDOW` y job object de Windows
 //!    (`win32job`, API segura) que termina el árbol de procesos al cancelar,
@@ -88,8 +100,9 @@
 //!   `opencode_supervisor_invalid` con motivos estáticos; los excesos usan
 //!   `response_too_large` y la validación delegada en `trace-analysis`
 //!   conserva sus códigos estáticos.
-//!   La contraseña local de prueba y la cabecera `Authorization` nunca
-//!   aparecen en errores o `Debug`.
+//!   La contraseña local de prueba (generada con CSPRNG del sistema en el
+//!   supervisor, sin fallback) y la cabecera `Authorization` nunca aparecen en
+//!   errores, metadatos o `Debug`.
 //! - [`RunOutcome`] implementa `Debug` mostrando solo [`RunMetadata`].
 //! - No se escribe ningún registro en disco.
 //!
