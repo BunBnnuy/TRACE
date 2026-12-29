@@ -16,14 +16,17 @@ Estado de los proveedores:
   conocidas no deja cero herramientas (véase [Codex y OpenCode](#codex-y-opencode)).
   `CodexRunner::run` devuelve siempre `RunnerError::RestrictedModeUnavailable`
   antes de crear temporales o procesos.
-- **OpenCode 2.6.7: contrato y respuestas HTTP offline, sin adaptador ni
-  transporte.** Se implementa `OpenCodeHttpContract` para construir la
-  configuración y los cuerpos JSON validados por el arnés aislado, con PNG
-  inline acotado y sin herramientas, y la interpretación estricta de respuestas
-  (`parse_session_response`, `parse_prompt_response`,
+- **OpenCode 2.6.7: contrato, respuestas y flujo local de prueba en loopback,
+  sin adaptador ni proveedor habilitado.** Se implementa `OpenCodeHttpContract`
+  para construir la configuración y los cuerpos JSON validados por el arnés
+  aislado, con PNG inline acotado y sin herramientas, la interpretación estricta
+  de respuestas (`parse_session_response`, `parse_prompt_response`,
   `interpret_messages_response`) que valida respuesta y citas con
-  `ApprovedAnalysis`. El proveedor sigue bloqueado en producción y no existe
-  cliente HTTP, ejecución ni habilitación hasta resolver el aislamiento.
+  `ApprovedAnalysis`, y `OpenCodeSessionFlow` sobre `reqwest` bloqueante con
+  destinos exclusivamente `http://127.0.0.1:<puerto>`, autenticación local de
+  prueba, sin TLS/proxy/redirecciones y con limpieza de sesión. El proveedor
+  sigue bloqueado en producción: el backend no invoca este flujo ni se
+  habilitan credenciales reales, procesos OpenCode, Docker o red externa.
 
 - Solo biblioteca: no incluye binario, CLI, Tauri, hooks de escritorio ni
   registros. La ejecución real solo ocurre cuando el llamador invoca
@@ -320,10 +323,13 @@ configuración de agente. La comprobación de `--help` usa además un
   `response_not_regular`, `response_read_failed`, `response_envelope_invalid`,
   `opencode_image_too_large`, `opencode_images_total_too_large`,
   `opencode_request_too_large`, `opencode_contract_invalid`,
-  `opencode_response_invalid` y los códigos estáticos de `AnalysisError`. Los
-  errores de contrato y de respuesta OpenCode solo contienen códigos, límites o
-  motivos estáticos; nunca contexto, imágenes, Base64, rutas, IDs de
-  sesión/mensaje, texto de respuesta ni proveedores/modelos recibidos.
+  `opencode_response_invalid`, `opencode_flow_invalid`,
+  `opencode_flow_transport_failed`, `opencode_flow_timeout`,
+  `opencode_flow_cancelled`, `opencode_flow_cleanup_failed` y los códigos
+  estáticos de `AnalysisError`. Los errores de contrato, respuesta y flujo
+  OpenCode solo contienen códigos, límites o motivos estáticos; nunca contexto,
+  imágenes, Base64, rutas, IDs de sesión/mensaje, texto de respuesta,
+  credenciales, cabeceras ni proveedores/modelos recibidos.
 - Razones estáticas de `response_envelope_invalid`: `empty_stdout`,
   `invalid_line`, `event_not_object`, `missing_event_type`, `duplicate_init`,
   `init_tools_invalid`, `init_tool_not_allowed`,
@@ -505,10 +511,72 @@ offline y sin transporte):
   (`OPENCODE_HTTP_MAX_ASSISTANT_PARTS`) y 64 KiB de texto final
   (`OPENCODE_HTTP_MAX_ASSISTANT_TEXT_BYTES`). Los límites de 128 MiB cubren el
   eco del prompt y adjuntos Base64 en las respuestas observadas.
-- Alcance: solo interpretación de cuerpos ya recibidos; no hay cliente HTTP,
-  socket, proceso, modelo, red, Docker, escritorio, reintentos, espera ni
-  borrado de sesión. El backend mantiene `opencode` bloqueado y no se tocó su
-  disponibilidad.
+- Alcance de `opencode_response.rs`: solo interpretación de cuerpos ya
+  recibidos; no incluye transporte, sockets, procesos ni borrado. El flujo que
+  los conecta está en `src/opencode_flow.rs` y se describe a continuación.
+
+Flujo local de sesión (`src/opencode_flow.rs`, transporte `reqwest` 0.13.5
+bloqueante con `default-features = false` y feature `blocking`):
+
+- `OpenCodeLocalEndpoint::new(url)` acepta únicamente
+  `http://127.0.0.1:<puerto>` (puerto 1..65535, sin ruta, credenciales, query,
+  fragmento ni esquema TLS). `OpenCodeLoopbackTransport` vuelve a validar cada
+  URL (`/api/...` sin escapes ni segmentos `..`) antes de enviarla.
+- `OpenCodeLocalAuth::new(password)` exige una contraseña local de prueba ASCII
+  imprimible de 16..=256 caracteres y precalcula `Authorization: Basic` con
+  usuario `opencode`. No lee entorno ni archivos; `Debug` y errores nunca
+  muestran la contraseña ni la cabecera. El flujo la envía en las cinco
+  peticiones, incluida la limpieza; el servidor de prueba rechaza con 401
+  cualquier credencial ausente/incorrecta y el flujo devuelve
+  `opencode_flow_invalid` (`unauthorized`).
+- `OpenCodeSessionFlow::new(endpoint, auth, limits)` valida límites; no conecta.
+  `run_loopback(&approved, &options, &cancel)` usa el transporte incluido y
+  `run_with_transport(&mut transport, ...)` permite inyectar otro transporte
+  local para pruebas. Construye `OpenCodeHttpContract` y ejecuta en orden:
+  `POST /api/session` (200/201) → `parse_session_response`;
+  `POST /api/session/:id/prompt` (200) → `parse_prompt_response`;
+  `POST /api/experimental/session/:id/wait` (204, cuerpo vacío);
+  `GET /api/session/:id/message` (200) → `interpret_messages_response`;
+  `DELETE /api/session/:id` (200/204, cuerpo vacío).
+- Política de red del transporte: `redirect(Policy::none())`, `no_proxy()`,
+  `http1_only()`, `pool_max_idle_per_host(0)`, sin TLS ni compresión; los
+  destinos son siempre `127.0.0.1` literales. Las redirecciones 3xx no se
+  siguen y producen `opencode_flow_invalid` (`redirect_not_allowed`); el proxy
+  del entorno se ignora (prueba con proxy local centinela sin conexiones). Las
+  respuestas se leen con corte estricto (`max_response_bytes + 1`) para no
+  exceder límites. Cualquier error de `reqwest` se traduce a código estático
+  sin URL ni detalle de red.
+- `OpenCodeFlowLimits`: `total_timeout` por defecto 120 s (100 ms..=600 s),
+  `request_timeout` por defecto 60 s (100 ms..=total) y `cleanup_timeout`
+  independiente por defecto 10 s (100 ms..=60 s). Cada petición recibe
+  `min(request_timeout, restante_total)`; el vencimiento produce
+  `opencode_flow_timeout`. Los cuerpos de sesión/prompt/mensajes usan los
+  límites del intérprete (64 KiB / 128 MiB / 128 MiB) y las respuestas de
+  control `wait`/`DELETE` están acotadas a 1024 bytes y deben ser vacías.
+- Limpieza: siempre que exista una sesión creada y con ID válido, se intenta
+  `DELETE /api/session/:id` tras éxito, error de validación, error de
+  transporte, timeout o cancelación. La limpieza usa un `CancellationToken`
+  nuevo y `cleanup_timeout` independiente para no quedar bloqueada por el plazo
+  total ni por la cancelación del usuario. Si el flujo principal tuvo éxito pero
+  la limpieza falla o vence, devuelve `opencode_flow_cleanup_failed`; si ya
+  había un error primario, se conserva ese error. Si la respuesta de creación
+  de sesión es inválida/no contiene un ID válido, no hay ID seguro que borrar
+  (límite documentado). La cancelación se comprueba antes de cada petición y
+  tras las respuestas; una petición bloqueante en curso termina por su propio
+  plazo antes de observar la cancelación.
+- `OpenCodeFlowOutcome` expone `validated()` (respuesta `ModelResponse` y citas
+  ya verificadas) y `metadata()` con duración, peticiones (5 en éxito), bytes de
+  prompt/respuestas, imágenes inline y citas. `Debug` de flujo, transporte,
+  peticiones, respuestas y resultado solo muestra contadores/longitudes/estados;
+  nunca contraseña, `Authorization`, URL con IDs, cuerpos, Base64, sesión,
+  proveedor, modelo ni citas.
+- Límites de alcance: es un flujo de prueba local contra un servidor simulado en
+  loopback ya existente o inyectado; no arranca `opencode`, no crea procesos,
+  no usa Docker/escritorio, no lee credenciales reales, no permite hosts
+  remotos/TLS/proxies/redirecciones y no está conectado al backend ni a la UI.
+  El proveedor `opencode` sigue deshabilitado en producción; esta etapa no
+  resuelve autenticación persistente, configuración administrada/Console,
+  aislamiento de proveedor real ni transporte de producción.
 
 ## Seguridad, privacidad y limitaciones
 
@@ -567,8 +635,10 @@ offline y sin transporte):
 Todas las pruebas son sintéticas: exportan paquetes con `trace-incident`,
 consumen `trace-analysis` real y compilan procesos nativos simulados en
 temporal con `rustc` (`tests/support/fake_codex.rs` y
-`tests/support/fake_claude.rs`); nunca invocan Claude, Codex, OpenCode,
-modelos, red, escritorio ni datos reales.
+`tests/support/fake_claude.rs`); el flujo OpenCode usa un servidor HTTP
+simulado propio enlazado exclusivamente en `127.0.0.1` y un proxy centinela
+local, sin salir a red externa. Nunca invocan Claude, Codex, OpenCode, modelos,
+Docker, escritorio ni datos reales.
 
 ```powershell
 cd crates/trace-runner
@@ -616,7 +686,13 @@ Cobertura:
   sesión/turno/rol, rechazo de claves duplicadas, herramientas, respuestas
   incompletas/duplicadas/ambiguas/fallidas/excesivas y validación real de
   `ModelResponse`/citas contra `ApprovedAnalysis`, con fixtures sintéticos y
-  errores sin datos libres; sin adaptador ni transporte;
+  errores sin datos libres; flujo local loopback con `reqwest`/servidor HTTP
+  simulado: autenticación Basic de prueba correcta/incorrecta, rechazo de
+  destinos no loopback, redirecciones no seguidas, proxy de entorno ignorado,
+  secuencia sesión→prompt→espera→mensajes→validación, request shapes y límites
+  de respuesta, timeout por petición y total, cancelación con limpieza,
+  errores de validación/transporte con `DELETE` garantizado, timeout/fallo de
+  limpieza y precedencia de error primario, sin proveedor real;
 - validación de citas/campos mediante `trace-analysis` y límites públicos.
 
 ## Archivos del crate
@@ -626,6 +702,7 @@ Cobertura:
 | `src/lib.rs` | Documentación y reexportaciones públicas |
 | `src/opencode.rs` | Contrato HTTP offline OpenCode 2.6.7 (sin transporte) |
 | `src/opencode_response.rs` | Interpretación estricta offline de respuestas HTTP OpenCode |
+| `src/opencode_flow.rs` | Flujo local loopback de sesión OpenCode con `reqwest` bloqueante y limpieza |
 | `src/limits.rs` | Versiones verificadas, constantes y `RunLimits` |
 | `src/error.rs` | `RunnerError` con códigos estáticos |
 | `src/executable.rs` | Selección/verificación nativa y SHA-256 de Claude/Codex |
@@ -639,6 +716,7 @@ Cobertura:
 | `tests/claude_contract.rs` | Pruebas públicas/end-to-end del adaptador Claude |
 | `tests/opencode_contract.rs` | Paridad y negativos offline del contrato HTTP OpenCode |
 | `tests/opencode_response.rs` | Pruebas positivas/negativas de respuestas HTTP OpenCode |
+| `tests/opencode_flow.rs` | Pruebas del flujo local loopback con servidor HTTP simulado |
 | `tests/runner_contract.rs` | Pruebas de contrato de aprobación, Codex bloqueado y límites |
 | `tests/support/fake_claude.rs` | Proceso nativo sintético para Claude |
 | `tests/support/fake_codex.rs` | Proceso nativo sintético para el perfil Codex bloqueado |

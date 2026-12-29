@@ -94,6 +94,19 @@ pub enum RunnerError {
         /// Motivo estático del rechazo, sin contenido de la respuesta.
         reason: &'static str,
     },
+    /// El flujo HTTP local de OpenCode recibió datos o destinos no válidos.
+    OpenCodeFlowInvalid {
+        /// Motivo estático del rechazo, sin contenido de la respuesta.
+        reason: &'static str,
+    },
+    /// Falló el transporte HTTP local del flujo OpenCode.
+    OpenCodeFlowTransportFailed,
+    /// El flujo OpenCode agotó su plazo máximo.
+    OpenCodeFlowTimedOut,
+    /// La ejecución del flujo OpenCode fue cancelada.
+    OpenCodeFlowCancelled,
+    /// No se pudo limpiar (borrar) la sesión local de OpenCode.
+    OpenCodeFlowCleanupFailed,
     /// Error seguro procedente de `trace-analysis`.
     Analysis(AnalysisError),
     /// No se pudo crear el entorno temporal mínimo.
@@ -174,6 +187,11 @@ impl RunnerError {
             Self::OpenCodeRequestTooLarge { .. } => "opencode_request_too_large",
             Self::OpenCodeContractInvalid { .. } => "opencode_contract_invalid",
             Self::OpenCodeResponseInvalid { .. } => "opencode_response_invalid",
+            Self::OpenCodeFlowInvalid { .. } => "opencode_flow_invalid",
+            Self::OpenCodeFlowTransportFailed => "opencode_flow_transport_failed",
+            Self::OpenCodeFlowTimedOut => "opencode_flow_timeout",
+            Self::OpenCodeFlowCancelled => "opencode_flow_cancelled",
+            Self::OpenCodeFlowCleanupFailed => "opencode_flow_cleanup_failed",
             Self::Analysis(error) => error.code(),
             Self::TempWorkspaceFailed => "temp_workspace_failed",
             Self::TempIo { .. } => "temp_io_error",
@@ -264,6 +282,19 @@ impl fmt::Display for RunnerError {
             }
             Self::OpenCodeResponseInvalid { reason } => {
                 write!(f, "respuesta OpenCode inválida: {reason}")
+            }
+            Self::OpenCodeFlowInvalid { reason } => {
+                write!(f, "flujo OpenCode inválido: {reason}")
+            }
+            Self::OpenCodeFlowTransportFailed => {
+                f.write_str("falló el transporte HTTP local del flujo OpenCode")
+            }
+            Self::OpenCodeFlowTimedOut => {
+                f.write_str("el flujo OpenCode superó el plazo máximo permitido")
+            }
+            Self::OpenCodeFlowCancelled => f.write_str("el flujo OpenCode fue cancelado"),
+            Self::OpenCodeFlowCleanupFailed => {
+                f.write_str("no se pudo limpiar la sesión local de OpenCode")
             }
             Self::Analysis(error) => write!(f, "validación de trace-analysis fallida: {error}"),
             Self::TempWorkspaceFailed => {

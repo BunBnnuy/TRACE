@@ -35,9 +35,9 @@
 //!    restantes aun desactivando las funciones indicadas. Devuelve siempre
 //!    [`RunnerError::RestrictedModeUnavailable`] antes de crear temporales o
 //!    lanzar procesos.
-//! 5. **OpenCode 2.6.7: contrato HTTP y respuestas estrictas offline, sin
-//!    adaptador ni proveedor habilitado.** [`OpenCodeHttpContract`] construye
-//!    únicamente los cuerpos JSON validados por el arnés (configuración sin
+//! 5. **OpenCode 2.6.7: contrato, respuestas estrictas y flujo local de prueba
+//!    en loopback, sin adaptador ni proveedor habilitado.** [`OpenCodeHttpContract`]
+//!    construye los cuerpos JSON validados por el arnés (configuración sin
 //!    herramientas, sesión y prompt con PNG inline acotado) a partir de
 //!    [`ApprovedAnalysis`]. [`parse_session_response`],
 //!    [`parse_prompt_response`] e [`interpret_messages_response`] interpretan
@@ -45,8 +45,12 @@
 //!    mensajes `[idle, assistant, user]`), exigen un único asistente correcto
 //!    sin herramientas, estados completos y JSON sin claves duplicadas, y
 //!    validan la respuesta `ModelResponse` y sus citas contra
-//!    [`ApprovedAnalysis`]. No hay transporte HTTP, proceso, ejecución real ni
-//!    disponibilidad de proveedor en producción hasta resolver el aislamiento.
+//!    [`ApprovedAnalysis`]. [`OpenCodeSessionFlow`] conecta constructor e
+//!    intérprete mediante `reqwest` bloqueante con destinos estrictamente
+//!    `http://127.0.0.1:<puerto>`, autenticación local de prueba explícita,
+//!    sin TLS, proxy ni redirecciones, plazos/límites y limpieza de sesión
+//!    incluso en error, timeout o cancelación. El backend sigue sin invocar
+//!    este flujo ni habilitar `opencode` en producción.
 //! 6. El conducto de proceso es código de producción reutilizable entre
 //!    adaptadores: sin shell, con `CREATE_NO_WINDOW` y job object de Windows
 //!    (`win32job`, API segura) que termina el árbol de procesos al cancelar,
@@ -69,8 +73,12 @@
 //!   evidencia, respuestas, IDs inventados, rutas locales, IDs de sesión o
 //!   mensaje, proveedores/modelos ni salida del proceso. Las respuestas
 //!   OpenCode inválidas usan `opencode_response_invalid` con motivos estáticos;
-//!   los excesos usan `response_too_large` y la validación delegada en
-//!   `trace-analysis` conserva sus códigos estáticos.
+//!   el flujo local usa `opencode_flow_invalid`, `opencode_flow_timeout`,
+//!   `opencode_flow_cancelled`, `opencode_flow_transport_failed` y
+//!   `opencode_flow_cleanup_failed`; los excesos usan `response_too_large` y la
+//!   validación delegada en `trace-analysis` conserva sus códigos estáticos.
+//!   La contraseña local de prueba y la cabecera `Authorization` nunca
+//!   aparecen en errores o `Debug`.
 //! - [`RunOutcome`] implementa `Debug` mostrando solo [`RunMetadata`].
 //! - No se escribe ningún registro en disco.
 //!
@@ -85,6 +93,7 @@ mod claude;
 mod error;
 mod executable;
 mod opencode;
+mod opencode_flow;
 mod opencode_response;
 mod plan;
 mod process;
@@ -107,6 +116,14 @@ pub use opencode::{
     OPENCODE_AGENT_SYSTEM_PROMPT, OPENCODE_ANALYSIS_PROMPT, OPENCODE_HTTP_MAX_ATTACHMENT_BYTES,
     OPENCODE_HTTP_MAX_PROMPT_BYTES, OPENCODE_HTTP_MAX_TOTAL_IMAGE_BYTES,
     OPENCODE_MEDIA_MAX_BASE64_BYTES, OPENCODE_MEDIA_MAX_DIMENSION, VERIFIED_OPENCODE_HTTP_VERSION,
+};
+pub use opencode_flow::{
+    OpenCodeFlowLimits, OpenCodeFlowMetadata, OpenCodeFlowOutcome, OpenCodeHttpRequest,
+    OpenCodeHttpResponse, OpenCodeHttpTransport, OpenCodeLocalAuth, OpenCodeLocalEndpoint,
+    OpenCodeLoopbackTransport, OpenCodeSessionFlow, OPENCODE_FLOW_DEFAULT_CLEANUP_TIMEOUT,
+    OPENCODE_FLOW_DEFAULT_REQUEST_TIMEOUT, OPENCODE_FLOW_DEFAULT_TOTAL_TIMEOUT,
+    OPENCODE_FLOW_MAX_CLEANUP_TIMEOUT, OPENCODE_FLOW_MAX_CONTROL_RESPONSE_BYTES,
+    OPENCODE_FLOW_MAX_TIMEOUT, OPENCODE_FLOW_MIN_TIMEOUT,
 };
 pub use opencode_response::{
     interpret_messages_response, parse_prompt_response, parse_session_response, OpenCodeSession,
