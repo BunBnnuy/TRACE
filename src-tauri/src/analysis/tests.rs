@@ -16,12 +16,14 @@ use trace_runner::{
 
 use super::logic::{
     claude_availability_with_request, open_package_view, prepare_preview,
-    provider_views_with_availability, resolve_claude_executable_with_request, run_analysis_core,
-    save_report, validate_confirmed_submission, AnalysisExecutor, AnalysisManager,
-    ClaudeProcessExecutor, PrepareAnalysisSubmission, RunAnalysisSubmission, ERROR_BUSY,
-    ERROR_CONTEXT_MISMATCH, ERROR_PREVIEW_MISSING, ERROR_PROVIDER_UNAVAILABLE,
-    ERROR_REPORT_MISSING, ERROR_SESSION_MISMATCH, REASON_CLAUDE_NOT_DETECTED, REASON_CODEX_BLOCKED,
-    REASON_NATIVE_NOT_FOUND, REASON_OPENCODE_UNSUPPORTED,
+    provider_views_with_availability, resolve_claude_executable,
+    resolve_claude_executable_with_request, run_analysis_core, save_report,
+    validate_confirmed_submission, AnalysisExecutor, AnalysisManager, AnalysisPreviewView,
+    AnalysisRunView, ClaudeProcessExecutor, PrepareAnalysisSubmission, PublishedReportView,
+    RunAnalysisSubmission, ERROR_BUSY, ERROR_CONTEXT_MISMATCH, ERROR_PREVIEW_MISSING,
+    ERROR_PROVIDER_UNAVAILABLE, ERROR_REPORT_MISSING, ERROR_SESSION_MISMATCH,
+    REASON_CLAUDE_NOT_DETECTED, REASON_CODEX_BLOCKED, REASON_NATIVE_NOT_FOUND,
+    REASON_OPENCODE_UNSUPPORTED,
 };
 use crate::cli_discovery::CliDiscoveryManager;
 use crate::incident::logic::{ExportedPackageRef, ExportedPackageSelection, IncidentManager};
@@ -1106,4 +1108,354 @@ fn simulated_claude_process_failure_is_safe_and_leaves_no_report() {
         .join(format!("trace-report-{SESSION_ID}"))
         .exists());
     assert_eq!(tree_snapshot(&package_dir), before);
+}
+
+// Prueba de integración opcional sin GUI para Claude Code real. Solo se
+// compila en cfg(test), usa el paquete sintético de las pruebas del backend y
+// no forma parte del binario de producción. La activación y la confirmación
+// del SHA-256 exacto del contexto son dos condiciones separadas; sin ambas no
+// se resuelve el ejecutable ni se lanza ningún proceso.
+
+const REAL_CLAUDE_SMOKE_ACTIVATION_ENV: &str = "TRACE_CLAUDE_REAL_SMOKE";
+const REAL_CLAUDE_SMOKE_ACTIVATION_VALUE: &str = "1";
+const REAL_CLAUDE_SMOKE_CONFIRMATION_ENV: &str = "TRACE_CLAUDE_REAL_SMOKE_CONFIRM_SHA256";
+
+fn real_claude_smoke_gate(
+    activation: Option<&str>,
+    confirmation: Option<&str>,
+    preview_context_sha256: &str,
+) -> Result<(), &'static str> {
+    match activation {
+        None | Some("") => return Err("real_smoke_activation_required"),
+        Some(value) if value != REAL_CLAUDE_SMOKE_ACTIVATION_VALUE => {
+            return Err("real_smoke_activation_invalid");
+        }
+        Some(_) => {}
+    }
+    match confirmation {
+        None | Some("") => return Err("real_smoke_confirmation_required"),
+        Some(value) if value != preview_context_sha256 => {
+            return Err("real_smoke_confirmation_mismatch");
+        }
+        Some(_) => {}
+    }
+    Ok(())
+}
+
+fn prepare_synthetic_claude_smoke() -> (
+    common::TempDir,
+    AnalysisManager,
+    ExportedPackageRef,
+    AnalysisPreviewView,
+) {
+    let (temp, package_dir) = make_package();
+    let package = package_ref("pkg-claude-real-smoke", &package_dir);
+    let manager = AnalysisManager::default();
+    let preview = prepare_preview(
+        &manager,
+        &package,
+        &prepare_submission(&["shot-inicial"], &["entry-10-aaaaaaaaaaaaaaaa"]),
+    )
+    .expect("vista previa sintética preparada");
+    (temp, manager, package, preview)
+}
+
+fn execute_confirmed_claude_smoke<F>(
+    manager: &AnalysisManager,
+    package: &ExportedPackageRef,
+    preview: &AnalysisPreviewView,
+    activation: Option<&str>,
+    confirmation: Option<&str>,
+    resolve_executable: F,
+) -> Result<(AnalysisRunView, PublishedReportView), String>
+where
+    F: FnOnce() -> Result<ClaudeExecutable, String>,
+{
+    let preview_sha256 = common::sha256_hex(preview.context_json.as_bytes());
+    real_claude_smoke_gate(activation, confirmation, &preview_sha256).map_err(str::to_owned)?;
+    let submission = run_submission(&preview.context_json);
+    validate_confirmed_submission(manager, package, &submission)?;
+    let executable = resolve_executable()?;
+    let executor = ClaudeProcessExecutor::new(executable);
+    let run = run_analysis_core(manager, package, &submission, &executor)?;
+    let published = save_report(manager, package)?;
+    Ok((run, published))
+}
+
+#[test]
+#[ignore = "muestra la vista previa sintética exacta; no resuelve ni ejecuta Claude"]
+fn claude_real_smoke_preview_only() {
+    let (_temp, _manager, _package, preview) = prepare_synthetic_claude_smoke();
+    let preview_sha256 = common::sha256_hex(preview.context_json.as_bytes());
+    println!("TRACE_CLAUDE_REAL_SMOKE_PREVIEW_SHA256={preview_sha256}");
+    let image = &preview.selected_images[0];
+    println!(
+        "TRACE_CLAUDE_REAL_SMOKE_PREVIEW_IMAGE=evidence_id:{} screenshot_id:{} media_type:{} width:{} height:{} sha256:{} package_path:{}",
+        image.evidence_id,
+        image.screenshot_id,
+        image.media_type,
+        image.width,
+        image.height,
+        image.sha256,
+        image.package_path
+    );
+    println!("TRACE_CLAUDE_REAL_SMOKE_PREVIEW_JSON_BEGIN");
+    println!("{}", preview.context_json);
+    println!("TRACE_CLAUDE_REAL_SMOKE_PREVIEW_JSON_END");
+    assert_eq!(preview.selected_images.len(), 1);
+    assert!(preview.context_json.contains("image:shot-inicial"));
+    assert!(!preview.context_json.contains("image:shot-despues"));
+    assert!(!preview
+        .context_json
+        .contains("log:entry-12-cccccccccccccccc"));
+    assert!(!preview
+        .context_json
+        .contains("ENTRADA_NO_SELECCIONADA_SENTINEL"));
+}
+
+#[test]
+fn claude_real_smoke_gate_rejects_missing_or_wrong_confirmation_before_resolver() {
+    let (_temp, manager, package, preview) = prepare_synthetic_claude_smoke();
+    let preview_sha256 = common::sha256_hex(preview.context_json.as_bytes());
+    let before = tree_snapshot(&package.path);
+    let (_exe_dir, executable) = simulated_claude("success-image");
+    let exe_path = executable.path().to_path_buf();
+    let resolver_calls = AtomicUsize::new(0);
+
+    let cases = [
+        (
+            None,
+            Some(preview_sha256.clone()),
+            "real_smoke_activation_required",
+        ),
+        (
+            Some(""),
+            Some(preview_sha256.clone()),
+            "real_smoke_activation_required",
+        ),
+        (
+            Some("0"),
+            Some(preview_sha256.clone()),
+            "real_smoke_activation_invalid",
+        ),
+        (
+            Some(REAL_CLAUDE_SMOKE_ACTIVATION_VALUE),
+            None,
+            "real_smoke_confirmation_required",
+        ),
+        (
+            Some(REAL_CLAUDE_SMOKE_ACTIVATION_VALUE),
+            Some(String::new()),
+            "real_smoke_confirmation_required",
+        ),
+        (
+            Some(REAL_CLAUDE_SMOKE_ACTIVATION_VALUE),
+            Some("0".repeat(64)),
+            "real_smoke_confirmation_mismatch",
+        ),
+    ];
+    for (activation, confirmation, expected) in cases {
+        let error = execute_confirmed_claude_smoke(
+            &manager,
+            &package,
+            &preview,
+            activation,
+            confirmation.as_deref(),
+            || {
+                resolver_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(executable.clone())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, expected);
+    }
+
+    let mut altered_preview = preview.clone();
+    altered_preview.context_json.push(' ');
+    let error = execute_confirmed_claude_smoke(
+        &manager,
+        &package,
+        &altered_preview,
+        Some(REAL_CLAUDE_SMOKE_ACTIVATION_VALUE),
+        Some(&preview_sha256),
+        || {
+            resolver_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(executable.clone())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error, "real_smoke_confirmation_mismatch");
+
+    let altered_sha256 = common::sha256_hex(altered_preview.context_json.as_bytes());
+    let error = execute_confirmed_claude_smoke(
+        &manager,
+        &package,
+        &altered_preview,
+        Some(REAL_CLAUDE_SMOKE_ACTIVATION_VALUE),
+        Some(&altered_sha256),
+        || {
+            resolver_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(executable.clone())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error, ERROR_CONTEXT_MISMATCH);
+
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 0);
+    assert!(
+        !sibling(&exe_path, "cwdtxt").exists(),
+        "el proceso simulado no debe lanzarse antes de las confirmaciones"
+    );
+    assert_eq!(
+        save_report(&manager, &package).unwrap_err(),
+        ERROR_REPORT_MISSING
+    );
+    assert!(!package
+        .path
+        .parent()
+        .expect("padre")
+        .join(format!("trace-report-{SESSION_ID}"))
+        .exists());
+    assert_eq!(tree_snapshot(&package.path), before);
+}
+
+#[test]
+fn claude_real_smoke_offline_with_fake_process_prepares_confirms_and_publishes() {
+    let (temp, manager, package, preview) = prepare_synthetic_claude_smoke();
+    let preview_sha256 = common::sha256_hex(preview.context_json.as_bytes());
+    let before = tree_snapshot(&package.path);
+    let (_exe_dir, executable) = simulated_claude("success-image");
+    let exe_path = executable.path().to_path_buf();
+    let resolver_calls = AtomicUsize::new(0);
+
+    let (result, published) = execute_confirmed_claude_smoke(
+        &manager,
+        &package,
+        &preview,
+        Some(REAL_CLAUDE_SMOKE_ACTIVATION_VALUE),
+        Some(&preview_sha256),
+        || {
+            resolver_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(executable.clone())
+        },
+    )
+    .expect("smoke offline con proceso simulado");
+
+    assert_eq!(resolver_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(result.response.summary, "Respuesta sintética validada");
+    assert_eq!(
+        result.response.findings[0].evidence_ids,
+        ["image:shot-inicial"]
+    );
+    assert!(result.report.available);
+    assert_eq!(result.report.session_id, SESSION_ID);
+    assert_eq!(result.report.context_sha256, preview_sha256);
+    assert_eq!(result.report.markdown_file_name, "AI_ANALYSIS.md");
+    assert_eq!(result.report.json_file_name, "ai-analysis.json");
+    assert_eq!(
+        published.directory_name,
+        format!("trace-report-{SESSION_ID}")
+    );
+    assert_eq!(published.markdown_bytes, result.report.markdown_bytes);
+    assert_eq!(published.json_bytes, result.report.json_bytes);
+
+    let report_dir = package
+        .path
+        .parent()
+        .expect("padre")
+        .join(&published.directory_name);
+    let markdown = fs::read_to_string(report_dir.join("AI_ANALYSIS.md")).expect("markdown");
+    let report_json = fs::read_to_string(report_dir.join("ai-analysis.json")).expect("json");
+    assert_eq!(markdown.len(), published.markdown_bytes);
+    assert_eq!(report_json.len(), published.json_bytes);
+    assert!(markdown.contains("Respuesta sintética validada"));
+    assert!(markdown.contains("image:shot-inicial"));
+    assert!(report_json.contains("\"provider_id\": \"claude_code\""));
+    let temp_text = temp.path().to_string_lossy().into_owned();
+    for artifact in [&markdown, &report_json] {
+        for forbidden in [
+            "screenshots/02-despues.png",
+            "ENTRADA_NO_SELECCIONADA_SENTINEL",
+            temp_text.as_str(),
+        ] {
+            assert!(!artifact.contains(forbidden), "{forbidden}");
+        }
+    }
+
+    assert_eq!(preview.selected_images.len(), 1);
+    assert_eq!(preview.selected_images[0].screenshot_id, "shot-inicial");
+    assert!(preview.context_json.contains("image:shot-inicial"));
+    assert!(!preview.context_json.contains("image:shot-despues"));
+    assert!(!preview
+        .context_json
+        .contains("log:entry-12-cccccccccccccccc"));
+    assert!(!preview
+        .context_json
+        .contains("ENTRADA_NO_SELECCIONADA_SENTINEL"));
+    assert!(
+        sibling(&exe_path, "cwdtxt").exists(),
+        "el proceso simulado debe haberse ejecutado tras las confirmaciones"
+    );
+    let workspace_root =
+        workspace_root_from_log(&exe_path).expect("el proceso simulado registró su cwd");
+    assert!(
+        !workspace_root.exists(),
+        "el entorno temporal del proceso debe eliminarse"
+    );
+    assert_eq!(tree_snapshot(&package.path), before);
+}
+
+#[test]
+#[ignore = "invoca Claude Code real; requiere TRACE_CLAUDE_REAL_SMOKE=1 y TRACE_CLAUDE_REAL_SMOKE_CONFIRM_SHA256 exacto"]
+fn claude_real_smoke_analysis_requires_explicit_activation_and_confirmation() {
+    let (_temp, manager, package, preview) = prepare_synthetic_claude_smoke();
+    let preview_sha256 = common::sha256_hex(preview.context_json.as_bytes());
+    let activation = std::env::var(REAL_CLAUDE_SMOKE_ACTIVATION_ENV).ok();
+    let confirmation = std::env::var(REAL_CLAUDE_SMOKE_CONFIRMATION_ENV).ok();
+    let cli = CliDiscoveryManager::default();
+
+    let (result, published) = execute_confirmed_claude_smoke(
+        &manager,
+        &package,
+        &preview,
+        activation.as_deref(),
+        confirmation.as_deref(),
+        || resolve_claude_executable(&manager, &cli).map_err(str::to_owned),
+    )
+    .unwrap_or_else(|code| panic!("smoke real rechazado: {code}"));
+
+    assert!(result.report.available);
+    assert_eq!(result.report.session_id, SESSION_ID);
+    assert_eq!(result.report.context_sha256, preview_sha256);
+    assert!(!result.response.findings.is_empty());
+    let report_dir = package
+        .path
+        .parent()
+        .expect("padre")
+        .join(&published.directory_name);
+    assert_eq!(
+        fs::read(report_dir.join("AI_ANALYSIS.md"))
+            .expect("markdown publicado")
+            .len(),
+        published.markdown_bytes
+    );
+    let report_json =
+        fs::read_to_string(report_dir.join("ai-analysis.json")).expect("json publicado");
+    assert_eq!(report_json.len(), published.json_bytes);
+    assert!(report_json.contains("\"provider_id\": \"claude_code\""));
+    let citations: usize = result
+        .response
+        .findings
+        .iter()
+        .map(|finding| finding.evidence_ids.len())
+        .sum();
+    println!(
+        "TRACE_CLAUDE_REAL_SMOKE_OK session={} findings={} citations={} context_sha256={} markdown_bytes={} json_bytes={}",
+        result.report.session_id,
+        result.response.findings.len(),
+        citations,
+        result.report.context_sha256,
+        published.markdown_bytes,
+        published.json_bytes
+    );
 }
