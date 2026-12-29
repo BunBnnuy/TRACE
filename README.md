@@ -8,7 +8,7 @@ TRACE is a Windows desktop app in development for QA teams. Its goal is to turn 
 
 **Early prototype** · Windows · Rust · Tauri 2 · React · TypeScript
 
-The desktop prototype can list, filter, refresh, and select open windows. It supports an explicit manual session (start, pause, resume, stop, and export) that records only left/right clicks on the selected window or its children with relative coordinates, monotonic time, and linked pre/post captures, plus an explicit one-off capture of the selected window. Both write a local bundle with PNG evidence, `session.json`, and `session.md` into a user-chosen folder. Continuous recording and retroactive capture are not available yet.
+The desktop prototype can list, filter, refresh, and select open windows. It supports an explicit manual session (start, pause, resume, stop, and export) that records only left/right clicks on the selected window or its children with relative coordinates, monotonic time, and linked pre/post captures, plus an explicit one-off capture of the selected window. It also supports opt-in retroactive capture kept in memory, with explicit bug markers and voluntary save/discard. Unmarked history is discarded by default if the target window or process is lost while capturing; an explicit per-session opt-in can freeze a bounded RAM snapshot labeled `Cierre detectado` for explicit save or discard, without automatic file writes. Manual, one-off, and retroactive exports write a local bundle with PNG evidence, `session.json`, and `session.md` into a user-chosen folder. Continuous recording is not available yet.
 
 <br clear="right">
 

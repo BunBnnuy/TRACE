@@ -44,8 +44,9 @@ use crate::interactions::{
 pub use logic::ReplayExportResult;
 use logic::{
     build_replay_config, parse_hotkey, replay_error_message, validate_mark_options,
-    write_replay_bundle, HotkeySpec, ReplayConfigInput, DEFAULT_HOTKEY, DEFAULT_MARK_LABEL,
-    DEFAULT_POST_CONTEXT_MS, DEFAULT_RETENTION_SECONDS,
+    write_replay_bundle, HotkeySpec, ReplayConfigInput, CLOSE_RECOVERY_EMPTY_NOTICE,
+    CLOSE_RECOVERY_FAILED_NOTICE, CLOSE_RECOVERY_LABEL, CLOSE_RECOVERY_NOTICE, DEFAULT_HOTKEY,
+    DEFAULT_MARK_LABEL, DEFAULT_POST_CONTEXT_MS, DEFAULT_RETENTION_SECONDS,
 };
 
 const STATE_STOPPING: u8 = 3;
@@ -85,6 +86,13 @@ pub struct StartReplayRequest {
     pub process_id: u32,
     #[serde(default)]
     pub uia_enabled: bool,
+    /// Recuperación opt-in solo para esta sesión: si el objetivo se cierra o
+    /// pierde mientras se captura sin marca previa, congela en RAM una
+    /// instantánea etiquetada «Cierre detectado» para guardar/descartar.
+    /// Desactivada por defecto y no aplicable a pausa, parada manual ni cierre
+    /// de TRACE.
+    #[serde(default)]
+    pub recover_unmarked_on_close: bool,
     #[serde(default)]
     pub retention_seconds: Option<u64>,
     #[serde(default)]
@@ -208,6 +216,7 @@ pub struct ReplayPendingView {
     pub context_open: bool,
     pub captured_post_context_ms: Option<u64>,
     pub unsaved_snapshot: bool,
+    pub recovered_on_close: bool,
 }
 
 /// Estado del atajo global configurado.
@@ -258,6 +267,7 @@ pub struct ReplayStateView {
     pub target_process_id: Option<u32>,
     pub elapsed_ms: u64,
     pub uia_enabled: bool,
+    pub recover_unmarked_on_close: bool,
     pub uia_captured: u32,
     pub uia_degraded: u32,
     pub clicks: u32,
@@ -281,6 +291,7 @@ impl ReplayStateView {
             target_process_id: None,
             elapsed_ms: 0,
             uia_enabled: false,
+            recover_unmarked_on_close: false,
             uia_captured: 0,
             uia_degraded: 0,
             clicks: 0,
@@ -308,6 +319,12 @@ struct MarkOptions {
     post_context_ms: u64,
 }
 
+#[derive(Debug, Clone)]
+struct UnsavedSnapshot {
+    snapshot: ReplaySnapshot,
+    recovered_on_close: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReplayControl {
     Stop,
@@ -325,6 +342,7 @@ struct ReplayShared {
     target_title: String,
     target_handle: String,
     uia_enabled: bool,
+    recover_unmarked_on_close: bool,
     buffer: Mutex<ReplayBuffer>,
     mark_options: Mutex<MarkOptions>,
     pending_label: Mutex<Option<String>>,
@@ -332,7 +350,7 @@ struct ReplayShared {
     stop_reason: Mutex<Option<String>>,
     hotkey_status: Mutex<HotkeyStatus>,
     active_hotkey_stop: Mutex<Option<Arc<AtomicBool>>>,
-    unsaved_snapshot: Mutex<Option<ReplaySnapshot>>,
+    unsaved_snapshot: Mutex<Option<UnsavedSnapshot>>,
     exported: Mutex<Option<ReplayExportResult>>,
     exporting: AtomicBool,
     clicks: AtomicU32,
@@ -439,20 +457,22 @@ fn view_for(current: &mut CurrentReplay) -> ReplayStateView {
             context_open: info.context_open,
             captured_post_context_ms: info.captured_post_context_ms,
             unsaved_snapshot: false,
+            recovered_on_close: false,
         })
     } else {
         lock(&shared.unsaved_snapshot)
             .as_ref()
-            .map(|snapshot| ReplayPendingView {
-                snapshot_id: snapshot.snapshot_id.as_str().to_owned(),
-                session_id: snapshot.session_id.as_str().to_owned(),
-                label: snapshot.marker.label.clone(),
-                marked_at_ms: snapshot.marker.marked_at_ms,
-                post_context_ms: snapshot.marker.post_context_requested_ms,
+            .map(|unsaved| ReplayPendingView {
+                snapshot_id: unsaved.snapshot.snapshot_id.as_str().to_owned(),
+                session_id: unsaved.snapshot.session_id.as_str().to_owned(),
+                label: unsaved.snapshot.marker.label.clone(),
+                marked_at_ms: unsaved.snapshot.marker.marked_at_ms,
+                post_context_ms: unsaved.snapshot.marker.post_context_requested_ms,
                 deadline_at_ms: None,
                 context_open: false,
-                captured_post_context_ms: Some(snapshot.marker.post_context_captured_ms),
+                captured_post_context_ms: Some(unsaved.snapshot.marker.post_context_captured_ms),
                 unsaved_snapshot: true,
+                recovered_on_close: unsaved.recovered_on_close,
             })
     };
     let view = ReplayStateView {
@@ -462,6 +482,7 @@ fn view_for(current: &mut CurrentReplay) -> ReplayStateView {
         target_process_id: Some(shared.target_pid.load(Ordering::Acquire)),
         elapsed_ms: shared.elapsed_ms(),
         uia_enabled: shared.uia_enabled,
+        recover_unmarked_on_close: shared.recover_unmarked_on_close,
         uia_captured: shared.uia_captured.load(Ordering::Acquire),
         uia_degraded: shared.uia_degraded.load(Ordering::Acquire),
         clicks: shared.clicks.load(Ordering::Acquire),
@@ -849,6 +870,7 @@ pub(crate) fn start_session(request: StartReplayRequest) -> Result<ReplayStateVi
         target_title,
         target_handle: request.handle.clone(),
         uia_enabled: request.uia_enabled,
+        recover_unmarked_on_close: request.recover_unmarked_on_close,
         buffer: Mutex::new(buffer),
         mark_options: Mutex::new(MarkOptions {
             label,
@@ -1030,6 +1052,20 @@ pub(crate) fn discard_session() -> Result<ReplayStateView, String> {
     Ok(ReplayStateView::idle())
 }
 
+fn discard_pending_from(shared: &ReplayShared) {
+    let pending = lock(&shared.unsaved_snapshot).take();
+    let recovered = pending
+        .as_ref()
+        .is_some_and(|unsaved| unsaved.recovered_on_close);
+    if pending.is_none() {
+        let _ = lock_buffer(shared).discard_pending();
+    }
+    *lock(&shared.pending_label) = None;
+    if recovered {
+        set_notice(shared, None);
+    }
+}
+
 /// Descarta solo la instantánea pendiente; el anillo activo sigue grabando.
 pub(crate) fn discard_pending_snapshot() -> Result<ReplayStateView, String> {
     let mut guard = manager();
@@ -1037,11 +1073,7 @@ pub(crate) fn discard_pending_snapshot() -> Result<ReplayStateView, String> {
         return Err("No hay ninguna captura retroactiva con instantánea pendiente.".to_owned());
     };
     reap_if_stopped(current);
-    let pending = lock(&current.shared.unsaved_snapshot).take();
-    if pending.is_none() {
-        let _ = lock_buffer(&current.shared).discard_pending();
-    }
-    *lock(&current.shared.pending_label) = None;
+    discard_pending_from(&current.shared);
     Ok(view_for(current))
 }
 
@@ -1124,16 +1156,19 @@ pub(crate) fn save_snapshot(request: SaveReplaySnapshotRequest) -> Result<Replay
     let shared = current.shared.clone();
     shared.exporting.store(true, Ordering::Release);
     let save_result = (|| -> Result<(), String> {
-        let snapshot = if let Some(snapshot) = lock(&shared.unsaved_snapshot).take() {
-            snapshot
+        let saved = if let Some(unsaved) = lock(&shared.unsaved_snapshot).take() {
+            unsaved
         } else {
             let mut buffer = lock_buffer(&shared);
             match buffer.export_snapshot() {
-                Ok(snapshot) => snapshot,
+                Ok(snapshot) => UnsavedSnapshot {
+                    snapshot,
+                    recovered_on_close: false,
+                },
                 Err(error) => return Err(replay_error_message(&error)),
             }
         };
-        match write_replay_bundle(&destination, &snapshot) {
+        match write_replay_bundle(&destination, &saved.snapshot) {
             Ok(result) => {
                 interactions::remember_exported_bundle(PathBuf::from(&result.bundle_directory));
                 *lock(&shared.exported) = Some(result);
@@ -1142,7 +1177,7 @@ pub(crate) fn save_snapshot(request: SaveReplaySnapshotRequest) -> Result<Replay
                 Ok(())
             }
             Err(message) => {
-                *lock(&shared.unsaved_snapshot) = Some(snapshot);
+                *lock(&shared.unsaved_snapshot) = Some(saved);
                 Err(message)
             }
         }
@@ -1460,6 +1495,7 @@ fn run_replay_worker_with<O, L, F, C, I, S>(
     let mut pending_after: Option<PendingAfterClick> = None;
     let mut next_capture_ms: u64 = 0;
     let mut stop_reason = "user";
+    let mut lost_while_active = false;
 
     loop {
         match control_rx.try_recv() {
@@ -1531,11 +1567,23 @@ fn run_replay_worker_with<O, L, F, C, I, S>(
             match (platform.target_liveness)(hwnd, process_id, &mut process) {
                 TargetLiveness::Alive => {}
                 TargetLiveness::WindowClosed => {
-                    stop_reason = "target_closed";
+                    let current = shared.state.load(Ordering::Acquire);
+                    if current == STATE_ACTIVE {
+                        lost_while_active = true;
+                    }
+                    if current != STATE_STOPPING {
+                        stop_reason = "target_closed";
+                    }
                     break;
                 }
                 TargetLiveness::AppClosed => {
-                    stop_reason = "app_closed";
+                    let current = shared.state.load(Ordering::Acquire);
+                    if current == STATE_ACTIVE {
+                        lost_while_active = true;
+                    }
+                    if current != STATE_STOPPING {
+                        stop_reason = "app_closed";
+                    }
                     break;
                 }
             }
@@ -1600,12 +1648,60 @@ fn run_replay_worker_with<O, L, F, C, I, S>(
         "target_closed" | "app_closed" => AfterCaptureStatus::TargetClosed,
         _ => AfterCaptureStatus::Stopped,
     };
+    // Recuperación opt-in solo para una pérdida confirmada mientras la sesión
+    // seguía activa, sin marca ni instantánea previas y con evidencia viva. Se
+    // reutiliza mark + export_snapshot para congelar una instantánea validada en
+    // RAM; nunca se escribe un archivo aquí. Cualquier error descarta el
+    // pendiente parcial antes de vaciar el anillo.
+    let recover_requested = lost_while_active
+        && shared.recover_unmarked_on_close
+        && shared.state.load(Ordering::Acquire) == STATE_ACTIVE
+        && lock(&shared.unsaved_snapshot).is_none();
+    let mut recovered_snapshot = None;
+    let mut recovery_empty = false;
+    let mut recovery_failed = false;
     {
         let mut buffer = lock_buffer(&shared);
         if let Some(pending) = pending_after.take() {
             let _ = buffer.resolve_after_capture_unlinked(pending.token, after_status);
         }
+        if recover_requested && buffer.is_recording() && buffer.pending_marker().is_none() {
+            if buffer.stats().live_events == 0 {
+                recovery_empty = true;
+            } else {
+                match buffer.mark(MarkRequest::new(CLOSE_RECOVERY_LABEL)) {
+                    Ok(_) => match buffer.export_snapshot() {
+                        Ok(snapshot) => recovered_snapshot = Some(snapshot),
+                        Err(_) => {
+                            let _ = buffer.discard_pending();
+                            recovery_failed = true;
+                        }
+                    },
+                    Err(_) => {
+                        let _ = buffer.discard_pending();
+                        recovery_failed = true;
+                    }
+                }
+            }
+        }
         let _ = buffer.pause();
+    }
+    if recover_requested {
+        if let Some(snapshot) = recovered_snapshot {
+            let mut unsaved = lock(&shared.unsaved_snapshot);
+            if unsaved.is_none() {
+                *unsaved = Some(UnsavedSnapshot {
+                    snapshot,
+                    recovered_on_close: true,
+                });
+                drop(unsaved);
+                set_notice(&shared, Some(CLOSE_RECOVERY_NOTICE.to_owned()));
+            }
+        } else if recovery_empty {
+            set_notice(&shared, Some(CLOSE_RECOVERY_EMPTY_NOTICE.to_owned()));
+        } else if recovery_failed {
+            set_notice(&shared, Some(CLOSE_RECOVERY_FAILED_NOTICE.to_owned()));
+        }
     }
     *lock(&shared.stop_reason) = Some(stop_reason.to_owned());
     shared

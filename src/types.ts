@@ -131,6 +131,7 @@ export interface ReplayPendingView {
   contextOpen: boolean;
   capturedPostContextMs: number | null;
   unsavedSnapshot: boolean;
+  recoveredOnClose: boolean;
 }
 
 export interface ReplayExportResult {
@@ -157,6 +158,7 @@ export interface ReplayState {
   targetProcessId: number | null;
   elapsedMs: number;
   uiaEnabled: boolean;
+  recoverUnmarkedOnClose: boolean;
   uiaCaptured: number;
   uiaDegraded: number;
   clicks: number;
@@ -175,6 +177,7 @@ export interface StartReplayRequest {
   handle: string;
   processId: number;
   uiaEnabled?: boolean;
+  recoverUnmarkedOnClose?: boolean;
   retentionSeconds?: number;
   maxTotalMb?: number;
   maxScreenshots?: number;
@@ -206,4 +209,5 @@ export interface ReplayFormState {
   label: string;
   postContextMs: string;
   uiaEnabled: boolean;
+  recoverUnmarkedOnClose: boolean;
 }

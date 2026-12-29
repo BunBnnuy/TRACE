@@ -48,6 +48,7 @@ export function defaultReplayForm(): ReplayFormState {
     label: "Bug marcado",
     postContextMs: "3000",
     uiaEnabled: false,
+    recoverUnmarkedOnClose: false,
   };
 }
 
@@ -59,6 +60,7 @@ export function idleReplayState(): ReplayState {
     targetProcessId: null,
     elapsedMs: 0,
     uiaEnabled: false,
+    recoverUnmarkedOnClose: false,
     uiaCaptured: 0,
     uiaDegraded: 0,
     clicks: 0,
@@ -117,7 +119,18 @@ function ensureState(payload: unknown): ReplayState {
   ) {
     throw new NativeReplayError("El motor nativo devolvió un estado retroactivo inesperado.");
   }
-  return payload as ReplayState;
+  const state = payload as ReplayState;
+  return {
+    ...state,
+    recoverUnmarkedOnClose: state.recoverUnmarkedOnClose === true,
+    pending:
+      state.pending === null || state.pending === undefined
+        ? null
+        : {
+            ...state.pending,
+            recoveredOnClose: state.pending.recoveredOnClose === true,
+          },
+  };
 }
 
 async function callReplay(

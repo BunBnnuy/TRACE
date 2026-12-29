@@ -205,3 +205,44 @@ exportadores reales de `trace-evidence` tras validar.
 `after_already_resolved`, `after_not_later`, `after_dimensions_mismatch`,
 `invalid_after_status`, `invalid_uia`, `capacity_exceeded`,
 `evidence_contract`, `invalid_snapshot`, `serialization`.
+
+## 10. Recuperación opt-in al cierre del objetivo (anfitrión)
+
+El núcleo `trace-replay-buffer` no recupera historial por sí solo ni escribe
+archivos: expone `mark` + `export_snapshot` y corresponde al anfitrión decidir
+si conserva una instantánea en memoria. El anfitrión TRACE añade una opción
+explícita por sesión, **desactivada por defecto** (descarte por defecto):
+
+- La opción debe activarse antes de iniciar la captura, aplica solo a esa
+  sesión, queda bloqueada durante la captura y vuelve a `false` al volver a
+  inactivo. En solicitudes antiguas sin el campo, el valor por defecto es
+  `false` (se conserva el descarte).
+- Solo se intenta recuperar ante una pérdida confirmada de la ventana o del
+  proceso objetivo (`WindowClosed`/`AppClosed`) mientras la sesión sigue
+  `Active`. No se recupera al pausar, al cerrar durante una pausa, en una parada
+  manual ni al cerrar TRACE. No hay reenganche a una instancia nueva.
+- La recuperación exige que no exista una marca/instantánea pendiente previa ni
+  una instantánea no guardada previa, y que el anillo vivo contenga evidencia
+  retenida. Si no hay evidencia, no se crea instantánea y se informa; si falla
+  `mark` o `export_snapshot`, se descarta cualquier pendiente parcial y se
+  informa. Nunca se sobrescribe un pendiente existente.
+- La instantánea recuperada se obtiene con el flujo existente
+  `mark(MarkRequest::new("Cierre detectado"))` (contexto posterior `0`) +
+  `export_snapshot()`, por lo que aplica las mismas validaciones, límites,
+  redacción/privacidad y contratos v0.2/v0.3 que una instantánea marcada
+  normal. La etiqueta es exactamente `Cierre detectado`; no se afirma un
+  «crash» ni se añaden clics o capturas inexistentes. Al pedir contexto `0`,
+  `marked_at_ms == ended_at_ms` y el contexto posterior capturado es `0`.
+- El worker congela esa instantánea en RAM antes de `pause()`, que vacía el
+  anillo vivo. No se realizan capturas nuevas tras detectar la pérdida y no se
+  escribe ningún paquete automáticamente. El atajo se libera como en cualquier
+  parada.
+- La instantánea recuperada queda como pendiente explícito en la UI con estado
+  `recoveredOnClose = true`; el usuario debe elegir «Guardar paquete» (selector
+  de carpeta y escritura voluntaria) o «Descartar captura». Guardar o descartar
+  elimina el aviso de recuperación; un fallo de guardado conserva tanto la
+  instantánea como su marca de recuperación para reintentar. El estado expone
+  además `recoverUnmarkedOnClose` para reflejar la opción de la sesión.
+- La UI en español explica antes de activar que, por defecto, el historial no
+  marcado se descarta y se pierde, y describe el alcance y las exclusiones de la
+  opción. Los estados antiguos sin los nuevos campos se normalizan a `false`.

@@ -20,6 +20,12 @@ pub(crate) const DEFAULT_MAX_TOTAL_MB: u64 = 64;
 pub(crate) const DEFAULT_POST_CONTEXT_MS: u64 = 3_000;
 pub(crate) const DEFAULT_HOTKEY: &str = "Ctrl+Alt+B";
 pub(crate) const DEFAULT_MARK_LABEL: &str = "Bug marcado";
+pub(crate) const CLOSE_RECOVERY_LABEL: &str = "Cierre detectado";
+pub(crate) const CLOSE_RECOVERY_NOTICE: &str = "Cierre detectado: se conservó en memoria una instantánea acotada del historial sin marcar. Puedes guardarla o descartarla explícitamente; no se escribió nada automáticamente.";
+pub(crate) const CLOSE_RECOVERY_EMPTY_NOTICE: &str =
+    "Cierre detectado sin evidencia retenida; no se creó ninguna instantánea.";
+pub(crate) const CLOSE_RECOVERY_FAILED_NOTICE: &str =
+    "Cierre detectado: no se pudo conservar una instantánea válida del historial sin marcar; se descartó.";
 pub(crate) const HOTKEY_MOD_ALT: u32 = 0x0001;
 pub(crate) const HOTKEY_MOD_CONTROL: u32 = 0x0002;
 pub(crate) const HOTKEY_MOD_SHIFT: u32 = 0x0004;

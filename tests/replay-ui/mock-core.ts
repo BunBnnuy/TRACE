@@ -30,6 +30,7 @@ const idleReplayState = () => ({
   targetProcessId: null,
   elapsedMs: 0,
   uiaEnabled: false,
+  recoverUnmarkedOnClose: false,
   uiaCaptured: 0,
   uiaDegraded: 0,
   clicks: 0,

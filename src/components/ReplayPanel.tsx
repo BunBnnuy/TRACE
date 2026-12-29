@@ -305,6 +305,40 @@ export function ReplayPanel({
           </p>
         </div>
 
+        <div className="capture-field">
+          <label
+            style={{
+              display: "flex",
+              alignItems: "flex-start",
+              gap: "8px",
+              cursor: locked || isBusy ? "default" : "pointer",
+            }}
+          >
+            <input
+              type="checkbox"
+              checked={locked ? state.recoverUnmarkedOnClose : form.recoverUnmarkedOnClose}
+              disabled={locked || isBusy}
+              onChange={(event) =>
+                onFormChange({ recoverUnmarkedOnClose: event.target.checked })
+              }
+              aria-describedby="replay-close-recovery-help"
+              style={{ marginTop: "2px" }}
+            />
+            <span className="capture-field__label">
+              Recuperar historial sin marcar si se cierra el objetivo (opcional, opt-in)
+            </span>
+          </label>
+          <p className="capture-field__help" id="replay-close-recovery-help">
+            Desactivado por defecto: si el objetivo se cierra o se pierde antes de marcar, el
+            historial no marcado se descarta y se pierde. Si lo activas solo para esta sesión, ante
+            un cierre confirmado de la ventana o del proceso mientras la captura está activa y sin
+            marca previa, se congelará en memoria una instantánea acotada etiquetada «Cierre
+            detectado» para que decidas si guardarla o descartarla; no se escribe nada
+            automáticamente. No se aplica a pausa, cierre durante pausa, parada manual ni cierre de
+            TRACE.
+          </p>
+        </div>
+
         <p
           className={`capture-target${isMinimized && isIdle ? " capture-target--warn" : ""}`}
           role={isMinimized && isIdle ? "alert" : undefined}
@@ -401,7 +435,11 @@ export function ReplayPanel({
               <span className="capture-success__icon" aria-hidden="true">
                 <IconHistory size={12} />
               </span>
-              <strong>Instantánea pendiente</strong>
+              <strong>
+                {state.pending.recoveredOnClose
+                  ? "Instantánea recuperada por cierre"
+                  : "Instantánea pendiente"}
+              </strong>
               <span className="capture-success__dims">
                 {state.pending.snapshotId} · {state.pending.sessionId}
               </span>
@@ -417,8 +455,9 @@ export function ReplayPanel({
                   : ""}
             </p>
             <p className="capture-field__help">
-              La instantánea sigue en memoria. Elige una carpeta para guardarla como paquete
-              v0.2/v0.3 compatible con revisión; cancelar el selector no la descarta.
+              {state.pending.recoveredOnClose
+                ? "La instantánea se conservó en memoria porque se detectó el cierre del objetivo; no se escribió nada automáticamente. Elige una carpeta para guardarla como paquete v0.2/v0.3 compatible con revisión o descártala explícitamente; cancelar el selector no la descarta."
+                : "La instantánea sigue en memoria. Elige una carpeta para guardarla como paquete v0.2/v0.3 compatible con revisión; cancelar el selector no la descarta."}
             </p>
             <div className="interaction-controls">
               <button

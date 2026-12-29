@@ -347,6 +347,16 @@ function App() {
     }
   }, [interaction.phase]);
 
+  useEffect(() => {
+    if (replay.phase === "idle") {
+      setReplayForm((previous) =>
+        previous.recoverUnmarkedOnClose
+          ? { ...previous, recoverUnmarkedOnClose: false }
+          : previous,
+      );
+    }
+  }, [replay.phase]);
+
   const handleRefresh = useCallback(() => {
     void refreshWindows();
   }, [refreshWindows]);
@@ -703,6 +713,7 @@ function App() {
         handle: selectedWindow.handle,
         processId: selectedWindow.processId,
         uiaEnabled: replayForm.uiaEnabled,
+        recoverUnmarkedOnClose: replayForm.recoverUnmarkedOnClose,
         retentionSeconds,
         maxTotalMb,
         maxScreenshots,

@@ -233,6 +233,43 @@ function replayUiaCheckbox(): HTMLInputElement {
   return input;
 }
 
+function replayRecoveryCheckbox(): HTMLInputElement {
+  const labels = Array.from(replayCard().querySelectorAll<HTMLLabelElement>("label"));
+  const label = labels.find((item) =>
+    (item.textContent ?? "").includes("Recuperar historial sin marcar"),
+  );
+  if (!label) throw new Error("No existe el checkbox de recuperación al cierre");
+  const input = label.querySelector<HTMLInputElement>('input[type="checkbox"]');
+  if (!input) throw new Error("El checkbox de recuperación al cierre no tiene input");
+  return input;
+}
+
+function recoveredCloseState(overrides: AnyRecord = {}): AnyRecord {
+  return mergeReplay(activeReplay({ recoverUnmarkedOnClose: true }), {
+    phase: "stopped",
+    stopReason: "target_closed",
+    elapsedMs: 3400,
+    notice:
+      "Cierre detectado: se conservó en memoria una instantánea acotada del historial sin marcar. Puedes guardarla o descartarla explícitamente; no se escribió nada automáticamente.",
+    pending: pendingView({
+      label: "Cierre detectado",
+      postContextMs: 0,
+      deadlineAtMs: null,
+      contextOpen: false,
+      capturedPostContextMs: 0,
+      unsavedSnapshot: true,
+      recoveredOnClose: true,
+    }),
+    hotkey: {
+      configured: "Ctrl+Alt+B",
+      registered: false,
+      conflict: false,
+      message: null,
+    },
+    ...overrides,
+  });
+}
+
 function setInput(element: HTMLInputElement, value: string): void {
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
   assert(setter, "setter nativo de input");
@@ -962,6 +999,312 @@ async function testMarkButtonScrollAndHitTesting(rootElement: HTMLElement): Prom
   }
 }
 
+async function testCloseRecoveryOptInSaveAndResetPerSession(rootElement: HTMLElement): Promise<void> {
+  const legacyIdle = idleReplayState();
+  delete (legacyIdle as AnyRecord).recoverUnmarkedOnClose;
+  const mock: AnyRecord = {
+    windows: WINDOWS,
+    interactionState: idleInteraction(),
+    replayState: legacyIdle,
+    pngDataUrl: PNG_DATA_URL,
+    exportedBundle: createV03BundlePayload(),
+  };
+  w.__TRACE_CALLS__ = [];
+  w.__TRACE_MOCK__ = mock;
+  const root = await mountApp(rootElement);
+  try {
+    await waitFor(() => document.querySelectorAll(".window-row").length === 2, "ventanas sintéticas");
+    await selectWindow("Bloc sintético");
+    let checkbox = replayRecoveryCheckbox();
+    assert(!checkbox.checked, "recuperación al cierre desactivada por defecto");
+    assert(!checkbox.disabled, "recuperación editable antes de activar");
+    const initialText = replayCard().textContent ?? "";
+    assert(
+      initialText.includes("historial no marcado se descarta y se pierde"),
+      "debe explicar en español que se pierde el historial no marcado",
+    );
+    assert(
+      initialText.includes("Cierre detectado") &&
+        initialText.includes("No se aplica a pausa") &&
+        initialText.includes("parada manual") &&
+        initialText.includes("cierre de TRACE"),
+      "la ayuda debe describir el alcance y los casos excluidos",
+    );
+
+    mock.startReplay = async (args: AnyRecord) => {
+      assert(
+        args.request.recoverUnmarkedOnClose === true,
+        "la opción explícita opt-in debe enviarse al backend",
+      );
+      mock.replayState = activeReplay({ recoverUnmarkedOnClose: true });
+      return clone(mock.replayState);
+    };
+    checkbox.click();
+    await tick(20);
+    assert(checkbox.checked, "la casilla debe reflejar la opción marcada");
+    await clickButton("Activar captura retroactiva", replayCard());
+    await waitFor(
+      () => replayCard().textContent?.includes("Captura retroactiva grabando"),
+      "captura activa con recuperación opt-in",
+    );
+    assert(callsOf("start_replay_session").length === 1, "start_replay_session una vez");
+    checkbox = replayRecoveryCheckbox();
+    assert(checkbox.checked, "durante la captura debe mostrarse el opt-in de la sesión");
+    assert(checkbox.disabled, "la opción debe quedar bloqueada durante la captura");
+
+    const stopped = recoveredCloseState();
+    mock.getReplayState = async () => clone(stopped);
+    await waitFor(
+      () => replayCard().textContent?.includes("Instantánea recuperada por cierre"),
+      "instantánea recuperada visible tras cierre del objetivo",
+    );
+    const recoveredText = replayCard().textContent ?? "";
+    assert(
+      recoveredText.includes("Captura detenida: la ventana objetivo se cerró.") &&
+        recoveredText.includes("Marca: Cierre detectado") &&
+        recoveredText.includes("contexto posterior 0 ms") &&
+        recoveredText.includes("(capturado 0 ms)"),
+      "debe mostrarse la etiqueta Cierre detectado y el contexto posterior cero",
+    );
+    assert(
+      recoveredText.includes("se conservó en memoria") &&
+        recoveredText.includes("no se escribió nada automáticamente") &&
+        recoveredText.includes(
+          "La instantánea se conservó en memoria porque se detectó el cierre del objetivo",
+        ),
+      "debe explicarse la recuperación en memoria y la ausencia de escritura automática",
+    );
+    assert(
+      !recoveredText.includes("Marca: Fallo al guardar"),
+      "no debe mostrar la etiqueta de bug por defecto en la recuperación",
+    );
+    assert(buttonByText("Guardar paquete", replayCard()) !== null, "guardado explícito disponible");
+    assert(buttonByText("Descartar captura", replayCard()) !== null, "descarte explícito disponible");
+    assert(!buttonByText("Marcar bug", replayCard()), "no debe ofrecerse marcar tras el cierre");
+    checkbox = replayRecoveryCheckbox();
+    assert(checkbox.checked && checkbox.disabled, "opción bloqueada y visible tras el cierre");
+
+    mock.captureDestination = "C:\\sintetico\\recuperada";
+    mock.saveReplay = async (args: AnyRecord) => {
+      assert(
+        args.request.destination === "C:\\sintetico\\recuperada",
+        "destino explícito enviado al guardar la recuperada",
+      );
+      mock.replayState = mergeReplay(mock.replayState, {
+        pending: null,
+        notice: null,
+        exported: exportResult({
+          bundleDirectory: "C:\\sintetico\\recuperada\\TRACE-20261228-100500",
+          postContextRequestedMs: 0,
+          postContextCapturedMs: 0,
+          markedAtMs: 3400,
+          endedAtMs: 3400,
+        }),
+      });
+      return clone(mock.replayState);
+    };
+    await clickButton("Guardar paquete", replayCard());
+    await waitFor(
+      () => replayCard().textContent?.includes("Paquete retroactivo guardado"),
+      "guardado voluntario de instantánea recuperada",
+    );
+    assert(callsOf("save_replay_snapshot").length === 1, "save_replay_snapshot una vez");
+    assert(
+      callsOf("choose_capture_destination").length === 1,
+      "el selector de destino se abre una vez al guardar la recuperada",
+    );
+    assert(
+      !replayCard().querySelector(".replay-pending"),
+      "el pendiente recuperado se consume solo tras guardar",
+    );
+    assert(
+      !replayCard().textContent?.includes("Cierre detectado: se conservó en memoria"),
+      "el aviso de recuperación se limpia al guardar",
+    );
+
+    mock.discardReplay = async () => {
+      mock.replayState = idleReplayState();
+      return clone(mock.replayState);
+    };
+    await clickButton("Descartar sesión y volver a iniciar", replayCard());
+    await waitFor(() => replayCard().dataset.replayPhase === "idle", "vuelta a idle tras guardar");
+    checkbox = replayRecoveryCheckbox();
+    await waitFor(
+      () => !checkbox.disabled && !checkbox.checked,
+      "la opción vuelve a desactivarse para la siguiente sesión",
+    );
+
+    mock.startReplay = async (args: AnyRecord) => {
+      assert(
+        args.request.recoverUnmarkedOnClose === false,
+        "una sesión nueva no hereda el opt-in de la anterior",
+      );
+      mock.replayState = activeReplay({ recoverUnmarkedOnClose: false });
+      return clone(mock.replayState);
+    };
+    await clickButton("Activar captura retroactiva", replayCard());
+    await waitFor(
+      () => callsOf("start_replay_session").length === 2,
+      "segunda activación con opción reiniciada",
+    );
+    checkbox = replayRecoveryCheckbox();
+    assert(checkbox.disabled && !checkbox.checked, "la segunda sesión queda sin recuperación");
+  } finally {
+    await unmount(root, rootElement);
+  }
+}
+
+async function testCloseRecoveryDiscardDefaultAndLegacyState(rootElement: HTMLElement): Promise<void> {
+  const mockDiscard: AnyRecord = {
+    windows: WINDOWS,
+    interactionState: idleInteraction(),
+    replayState: recoveredCloseState(),
+    pngDataUrl: PNG_DATA_URL,
+  };
+  w.__TRACE_CALLS__ = [];
+  w.__TRACE_MOCK__ = mockDiscard;
+  let root = await mountApp(rootElement);
+  try {
+    await waitFor(
+      () => replayCard().textContent?.includes("Instantánea recuperada por cierre"),
+      "instantánea recuperada para descartar",
+    );
+    assert(
+      replayCard().textContent?.includes("Marca: Cierre detectado"),
+      "la recuperada debe etiquetarse como Cierre detectado",
+    );
+    mockDiscard.discardReplayPending = async () => {
+      mockDiscard.replayState = mergeReplay(mockDiscard.replayState, {
+        pending: null,
+        notice: null,
+      });
+      return clone(mockDiscard.replayState);
+    };
+    await clickButton("Descartar captura", replayCard());
+    await waitFor(
+      () => callsOf("discard_replay_pending").length === 1,
+      "descarte explícito de la instantánea recuperada",
+    );
+    await waitFor(
+      () => !replayCard().querySelector(".replay-pending"),
+      "pendiente recuperado eliminado tras descartar",
+    );
+    assert(callsOf("save_replay_snapshot").length === 0, "descartar no debe guardar archivos");
+    const afterDiscard = replayCard().textContent ?? "";
+    assert(
+      !afterDiscard.includes("Cierre detectado: se conservó en memoria") &&
+        !afterDiscard.includes("Instantánea recuperada por cierre"),
+      "el aviso y el pendiente recuperado desaparecen al descartar",
+    );
+    assert(
+      buttonByText("Descartar sesión y volver a iniciar", replayCard()) !== null,
+      "queda el descarte de sesión tras descartar el pendiente",
+    );
+    const checkbox = replayRecoveryCheckbox();
+    assert(checkbox.checked && checkbox.disabled, "la opción de la sesión sigue bloqueada");
+  } finally {
+    await unmount(root, rootElement);
+  }
+
+  const defaultStopped = mergeReplay(activeReplay({ recoverUnmarkedOnClose: false }), {
+    phase: "stopped",
+    stopReason: "target_closed",
+    elapsedMs: 3400,
+    pending: null,
+    notice: null,
+    hotkey: { configured: "Ctrl+Alt+B", registered: false, conflict: false, message: null },
+    stats: {
+      liveEvents: 0,
+      liveScreenshots: 0,
+      livePngBytes: 0,
+      pendingEvents: 0,
+      pendingScreenshots: 0,
+      pendingPngBytes: 0,
+      retainedEvents: 0,
+      retainedScreenshots: 0,
+      retainedPngBytes: 0,
+    },
+  });
+  const mockDefault: AnyRecord = {
+    windows: WINDOWS,
+    interactionState: idleInteraction(),
+    replayState: activeReplay({ recoverUnmarkedOnClose: false }),
+    pngDataUrl: PNG_DATA_URL,
+  };
+  w.__TRACE_CALLS__ = [];
+  w.__TRACE_MOCK__ = mockDefault;
+  root = await mountApp(rootElement);
+  try {
+    await waitFor(
+      () => replayCard().textContent?.includes("Captura retroactiva grabando"),
+      "captura activa sin recuperación",
+    );
+    let checkbox = replayRecoveryCheckbox();
+    assert(checkbox.disabled && !checkbox.checked, "opción desactivada durante captura por defecto");
+    mockDefault.getReplayState = async () => clone(defaultStopped);
+    await waitFor(
+      () => replayCard().textContent?.includes("Captura detenida: la ventana objetivo se cerró."),
+      "cierre sin recuperación por defecto",
+    );
+    const stoppedText = replayCard().textContent ?? "";
+    assert(
+      !stoppedText.includes("Instantánea recuperada por cierre") &&
+        !stoppedText.includes("Instantánea pendiente"),
+      "sin opt-in no debe aparecer instantánea recuperada",
+    );
+    assert(
+      buttonByText("Guardar paquete", replayCard()) === null &&
+        buttonByText("Descartar captura", replayCard()) === null,
+      "sin opt-in no hay controles de guardado o descarte de pendiente",
+    );
+    assert(
+      buttonByText("Descartar sesión y volver a iniciar", replayCard()) !== null,
+      "solo queda descartar la sesión tras la pérdida por defecto",
+    );
+    checkbox = replayRecoveryCheckbox();
+    assert(checkbox.disabled && !checkbox.checked, "la opción permanece desactivada tras el descarte");
+  } finally {
+    await unmount(root, rootElement);
+  }
+
+  const legacyPendingBase = pendingView({ label: "Marca heredada" });
+  delete (legacyPendingBase as AnyRecord).recoveredOnClose;
+  const legacyState = mergeReplay(activeReplay(), {
+    phase: "stopped",
+    stopReason: "target_closed",
+    elapsedMs: 2500,
+    pending: legacyPendingBase,
+    notice: null,
+    hotkey: { configured: "Ctrl+Alt+B", registered: false, conflict: false, message: null },
+  });
+  delete (legacyState as AnyRecord).recoverUnmarkedOnClose;
+  const mockLegacy: AnyRecord = {
+    windows: WINDOWS,
+    interactionState: idleInteraction(),
+    replayState: legacyState,
+    pngDataUrl: PNG_DATA_URL,
+  };
+  w.__TRACE_CALLS__ = [];
+  w.__TRACE_MOCK__ = mockLegacy;
+  root = await mountApp(rootElement);
+  try {
+    await waitFor(
+      () => replayCard().textContent?.includes("Instantánea pendiente"),
+      "estado y pendiente antiguos normalizados sin recuperación",
+    );
+    const legacyText = replayCard().textContent ?? "";
+    assert(
+      legacyText.includes("Marca: Marca heredada") &&
+        !legacyText.includes("Instantánea recuperada por cierre"),
+      "un pendiente antiguo no debe mostrarse como recuperado",
+    );
+    const checkbox = replayRecoveryCheckbox();
+    assert(checkbox.disabled && !checkbox.checked, "un estado antiguo carece de opt-in");
+  } finally {
+    await unmount(root, rootElement);
+  }
+}
+
 async function run(): Promise<void> {
   const rootElement = document.getElementById("root");
   if (!rootElement) throw new Error("No existe #root");
@@ -983,6 +1326,8 @@ async function run(): Promise<void> {
     ["exclusión mutua y cierre externo del objetivo", testMutualExclusionAndExternalTargetClosed],
     ["conflicto de atajo sin bloquear el botón de marcado", testHotkeyConflictKeepsMarkButton],
     ["scroll normal y hit testing de Marcar bug en ventana de ronda y mínima", testMarkButtonScrollAndHitTesting],
+    ["recuperación opt-in al cierre: opción, bloqueo, guardado y reinicio por sesión", testCloseRecoveryOptInSaveAndResetPerSession],
+    ["recuperación al cierre: descarte, pérdida por defecto y estado antiguo", testCloseRecoveryDiscardDefaultAndLegacyState],
   ];
   for (const [name, test] of tests) {
     try {

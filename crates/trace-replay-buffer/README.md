@@ -313,6 +313,36 @@ fn replay_export(state: tauri::State<'_, Mutex<ReplayBuffer>>) -> Result<ReplayS
   nunca inicia captura, nunca exporta solo y nunca escribe archivos.
 - Los errores se pueden mapear por `ReplayError::code()` sin exponer datos.
 
+### Recuperación opt-in al cerrarse el objetivo (anfitrión)
+
+El núcleo no implementa recuperación automática: solo ofrece `mark` y
+`export_snapshot`. El anfitrión TRACE permite activar explícitamente, antes de
+capturar y solo para esa sesión (desactivada por defecto), la recuperación del
+historial sin marcar cuando se confirma la pérdida de la ventana o del proceso
+objetivo mientras la sesión está `Active`.
+
+- Con la opción desactivada (y en configuraciones/peticiones antiguas sin el
+  campo), el historial no marcado se descarta al cerrarse el objetivo.
+- Solo se intenta si no hay marca ni instantánea pendiente previa y hay
+  evidencia viva retenida. Se reutiliza el flujo normal
+  `mark(MarkRequest::new("Cierre detectado"))` (contexto posterior `0`) +
+  `export_snapshot()` antes de `pause()`, de modo que la instantánea en RAM
+  cumple los mismos límites, privacidad y validación v0.2/v0.3. No se escriben
+  archivos automáticamente ni se inventan clics: solo contiene los eventos
+  realmente retenidos.
+- La instantánea recuperada queda pendiente en RAM hasta que el usuario elija
+  guardarla (escritura voluntaria) o descartarla explícitamente. Un fallo de
+  guardado conserva instantánea y condición de recuperada; descartar limpia el
+  aviso correspondiente.
+- Nunca se recupera al pausar, al cerrar durante pausa, en una parada manual ni
+  al cerrar TRACE; tampoco se sobrescribe un pendiente previo ni se reengancha
+  una instancia nueva. Tras la pérdida no se realizan capturas nuevas y el
+  atajo se libera.
+- La UI muestra la opción bloqueada durante la captura, explica en español que
+  el historial no marcado se pierde por defecto y etiqueta el pendiente
+  recuperado como `Cierre detectado`. Ver el contrato del anfitrión en
+  [`docs/CONTRACT-v0.1.md`](docs/CONTRACT-v0.1.md#10-recuperación-opt-in-al-cierre-del-objetivo-anfitrión).
+
 ## Pruebas y verificación
 
 Desde `crates/trace-replay-buffer/` (con `CARGO_TARGET_DIR` temporal para no

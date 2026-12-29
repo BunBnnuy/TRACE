@@ -21,16 +21,18 @@ use crate::interactions::logic::FrameImage;
 use crate::interactions::uia::{UiaAttemptOutcome, UiaProvider, UiaRequest, UiaRuntime};
 use crate::interactions::{
     AcceptedClick, AfterAttempt, IndicatorState, ProcessWatch, ScreenRect, TargetLiveness,
-    STATE_ACTIVE,
+    STATE_ACTIVE, STATE_PAUSED,
 };
 
 use super::logic::{
     build_replay_config, parse_hotkey, validate_mark_options, write_replay_bundle,
-    ReplayConfigInput, DEFAULT_HOTKEY,
+    ReplayConfigInput, CLOSE_RECOVERY_EMPTY_NOTICE, CLOSE_RECOVERY_LABEL, CLOSE_RECOVERY_NOTICE,
+    DEFAULT_HOTKEY,
 };
 use super::{
-    run_replay_worker_with, HotkeyStatus, MarkOptions, ReplayConfigView, ReplayControl,
-    ReplayShared, ReplayWorkerPlatform, STATE_STOPPED,
+    discard_pending_from, run_replay_worker_with, view_for, CurrentReplay, HotkeyStatus,
+    MarkOptions, ReplayConfigView, ReplayControl, ReplayShared, ReplayStateView,
+    ReplayWorkerPlatform, StartReplayRequest, UnsavedSnapshot, STATE_STOPPED, STATE_STOPPING,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -465,6 +467,14 @@ fn worker_buffer() -> ReplayBuffer {
 }
 
 fn worker_shared(buffer: ReplayBuffer, uia_enabled: bool) -> Arc<ReplayShared> {
+    worker_shared_with_recovery(buffer, uia_enabled, false)
+}
+
+fn worker_shared_with_recovery(
+    buffer: ReplayBuffer,
+    uia_enabled: bool,
+    recover_unmarked_on_close: bool,
+) -> Arc<ReplayShared> {
     let base = Instant::now();
     Arc::new(ReplayShared {
         state: Arc::new(AtomicU8::new(STATE_ACTIVE)),
@@ -478,6 +488,7 @@ fn worker_shared(buffer: ReplayBuffer, uia_enabled: bool) -> Arc<ReplayShared> {
         target_title: "Ventana sintética".to_owned(),
         target_handle: "0x1001".to_owned(),
         uia_enabled,
+        recover_unmarked_on_close,
         buffer: Mutex::new(buffer),
         mark_options: Mutex::new(MarkOptions {
             label: "Bug sintético".to_owned(),
@@ -496,6 +507,63 @@ fn worker_shared(buffer: ReplayBuffer, uia_enabled: bool) -> Arc<ReplayShared> {
         uia_degraded: AtomicU32::new(0),
         elapsed_at_stop_ms: AtomicU64::new(0),
     })
+}
+
+fn seed_worker_screenshot(shared: &ReplayShared, rgb: [u8; 3], caption: &str) {
+    shared
+        .buffer
+        .lock()
+        .unwrap()
+        .capture_screenshot(ScreenshotInput::new(synthetic_png(rgb)).with_caption(caption))
+        .expect("captura sintética retenida en el anillo");
+}
+
+fn run_close_worker(
+    shared: Arc<ReplayShared>,
+    liveness: TargetLiveness,
+) -> (
+    mpsc::Sender<ReplayControl>,
+    mpsc::SyncSender<AcceptedClick>,
+    mpsc::Receiver<()>,
+    Arc<AtomicBool>,
+) {
+    let (control_tx, control_rx) = mpsc::channel();
+    let (click_tx, click_rx) = mpsc::sync_channel(8);
+    let stop_hook_called = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop_hook_called.clone();
+    let platform = ReplayWorkerPlatform {
+        open_process: |_pid: u32| -> Option<ProcessWatch> { None },
+        target_liveness: move |_hwnd: usize, _pid: u32, _watch: &mut Option<ProcessWatch>| liveness,
+        capture_frame: |_handle: &str, _pid: u32| None,
+        capture_after: |_hwnd: usize, _pid: u32, _geometry: ScreenRect| AfterAttempt::TargetClosed,
+        indicator_set: |_state: IndicatorState| {},
+        stop_hook_thread: move |_shared: &ReplayShared| {
+            stop_flag.store(true, Ordering::Release);
+        },
+    };
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::spawn(move || {
+        run_replay_worker_with(shared, control_rx, click_rx, None, None, platform);
+        let _ = done_tx.send(());
+    });
+    (control_tx, click_tx, done_rx, stop_hook_called)
+}
+
+fn wait_worker_done(done_rx: &mpsc::Receiver<()>) {
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("el worker debe detenerse");
+}
+
+fn view_of(shared: Arc<ReplayShared>) -> ReplayStateView {
+    let (control_tx, _control_rx) = mpsc::channel();
+    let mut current = CurrentReplay {
+        shared,
+        control_tx,
+        threads: None,
+        hotkey: None,
+    };
+    view_for(&mut current)
 }
 
 fn worker_geometry() -> ScreenRect {
@@ -770,4 +838,397 @@ fn worker_stops_automatically_when_target_closes() {
     );
     assert!(stop_hook_called.load(Ordering::Acquire));
     assert_eq!(shared.buffer.lock().unwrap().stats().live_events, 0);
+}
+
+#[test]
+fn worker_recovers_unmarked_history_once_on_confirmed_close_when_opted_in() {
+    for (liveness, expected_reason) in [
+        (TargetLiveness::WindowClosed, "target_closed"),
+        (TargetLiveness::AppClosed, "app_closed"),
+    ] {
+        let shared = worker_shared_with_recovery(worker_buffer(), false, true);
+        seed_worker_screenshot(&shared, [12, 34, 56], "Evidencia previa real");
+        let (control_tx, _click_tx, done_rx, stop_hook_called) =
+            run_close_worker(shared.clone(), liveness);
+        wait_worker_done(&done_rx);
+        drop(control_tx);
+
+        assert_eq!(shared.state.load(Ordering::Acquire), STATE_STOPPED);
+        assert_eq!(
+            shared.stop_reason.lock().unwrap().as_deref(),
+            Some(expected_reason)
+        );
+        assert!(stop_hook_called.load(Ordering::Acquire));
+        assert_eq!(
+            shared.notice.lock().unwrap().as_deref(),
+            Some(CLOSE_RECOVERY_NOTICE)
+        );
+        assert!(shared.pending_label.lock().unwrap().is_none());
+        assert!(shared.buffer.lock().unwrap().pending_marker().is_none());
+        assert_eq!(shared.buffer.lock().unwrap().stats().live_events, 0);
+        assert!(!shared.buffer.lock().unwrap().is_recording());
+
+        let unsaved = shared
+            .unsaved_snapshot
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("instantánea recuperada en RAM");
+        assert!(unsaved.recovered_on_close);
+        assert_eq!(unsaved.snapshot.marker.label, CLOSE_RECOVERY_LABEL);
+        assert_eq!(unsaved.snapshot.marker.label, "Cierre detectado");
+        assert_eq!(unsaved.snapshot.marker.post_context_requested_ms, 0);
+        assert_eq!(unsaved.snapshot.marker.post_context_captured_ms, 0);
+        assert_eq!(
+            unsaved.snapshot.range.marked_at_ms,
+            unsaved.snapshot.range.ended_at_ms
+        );
+        assert_eq!(unsaved.snapshot.screenshots.len(), 1);
+        assert_eq!(
+            unsaved.snapshot.screenshots[0].caption.as_deref(),
+            Some("Evidencia previa real")
+        );
+        match &unsaved.snapshot.evidence {
+            SnapshotEvidence::V0_2(session) => {
+                assert_eq!(session.title, "Captura retroactiva · Cierre detectado");
+                assert!(
+                    !session
+                        .events
+                        .iter()
+                        .any(|event| matches!(&event.event, InteractionEventKind::Click(_))),
+                    "la recuperación no debe inventar clics"
+                );
+                assert_eq!(
+                    session
+                        .events
+                        .iter()
+                        .filter(|event| matches!(
+                            &event.event,
+                            InteractionEventKind::Marker(marker)
+                                if marker.kind == trace_evidence::MarkerKind::Anomaly
+                        ))
+                        .count(),
+                    1
+                );
+            }
+            SnapshotEvidence::V0_3(_) => panic!("sin UIA la evidencia recuperada debe ser v0.2"),
+        }
+        unsaved
+            .snapshot
+            .validate()
+            .expect("instantánea recuperada válida");
+
+        let view = view_of(shared.clone());
+        assert_eq!(view.phase, "stopped");
+        assert_eq!(view.stop_reason.as_deref(), Some(expected_reason));
+        assert!(view.recover_unmarked_on_close);
+        assert_eq!(view.notice.as_deref(), Some(CLOSE_RECOVERY_NOTICE));
+        let pending = view
+            .pending
+            .as_ref()
+            .expect("vista con pendiente recuperada");
+        assert_eq!(pending.label, CLOSE_RECOVERY_LABEL);
+        assert!(pending.unsaved_snapshot);
+        assert!(pending.recovered_on_close);
+        assert!(!pending.context_open);
+        assert_eq!(pending.post_context_ms, 0);
+        assert_eq!(pending.captured_post_context_ms, Some(0));
+        let json = serde_json::to_value(&view).expect("vista serializable");
+        assert_eq!(json["recoverUnmarkedOnClose"], true);
+        assert_eq!(json["pending"]["recoveredOnClose"], true);
+    }
+}
+
+#[test]
+fn worker_discards_unmarked_history_on_close_by_default() {
+    let shared = worker_shared_with_recovery(worker_buffer(), false, false);
+    seed_worker_screenshot(&shared, [10, 20, 30], "Evidencia previa");
+    let (control_tx, _click_tx, done_rx, _) =
+        run_close_worker(shared.clone(), TargetLiveness::WindowClosed);
+    wait_worker_done(&done_rx);
+    drop(control_tx);
+
+    assert_eq!(shared.state.load(Ordering::Acquire), STATE_STOPPED);
+    assert_eq!(
+        shared.stop_reason.lock().unwrap().as_deref(),
+        Some("target_closed")
+    );
+    assert!(shared.unsaved_snapshot.lock().unwrap().is_none());
+    assert!(shared.notice.lock().unwrap().is_none());
+    let buffer = shared.buffer.lock().unwrap();
+    assert!(buffer.pending_marker().is_none());
+    assert_eq!(buffer.stats().live_events, 0);
+    assert!(!buffer.is_recording());
+    drop(buffer);
+    let view = view_of(shared);
+    assert!(!view.recover_unmarked_on_close);
+    assert!(view.pending.is_none());
+    assert!(view.notice.is_none());
+}
+
+#[test]
+fn worker_never_recovers_on_manual_stop_or_shutdown_race() {
+    // Parada manual por control: el cierre simultáneo no debe convertirse en
+    // recuperación porque la sesión ya no está activa.
+    let shared = worker_shared_with_recovery(worker_buffer(), false, true);
+    seed_worker_screenshot(&shared, [1, 2, 3], "Evidencia manual");
+    let (control_tx, _click_tx, done_rx, _) =
+        run_close_worker(shared.clone(), TargetLiveness::Alive);
+    control_tx
+        .send(ReplayControl::Stop)
+        .expect("detener manualmente");
+    wait_worker_done(&done_rx);
+    assert_eq!(shared.state.load(Ordering::Acquire), STATE_STOPPED);
+    assert_eq!(shared.stop_reason.lock().unwrap().as_deref(), Some("user"));
+    assert!(shared.unsaved_snapshot.lock().unwrap().is_none());
+    assert!(shared.notice.lock().unwrap().is_none());
+    assert_eq!(shared.buffer.lock().unwrap().stats().live_events, 0);
+
+    // Carrera con cierre de TRACE/parada manual: el estado cambia a STOPPING
+    // antes de que el worker consulte la liveness; no debe recuperar.
+    let shared = worker_shared_with_recovery(worker_buffer(), false, true);
+    seed_worker_screenshot(&shared, [4, 5, 6], "Evidencia en carrera");
+    let (control_tx, control_rx) = mpsc::channel::<ReplayControl>();
+    let (_click_tx, click_rx) = mpsc::sync_channel(8);
+    let shared_for_platform = shared.clone();
+    let platform = ReplayWorkerPlatform {
+        open_process: |_pid: u32| -> Option<ProcessWatch> { None },
+        target_liveness: move |_hwnd: usize, _pid: u32, _watch: &mut Option<ProcessWatch>| {
+            shared_for_platform
+                .state
+                .store(STATE_STOPPING, Ordering::Release);
+            TargetLiveness::WindowClosed
+        },
+        capture_frame: |_handle: &str, _pid: u32| None,
+        capture_after: |_hwnd: usize, _pid: u32, _geometry: ScreenRect| AfterAttempt::TargetClosed,
+        indicator_set: |_state: IndicatorState| {},
+        stop_hook_thread: |_shared: &ReplayShared| {},
+    };
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker_shared = shared.clone();
+    thread::spawn(move || {
+        run_replay_worker_with(worker_shared, control_rx, click_rx, None, None, platform);
+        let _ = done_tx.send(());
+    });
+    wait_worker_done(&done_rx);
+    drop(control_tx);
+    assert_eq!(shared.state.load(Ordering::Acquire), STATE_STOPPED);
+    assert_eq!(shared.stop_reason.lock().unwrap().as_deref(), Some("user"));
+    assert!(shared.unsaved_snapshot.lock().unwrap().is_none());
+    assert!(shared.notice.lock().unwrap().is_none());
+    assert_eq!(shared.buffer.lock().unwrap().stats().live_events, 0);
+}
+
+#[test]
+fn worker_never_recovers_when_target_closes_during_pause() {
+    // Aun si el anillo conservara entradas, una sesión en pausa no recupera.
+    let shared = worker_shared_with_recovery(worker_buffer(), false, true);
+    seed_worker_screenshot(&shared, [7, 8, 9], "Evidencia en pausa");
+    shared.state.store(STATE_PAUSED, Ordering::Release);
+    let (control_tx, _click_tx, done_rx, _) =
+        run_close_worker(shared.clone(), TargetLiveness::WindowClosed);
+    wait_worker_done(&done_rx);
+    drop(control_tx);
+    assert_eq!(shared.state.load(Ordering::Acquire), STATE_STOPPED);
+    assert_eq!(
+        shared.stop_reason.lock().unwrap().as_deref(),
+        Some("target_closed")
+    );
+    assert!(shared.unsaved_snapshot.lock().unwrap().is_none());
+    assert!(shared.notice.lock().unwrap().is_none());
+    assert_eq!(shared.buffer.lock().unwrap().stats().live_events, 0);
+
+    // Flujo real de pausa: el anillo ya está vacío y sellado antes del cierre.
+    let shared = worker_shared_with_recovery(worker_buffer(), false, true);
+    seed_worker_screenshot(&shared, [9, 8, 7], "Evidencia pausada");
+    shared.buffer.lock().unwrap().pause().expect("pausar búfer");
+    shared.state.store(STATE_PAUSED, Ordering::Release);
+    assert_eq!(shared.buffer.lock().unwrap().stats().live_events, 0);
+    let (control_tx, _click_tx, done_rx, _) =
+        run_close_worker(shared.clone(), TargetLiveness::WindowClosed);
+    wait_worker_done(&done_rx);
+    drop(control_tx);
+    assert_eq!(shared.state.load(Ordering::Acquire), STATE_STOPPED);
+    assert_eq!(
+        shared.stop_reason.lock().unwrap().as_deref(),
+        Some("target_closed")
+    );
+    assert!(shared.unsaved_snapshot.lock().unwrap().is_none());
+    assert!(shared.buffer.lock().unwrap().pending_marker().is_none());
+    assert!(shared.notice.lock().unwrap().is_none());
+}
+
+#[test]
+fn worker_preserves_previous_pending_snapshot_without_recovering() {
+    // Marca previa pendiente: se sella y conserva, nunca se sustituye.
+    let shared = worker_shared_with_recovery(worker_buffer(), false, true);
+    seed_worker_screenshot(&shared, [11, 22, 33], "Evidencia marcada");
+    shared
+        .buffer
+        .lock()
+        .unwrap()
+        .mark(MarkRequest::new("Marca previa").with_post_context_ms(0))
+        .expect("marca previa");
+    *shared.pending_label.lock().unwrap() = Some("Marca previa".to_owned());
+    let (control_tx, _click_tx, done_rx, _) =
+        run_close_worker(shared.clone(), TargetLiveness::WindowClosed);
+    wait_worker_done(&done_rx);
+    drop(control_tx);
+    assert!(shared.unsaved_snapshot.lock().unwrap().is_none());
+    assert!(shared.notice.lock().unwrap().is_none());
+    assert_eq!(
+        shared
+            .buffer
+            .lock()
+            .unwrap()
+            .pending_marker()
+            .expect("pendiente previo conservado")
+            .snapshot_id
+            .as_str(),
+        "snapshot-000001"
+    );
+    let view = view_of(shared.clone());
+    let pending = view.pending.expect("pendiente previo en la vista");
+    assert_eq!(pending.label, "Marca previa");
+    assert!(!pending.recovered_on_close);
+    assert!(!pending.unsaved_snapshot);
+    let snapshot = shared
+        .buffer
+        .lock()
+        .unwrap()
+        .export_snapshot()
+        .expect("exportar pendiente previo");
+    assert_eq!(snapshot.marker.label, "Marca previa");
+    assert_eq!(snapshot.screenshots.len(), 1);
+
+    // Instantánea no guardada previamente: no se sobrescribe ni se etiqueta
+    // como recuperada por cierre.
+    let shared = worker_shared_with_recovery(worker_buffer(), false, true);
+    seed_worker_screenshot(&shared, [44, 55, 66], "Evidencia viva");
+    let prior = synthetic_snapshot(false);
+    let prior_snapshot_id = prior.snapshot_id.as_str().to_owned();
+    *shared.unsaved_snapshot.lock().unwrap() = Some(UnsavedSnapshot {
+        snapshot: prior,
+        recovered_on_close: false,
+    });
+    let (control_tx, _click_tx, done_rx, _) =
+        run_close_worker(shared.clone(), TargetLiveness::WindowClosed);
+    wait_worker_done(&done_rx);
+    drop(control_tx);
+    let unsaved = shared
+        .unsaved_snapshot
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("instantánea previa conservada");
+    assert!(!unsaved.recovered_on_close);
+    assert_eq!(unsaved.snapshot.snapshot_id.as_str(), prior_snapshot_id);
+    assert_eq!(unsaved.snapshot.marker.label, "Fallo sintético");
+    assert!(shared.notice.lock().unwrap().is_none());
+    assert_eq!(shared.buffer.lock().unwrap().stats().live_events, 0);
+    let view = view_of(shared);
+    let pending = view.pending.expect("instantánea previa en la vista");
+    assert!(!pending.recovered_on_close);
+    assert!(pending.unsaved_snapshot);
+    assert_eq!(pending.label, "Fallo sintético");
+}
+
+#[test]
+fn worker_close_recovery_without_evidence_reports_no_snapshot() {
+    let shared = worker_shared_with_recovery(worker_buffer(), false, true);
+    let (control_tx, _click_tx, done_rx, _) =
+        run_close_worker(shared.clone(), TargetLiveness::WindowClosed);
+    wait_worker_done(&done_rx);
+    drop(control_tx);
+    assert_eq!(shared.state.load(Ordering::Acquire), STATE_STOPPED);
+    assert_eq!(
+        shared.stop_reason.lock().unwrap().as_deref(),
+        Some("target_closed")
+    );
+    assert!(shared.unsaved_snapshot.lock().unwrap().is_none());
+    assert!(shared.buffer.lock().unwrap().pending_marker().is_none());
+    assert_eq!(
+        shared.notice.lock().unwrap().as_deref(),
+        Some(CLOSE_RECOVERY_EMPTY_NOTICE)
+    );
+    let view = view_of(shared);
+    assert!(view.pending.is_none());
+    assert_eq!(view.notice.as_deref(), Some(CLOSE_RECOVERY_EMPTY_NOTICE));
+}
+
+#[test]
+fn start_request_without_recovery_field_keeps_old_discard_behavior() {
+    let legacy = serde_json::json!({
+        "handle": "0x1001",
+        "processId": 4201,
+        "uiaEnabled": true,
+        "retentionSeconds": 30,
+        "maxTotalMb": 16,
+        "maxScreenshots": 10,
+        "hotkey": "Ctrl+Alt+B",
+        "label": "Bug marcado",
+        "postContextMs": 1500
+    });
+    let request: StartReplayRequest =
+        serde_json::from_value(legacy).expect("solicitud antigua compatible");
+    assert!(!request.recover_unmarked_on_close);
+    assert!(request.uia_enabled);
+    assert!(request.retention_seconds == Some(30));
+    assert!(request.max_total_mb == Some(16));
+    assert!(request.max_screenshots == Some(10));
+
+    let old_minimal = serde_json::json!({ "handle": "0x1002", "processId": 4202 });
+    let minimal: StartReplayRequest =
+        serde_json::from_value(old_minimal).expect("solicitud mínima antigua compatible");
+    assert!(!minimal.recover_unmarked_on_close);
+
+    let enabled: StartReplayRequest = serde_json::from_value(serde_json::json!({
+        "handle": "0x1001",
+        "processId": 4201,
+        "recoverUnmarkedOnClose": true
+    }))
+    .expect("solicitud nueva válida");
+    assert!(enabled.recover_unmarked_on_close);
+
+    let idle = serde_json::to_value(ReplayStateView::idle()).expect("estado inactivo serializable");
+    assert_eq!(idle["recoverUnmarkedOnClose"], false);
+    assert!(idle["pending"].is_null());
+}
+
+#[test]
+fn recovered_pending_discard_clears_recovery_notice() {
+    let shared = worker_shared_with_recovery(worker_buffer(), false, true);
+    seed_worker_screenshot(&shared, [13, 14, 15], "Evidencia a descartar");
+    let (control_tx, _click_tx, done_rx, _) =
+        run_close_worker(shared.clone(), TargetLiveness::WindowClosed);
+    wait_worker_done(&done_rx);
+    drop(control_tx);
+    assert_eq!(
+        shared.notice.lock().unwrap().as_deref(),
+        Some(CLOSE_RECOVERY_NOTICE)
+    );
+    discard_pending_from(&shared);
+    assert!(shared.unsaved_snapshot.lock().unwrap().is_none());
+    let view = view_of(shared);
+    assert!(view.pending.is_none());
+    assert!(view.notice.is_none());
+}
+
+#[test]
+fn normal_pending_discard_keeps_unrelated_notice_and_flag() {
+    let shared = worker_shared(worker_buffer(), false);
+    seed_worker_screenshot(&shared, [21, 22, 23], "Evidencia marcada");
+    shared
+        .buffer
+        .lock()
+        .unwrap()
+        .mark(MarkRequest::new("Marca normal"))
+        .expect("marca normal");
+    *shared.pending_label.lock().unwrap() = Some("Marca normal".to_owned());
+    *shared.notice.lock().unwrap() = Some("Aviso independiente".to_owned());
+    discard_pending_from(&shared);
+    let view = view_of(shared);
+    assert!(view.pending.is_none());
+    assert_eq!(view.notice.as_deref(), Some("Aviso independiente"));
+    assert!(!view.recover_unmarked_on_close);
 }
