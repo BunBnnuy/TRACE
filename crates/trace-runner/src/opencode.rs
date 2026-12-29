@@ -304,7 +304,7 @@ impl OpenCodeHttpContract {
     }
 }
 
-fn valid_model_component(value: &str, allow_slash: bool) -> bool {
+pub(crate) fn valid_model_component(value: &str, allow_slash: bool) -> bool {
     if value.is_empty() || value.len() > 128 || !value.is_ascii() {
         return false;
     }

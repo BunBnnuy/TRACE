@@ -89,6 +89,11 @@ pub enum RunnerError {
         /// Motivo estático del rechazo.
         reason: &'static str,
     },
+    /// La respuesta HTTP de OpenCode no cumple el contrato estricto observado.
+    OpenCodeResponseInvalid {
+        /// Motivo estático del rechazo, sin contenido de la respuesta.
+        reason: &'static str,
+    },
     /// Error seguro procedente de `trace-analysis`.
     Analysis(AnalysisError),
     /// No se pudo crear el entorno temporal mínimo.
@@ -168,6 +173,7 @@ impl RunnerError {
             Self::OpenCodeImagesTotalTooLarge { .. } => "opencode_images_total_too_large",
             Self::OpenCodeRequestTooLarge { .. } => "opencode_request_too_large",
             Self::OpenCodeContractInvalid { .. } => "opencode_contract_invalid",
+            Self::OpenCodeResponseInvalid { .. } => "opencode_response_invalid",
             Self::Analysis(error) => error.code(),
             Self::TempWorkspaceFailed => "temp_workspace_failed",
             Self::TempIo { .. } => "temp_io_error",
@@ -255,6 +261,9 @@ impl fmt::Display for RunnerError {
             }
             Self::OpenCodeContractInvalid { reason } => {
                 write!(f, "contrato de petición OpenCode inválido: {reason}")
+            }
+            Self::OpenCodeResponseInvalid { reason } => {
+                write!(f, "respuesta OpenCode inválida: {reason}")
             }
             Self::Analysis(error) => write!(f, "validación de trace-analysis fallida: {error}"),
             Self::TempWorkspaceFailed => {

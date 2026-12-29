@@ -16,11 +16,14 @@ Estado de los proveedores:
   conocidas no deja cero herramientas (véase [Codex y OpenCode](#codex-y-opencode)).
   `CodexRunner::run` devuelve siempre `RunnerError::RestrictedModeUnavailable`
   antes de crear temporales o procesos.
-- **OpenCode 2.6.7: contrato HTTP offline, sin adaptador ni transporte.** Se
-  implementa `OpenCodeHttpContract` para construir la configuración y los
-  cuerpos JSON validados por el arnés aislado, con PNG inline acotado y sin
-  herramientas. El proveedor sigue bloqueado en producción y no existe cliente
-  HTTP, ejecución ni habilitación hasta resolver el aislamiento.
+- **OpenCode 2.6.7: contrato y respuestas HTTP offline, sin adaptador ni
+  transporte.** Se implementa `OpenCodeHttpContract` para construir la
+  configuración y los cuerpos JSON validados por el arnés aislado, con PNG
+  inline acotado y sin herramientas, y la interpretación estricta de respuestas
+  (`parse_session_response`, `parse_prompt_response`,
+  `interpret_messages_response`) que valida respuesta y citas con
+  `ApprovedAnalysis`. El proveedor sigue bloqueado en producción y no existe
+  cliente HTTP, ejecución ni habilitación hasta resolver el aislamiento.
 
 - Solo biblioteca: no incluye binario, CLI, Tauri, hooks de escritorio ni
   registros. La ejecución real solo ocurre cuando el llamador invoca
@@ -316,10 +319,11 @@ configuración de agente. La comprobación de `--help` usa además un
   `process_failed`, `response_too_large`, `response_missing`,
   `response_not_regular`, `response_read_failed`, `response_envelope_invalid`,
   `opencode_image_too_large`, `opencode_images_total_too_large`,
-  `opencode_request_too_large`, `opencode_contract_invalid` y los códigos
-  estáticos de `AnalysisError`. Los errores de contrato OpenCode solo contienen
-  códigos, límites o motivos estáticos; nunca contexto, imágenes, Base64, rutas
-  ni modelos recibidos.
+  `opencode_request_too_large`, `opencode_contract_invalid`,
+  `opencode_response_invalid` y los códigos estáticos de `AnalysisError`. Los
+  errores de contrato y de respuesta OpenCode solo contienen códigos, límites o
+  motivos estáticos; nunca contexto, imágenes, Base64, rutas, IDs de
+  sesión/mensaje, texto de respuesta ni proveedores/modelos recibidos.
 - Razones estáticas de `response_envelope_invalid`: `empty_stdout`,
   `invalid_line`, `event_not_object`, `missing_event_type`, `duplicate_init`,
   `init_tools_invalid`, `init_tool_not_allowed`,
@@ -382,7 +386,7 @@ opción documentada que impida leer rutas absolutas del proyecto/secretos;
 cero herramientas de archivos/comandos/red/escritorio y **Codex sigue
 bloqueado**.
 
-### OpenCode 2.6.7 — contrato HTTP offline (sin adaptador)
+### OpenCode 2.6.7 — contrato y respuestas HTTP offline (sin adaptador)
 
 `opencode run --help` no ofrece ninguna opción de herramientas/desactivación
 global ni un modo de configuración estricto. La documentación pública oficial
@@ -424,6 +428,87 @@ de la petición HTTP 2.6.7 validada en el arnés aislado:
 - `Debug` del contrato solo muestra contadores/longitudes, nunca contenido.
 - Sin transporte, proceso, socket ni red: no existe ruta de ejecución real ni
   cambio en la disponibilidad del proveedor `opencode` en el backend.
+
+Interpretación estricta de respuestas (`src/opencode_response.rs`, también
+offline y sin transporte):
+
+- `parse_session_response(body) -> Result<OpenCodeSession, RunnerError>` exige
+  sobre estricto `{data:{id:"ses_..."}}` (hasta 64 KiB); el ID debe ser ASCII
+  seguro con prefijo `ses_`, no vacío y de hasta 128 caracteres. Se admiten
+  campos extra dentro de `data`, no en la raíz.
+- `parse_prompt_response(body, session) -> Result<OpenCodeTurn, RunnerError>`
+  exige `{data:{id, type:"user", sessionID}}` (hasta 128 MiB) con `sessionID`
+  idéntico al de la sesión creada, `type == "user"` y `role == "user"` si está
+  presente. `id` puede ser el mensaje `msg_...` o un recibo `inb_...` de la
+  admisión (forma usada por el mock compatible del arnés). Los sondeos reales
+  no imprimieron los valores concretos de esta respuesta; el vínculo
+  `sessionID`/tipo/rol se trata como requisito de contrato y se cubre con
+  fixtures sintéticos. Si el ID es `msg_...`, el mensaje `user` de la página
+  debe tener exactamente ese ID; si es `inb_...`, se acepta el único mensaje
+  `user` `msg_...` de la página fresca de tres elementos.
+- `interpret_messages_response(body, turn, approved) ->
+  Result<OpenCodeValidatedResponse, RunnerError>` interpreta la página
+  observada `{data:[idle, assistant, user], cursor:{previous,next}}` (hasta
+  128 MiB, `previous`/`next` cadenas de hasta 4096 bytes o `null`) en orden
+  descendente estricto, con exactamente tres mensajes de IDs `msg_...` únicos:
+  - `idle`: `time.created` entero, resultado de éxito exacto
+    `succeeded`, `completed` o `success`, y `error` ausente o `null`;
+    cualquier otro resultado o error no nulo se rechaza (`idle_failed`).
+  - `assistant`: `time.created`/`completed` enteros con
+    `completed >= created`, `agent == "trace-analysis"`, `model` con
+    `providerID`/`id` y `variant` opcional válidos, `finish == "stop"`, sin
+    `error` no nulo, y `1..=64` partes de contenido; cada parte debe ser
+    exactamente `{type:"text", text}`. Cualquier parte de herramienta se
+    rechaza como `assistant_tool_part` y otras partes no texto como
+    `assistant_non_text_part`; el texto concatenado no puede superar 64 KiB
+    (`OPENCODE_HTTP_MAX_ASSISTANT_TEXT_BYTES`, error `response_too_large`).
+  - `user`: ID de mensaje `msg_...` vinculado al turno, `time.created`,
+    `text` no vacío y `files` opcional como array de hasta 16 objetos.
+  - Si un mensaje incluye `role`, debe coincidir con su tipo
+    (`idle`/`assistant`/`user`); si incluye `sessionID`, debe coincidir con el
+    de la sesión. Los mensajes reales observados no incluían `sessionID`; los
+    campos desconocidos en cualquier mensaje se rechazan.
+- El JSON de las tres respuestas se parsea con rechazo de claves duplicadas
+  (también anidadas) y datos posteriores; el texto JSON del asistente se
+  reparsea estrictamente para rechazar claves duplicadas
+  (`assistant_duplicate_json_key`) antes de delegar en
+  `ApprovedAnalysis::validate_response_json`. Así se validan el esquema
+  `ModelResponse`, sus límites, sus citas exactas contra `evidence_index` y la
+  coherencia con el contexto aprobado, propagando los códigos estáticos de
+  `trace-analysis` (`invalid_response_json`, `invalid_response`,
+  `unknown_evidence_id`).
+- `OpenCodeValidatedResponse` expone `response()`, `session_id()`, `turn_id()`
+  (ID del mensaje `user` de la página), `assistant_message_id()`,
+  `provider_id()`, `model_id()`, `citations()` y `response_bytes()`. Su `Debug`
+  solo muestra longitudes y contadores; los `Debug` de sesión y turno tampoco
+  exponen IDs.
+- Errores estáticos nuevos: `opencode_response_invalid` con motivos como
+  `invalid_json`, `invalid_session_response`, `invalid_session_id`,
+  `invalid_prompt_response`, `invalid_turn_id`, `prompt_role_mismatch`,
+  `session_mismatch`, `invalid_messages_envelope`, `invalid_cursor`,
+  `incomplete_messages`, `extra_messages`, `duplicate_message`,
+  `duplicate_message_id`, `ambiguous_message_order`, `invalid_message`,
+  `invalid_message_role`, `invalid_message_id`,
+  `unexpected_message_field`, `wrong_message_role`, `invalid_idle_time`,
+  `idle_failed`, `invalid_user_time`, `invalid_user_message`, `turn_mismatch`,
+  `assistant_incomplete`, `assistant_failed`, `agent_mismatch`,
+  `invalid_assistant_model`, `assistant_invalid_content`,
+  `assistant_content_too_large`, `assistant_invalid_part`,
+  `assistant_tool_part`, `assistant_non_text_part` y
+  `assistant_duplicate_json_key`. Los cuerpos excesivos y el texto excesivo
+  usan `response_too_large` con el máximo estático correspondiente. Ningún
+  error o `Debug` incluye texto libre, IDs, Base64, rutas ni proveedor/modelo.
+- Límites públicos: 64 KiB para sesión
+  (`OPENCODE_HTTP_MAX_SESSION_RESPONSE_BYTES`), 128 MiB para prompt y mensajes
+  (`OPENCODE_HTTP_MAX_PROMPT_RESPONSE_BYTES`,
+  `OPENCODE_HTTP_MAX_MESSAGES_RESPONSE_BYTES`), 64 partes
+  (`OPENCODE_HTTP_MAX_ASSISTANT_PARTS`) y 64 KiB de texto final
+  (`OPENCODE_HTTP_MAX_ASSISTANT_TEXT_BYTES`). Los límites de 128 MiB cubren el
+  eco del prompt y adjuntos Base64 en las respuestas observadas.
+- Alcance: solo interpretación de cuerpos ya recibidos; no hay cliente HTTP,
+  socket, proceso, modelo, red, Docker, escritorio, reintentos, espera ni
+  borrado de sesión. El backend mantiene `opencode` bloqueado y no se tocó su
+  disponibilidad.
 
 ## Seguridad, privacidad y limitaciones
 
@@ -526,7 +611,12 @@ Cobertura:
 - Codex: bloqueo siempre, motivo actualizado con evidencia `features list` /
   `debug prompt-input`, perfil simulado de pruebas;
 - OpenCode: contrato offline con paridad de configuración, sesión, prompt,
-  PNG inline, límites y errores negativos; sin adaptador ni transporte;
+  PNG inline, límites y errores negativos; interpretación estricta de
+  respuestas de sesión, prompt y página `[idle, assistant, user]`, vínculos de
+  sesión/turno/rol, rechazo de claves duplicadas, herramientas, respuestas
+  incompletas/duplicadas/ambiguas/fallidas/excesivas y validación real de
+  `ModelResponse`/citas contra `ApprovedAnalysis`, con fixtures sintéticos y
+  errores sin datos libres; sin adaptador ni transporte;
 - validación de citas/campos mediante `trace-analysis` y límites públicos.
 
 ## Archivos del crate
@@ -535,6 +625,7 @@ Cobertura:
 | --- | --- |
 | `src/lib.rs` | Documentación y reexportaciones públicas |
 | `src/opencode.rs` | Contrato HTTP offline OpenCode 2.6.7 (sin transporte) |
+| `src/opencode_response.rs` | Interpretación estricta offline de respuestas HTTP OpenCode |
 | `src/limits.rs` | Versiones verificadas, constantes y `RunLimits` |
 | `src/error.rs` | `RunnerError` con códigos estáticos |
 | `src/executable.rs` | Selección/verificación nativa y SHA-256 de Claude/Codex |
@@ -547,6 +638,7 @@ Cobertura:
 | `tests/common/mod.rs` | Exportación sintética real y compilación de procesos simulados |
 | `tests/claude_contract.rs` | Pruebas públicas/end-to-end del adaptador Claude |
 | `tests/opencode_contract.rs` | Paridad y negativos offline del contrato HTTP OpenCode |
+| `tests/opencode_response.rs` | Pruebas positivas/negativas de respuestas HTTP OpenCode |
 | `tests/runner_contract.rs` | Pruebas de contrato de aprobación, Codex bloqueado y límites |
 | `tests/support/fake_claude.rs` | Proceso nativo sintético para Claude |
 | `tests/support/fake_codex.rs` | Proceso nativo sintético para el perfil Codex bloqueado |

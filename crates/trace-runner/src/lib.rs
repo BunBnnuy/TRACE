@@ -35,12 +35,18 @@
 //!    restantes aun desactivando las funciones indicadas. Devuelve siempre
 //!    [`RunnerError::RestrictedModeUnavailable`] antes de crear temporales o
 //!    lanzar procesos.
-//! 5. **OpenCode 2.6.7: contrato HTTP offline, sin adaptador ni proveedor
-//!    habilitado.** [`OpenCodeHttpContract`] construye únicamente los cuerpos
-//!    JSON validados por el arnés (configuración sin herramientas, sesión y
-//!    prompt con PNG inline acotado) a partir de [`ApprovedAnalysis`]. No hay
-//!    transporte HTTP, proceso, ejecución real ni disponibilidad de proveedor
-//!    en producción hasta resolver el aislamiento.
+//! 5. **OpenCode 2.6.7: contrato HTTP y respuestas estrictas offline, sin
+//!    adaptador ni proveedor habilitado.** [`OpenCodeHttpContract`] construye
+//!    únicamente los cuerpos JSON validados por el arnés (configuración sin
+//!    herramientas, sesión y prompt con PNG inline acotado) a partir de
+//!    [`ApprovedAnalysis`]. [`parse_session_response`],
+//!    [`parse_prompt_response`] e [`interpret_messages_response`] interpretan
+//!    las respuestas observadas (sesión, admisión de turno y página de
+//!    mensajes `[idle, assistant, user]`), exigen un único asistente correcto
+//!    sin herramientas, estados completos y JSON sin claves duplicadas, y
+//!    validan la respuesta `ModelResponse` y sus citas contra
+//!    [`ApprovedAnalysis`]. No hay transporte HTTP, proceso, ejecución real ni
+//!    disponibilidad de proveedor en producción hasta resolver el aislamiento.
 //! 6. El conducto de proceso es código de producción reutilizable entre
 //!    adaptadores: sin shell, con `CREATE_NO_WINDOW` y job object de Windows
 //!    (`win32job`, API segura) que termina el árbol de procesos al cancelar,
@@ -60,8 +66,11 @@
 //!   `stdout` es 1 MiB por defecto y 2 MiB máximo para acomodar la respuesta
 //!   repetida en `assistant`/`result` sin perder cotas duras.
 //! - [`RunnerError`] usa códigos y mensajes estáticos; no incluye contenido de
-//!   evidencia, respuestas, IDs inventados, rutas locales ni salida del
-//!   proceso.
+//!   evidencia, respuestas, IDs inventados, rutas locales, IDs de sesión o
+//!   mensaje, proveedores/modelos ni salida del proceso. Las respuestas
+//!   OpenCode inválidas usan `opencode_response_invalid` con motivos estáticos;
+//!   los excesos usan `response_too_large` y la validación delegada en
+//!   `trace-analysis` conserva sus códigos estáticos.
 //! - [`RunOutcome`] implementa `Debug` mostrando solo [`RunMetadata`].
 //! - No se escribe ningún registro en disco.
 //!
@@ -76,6 +85,7 @@ mod claude;
 mod error;
 mod executable;
 mod opencode;
+mod opencode_response;
 mod plan;
 mod process;
 mod runner;
@@ -97,6 +107,12 @@ pub use opencode::{
     OPENCODE_AGENT_SYSTEM_PROMPT, OPENCODE_ANALYSIS_PROMPT, OPENCODE_HTTP_MAX_ATTACHMENT_BYTES,
     OPENCODE_HTTP_MAX_PROMPT_BYTES, OPENCODE_HTTP_MAX_TOTAL_IMAGE_BYTES,
     OPENCODE_MEDIA_MAX_BASE64_BYTES, OPENCODE_MEDIA_MAX_DIMENSION, VERIFIED_OPENCODE_HTTP_VERSION,
+};
+pub use opencode_response::{
+    interpret_messages_response, parse_prompt_response, parse_session_response, OpenCodeSession,
+    OpenCodeTurn, OpenCodeValidatedResponse, OPENCODE_HTTP_MAX_ASSISTANT_PARTS,
+    OPENCODE_HTTP_MAX_ASSISTANT_TEXT_BYTES, OPENCODE_HTTP_MAX_MESSAGES_RESPONSE_BYTES,
+    OPENCODE_HTTP_MAX_PROMPT_RESPONSE_BYTES, OPENCODE_HTTP_MAX_SESSION_RESPONSE_BYTES,
 };
 pub use plan::{
     codex_isolation_capability, IsolationCapability, BLOCKED_REASON, RESPONSE_JSON_SCHEMA,
