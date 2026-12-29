@@ -137,7 +137,11 @@ button:disabled {
   flex-direction: column;
   min-height: 0;
   padding: 22px 20px 16px;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-color: rgba(194, 220, 224, 0.32) transparent;
+  scrollbar-width: thin;
   color: #e9f3f4;
   background:
     radial-gradient(130% 52% at 0% 0%, #193642 0%, rgba(25, 54, 66, 0) 60%),
@@ -174,6 +178,24 @@ button:disabled {
 .sidebar > * {
   position: relative;
   z-index: 1;
+  flex-shrink: 0;
+}
+
+.sidebar::-webkit-scrollbar {
+  width: 8px;
+}
+
+.sidebar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.sidebar::-webkit-scrollbar-thumb {
+  background: rgba(194, 220, 224, 0.24);
+  border-radius: 999px;
+}
+
+.sidebar::-webkit-scrollbar-thumb:hover {
+  background: rgba(194, 220, 224, 0.42);
 }
 
 .brand {
