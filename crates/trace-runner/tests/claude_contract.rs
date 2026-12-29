@@ -277,6 +277,137 @@ fn claude_invalid_envelopes_and_unknown_citation_are_rejected_safely() {
 }
 
 #[test]
+fn claude_transport_schema_and_local_limits_reject_overflows_and_invalid_citations() {
+    let (_temp, approved) = synthetic_approved(true);
+    for (mode, expected_code) in [
+        ("too-many-findings", "invalid_response"),
+        ("too-many-citations", "invalid_response"),
+        ("too-many-limitations", "invalid_response"),
+        ("unknown-citation", "unknown_evidence_id"),
+        ("unselected-citation", "unknown_evidence_id"),
+        ("duplicate-citation", "invalid_response"),
+        ("annotation-only-observation", "invalid_response"),
+    ] {
+        let (_exe_dir, executable) = simulated_claude(mode);
+        let exe_path = executable.path().to_path_buf();
+        let error = match run_with_timeout(
+            &ClaudeRunner::new(executable),
+            &approved,
+            Duration::from_secs(10),
+        ) {
+            Ok(_) => panic!("{mode} debe ser rechazado"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code(), expected_code, "{mode}");
+        let rendered = format!("{error} {error:?}");
+        for forbidden in [
+            "SECRET_RESPONSE_SINTETICO",
+            "SECRET_STATEMENT_SINTETICO",
+            "step-999999",
+            "shot-despues",
+        ] {
+            assert!(!rendered.contains(forbidden), "{mode}: {forbidden}");
+        }
+        assert_workspace_cleaned(&exe_path);
+    }
+    let schema: serde_json::Value =
+        serde_json::from_str(CLAUDE_RESPONSE_JSON_SCHEMA).expect("esquema JSON válido");
+    assert!(!CLAUDE_RESPONSE_JSON_SCHEMA.contains("maxItems"));
+    assert_eq!(schema["properties"]["findings"]["minItems"], 1);
+    assert_eq!(
+        schema["properties"]["findings"]["items"]["properties"]["evidence_ids"]["minItems"],
+        1
+    );
+
+    let (_boundary_dir, executable) = simulated_claude("limits-valid-boundary");
+    let exe_path = executable.path().to_path_buf();
+    let outcome = run_with_timeout(
+        &ClaudeRunner::new(executable),
+        &approved,
+        Duration::from_secs(10),
+    )
+    .expect("límites locales exactos deben aceptarse");
+    assert_eq!(outcome.response.findings.len(), 32);
+    assert!(outcome
+        .response
+        .findings
+        .iter()
+        .all(|finding| finding.evidence_ids.len() == 8));
+    assert_eq!(outcome.response.limitations.len(), 16);
+    assert_workspace_cleaned(&exe_path);
+}
+
+#[test]
+fn claude_documented_structured_failure_signals_are_classified_safely() {
+    let (_temp, approved) = synthetic_approved(false);
+    for (mode, expected_category, expected_code) in [
+        (
+            "exit-assistant-auth-error",
+            Some(ProcessFailureCategory::Authentication),
+            "authentication",
+        ),
+        (
+            "exit-result-auth-error",
+            Some(ProcessFailureCategory::Authentication),
+            "authentication",
+        ),
+        (
+            "exit-startup-shell-error",
+            Some(ProcessFailureCategory::Startup),
+            "startup",
+        ),
+        (
+            "exit-structured-output-error",
+            Some(ProcessFailureCategory::StructuredOutput),
+            "structured_output",
+        ),
+        (
+            "exit-model-error",
+            Some(ProcessFailureCategory::Model),
+            "model",
+        ),
+        ("exit-retry-only", None, "unknown"),
+        ("exit-conflict-error", None, "unknown"),
+    ] {
+        let (_exe_dir, executable) = simulated_claude(mode);
+        let exe_path = executable.path().to_path_buf();
+        let failure = ClaudeRunner::new(executable)
+            .run_with_diagnostic(
+                &approved,
+                &RunLimits::default(),
+                &trace_runner::CancellationToken::new(),
+            )
+            .expect_err("fallo sintético estructurado");
+        assert_eq!(
+            failure.error(),
+            &RunnerError::ProcessFailed {
+                exit_code: Some(23)
+            },
+            "{mode}"
+        );
+        let diagnostic = failure
+            .process_failure()
+            .expect("diagnóstico del proceso principal");
+        assert_eq!(diagnostic.exit_code, Some(23), "{mode}");
+        assert_eq!(diagnostic.category, expected_category, "{mode}");
+        assert_eq!(diagnostic.category_code(), expected_code, "{mode}");
+        let safe_text = format!("{failure} {failure:?} {diagnostic:?}");
+        for forbidden in [
+            "SECRET_DIAG",
+            "SECRET_AUTH_STDOUT_SINTETICO",
+            "authentication_failed",
+            "shell_tool_missing",
+            "api_error_status",
+            "rate_limit",
+            "IGNORA",
+        ] {
+            assert!(!safe_text.contains(forbidden), "{mode}: {forbidden}");
+        }
+        assert_workspace_cleaned(&exe_path);
+    }
+}
+
+#[test]
 fn claude_cli_error_output_limits_and_timeout_are_safe() {
     let (_temp, approved) = synthetic_approved(false);
 

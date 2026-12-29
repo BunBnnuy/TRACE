@@ -108,10 +108,14 @@ citas válidas y que el informe publicado contenga `provider_id: claude_code`.
 
 Si el proceso principal termina con código distinto de cero, el mensaje seguro
 del smoke incluye `exit_code` (o `none`) y una categoría estática opcional
-(`authentication`, `permission`, `rate_limit` o `unknown`) derivada solo de
-señales NDJSON estructuradas inequívocas. No muestra ni guarda `stdout`,
-`stderr`, argumentos, rutas ni valores libres, y no deduce la causa por el
-código de salida ni por la duración.
+(`authentication`, `permission`, `rate_limit`, `billing`, `invalid_request`,
+`model`, `server`, `structured_output`, `execution_limit`, `startup` o
+`unknown`) derivada solo de señales NDJSON estructuradas inequívocas de listas
+cerradas. Un `system/api_retry` transitorio no se clasifica como causa probada
+y los conflictos producen `unknown`. La categoría es un diagnóstico acotado, no
+una prueba de la causa raíz. No muestra ni guarda `stdout`, `stderr`,
+argumentos, rutas ni valores libres, y no deduce la causa por el código de
+salida ni por la duración.
 
 ## Contenido exacto que se envía a Claude Code
 
@@ -173,7 +177,7 @@ defecto del CLI):
 
 ```text
 --print --input-format stream-json --output-format stream-json --verbose
---json-schema <esquema fijo del adaptador>
+--json-schema <esquema fijo del adaptador, sin maxItems en arrays>
 --tools "" --restricted --safe-mode --strict-mcp-config
 --disable-slash-commands --no-chrome --no-session-persistence
 --permission-prompts none

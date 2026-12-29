@@ -100,8 +100,11 @@ pub const CLAUDE_INHERITED_ENV_VARS: &[&str] = &[
 ///
 /// No declara `$schema` de una versión posterior a draft-07 porque el
 /// validador de salida estructurada de Claude Code rechaza esquemas que
-/// declaren versiones más nuevas. Las cotas coinciden con `trace-analysis`;
-/// las citas se validan siempre después con
+/// declaren versiones más nuevas. Tampoco incluye `maxItems` en arrays porque
+/// la API de salida estructurada no admite restricciones de array más allá de
+/// `minItems` con valores 0 o 1. Las cotas locales de 32 hallazgos, 8 citas por
+/// hallazgo y 16 limitaciones, junto con las longitudes máximas, se conservan y
+/// se aplican siempre después con
 /// [`ApprovedAnalysis::validate_response_json`].
 pub const CLAUDE_RESPONSE_JSON_SCHEMA: &str = r#"{
   "type": "object",
@@ -112,7 +115,6 @@ pub const CLAUDE_RESPONSE_JSON_SCHEMA: &str = r#"{
     "findings": {
       "type": "array",
       "minItems": 1,
-      "maxItems": 32,
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -123,7 +125,6 @@ pub const CLAUDE_RESPONSE_JSON_SCHEMA: &str = r#"{
           "evidence_ids": {
             "type": "array",
             "minItems": 1,
-            "maxItems": 8,
             "items": { "type": "string", "minLength": 1 }
           }
         }
@@ -131,7 +132,6 @@ pub const CLAUDE_RESPONSE_JSON_SCHEMA: &str = r#"{
     },
     "limitations": {
       "type": "array",
-      "maxItems": 16,
       "items": { "type": "string", "minLength": 1, "maxLength": 500 }
     }
   }
@@ -197,16 +197,32 @@ impl fmt::Display for ClaudeEffort {
 /// Categoría estática opcional de un fallo del proceso principal.
 ///
 /// Solo se asigna cuando la salida estructurada del proceso contiene una señal
-/// inequívoca permitida; nunca se deriva de la duración, del código de salida
-/// ni de texto libre.
+/// inequívoca de una lista cerrada; nunca se deriva de la duración, del código
+/// de salida, de `stderr` ni de texto libre. Un `system/api_retry` transitorio
+/// no se considera prueba de la causa final. Si dos señales estructuradas
+/// reconocidas discrepan, el resultado es `None` (`unknown`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessFailureCategory {
-    /// Señal estructurada `authentication_error`.
+    /// Señal estructurada de autenticación o credenciales.
     Authentication,
-    /// Señal estructurada `permission_error`.
+    /// Señal estructurada de permiso o autorización.
     Permission,
-    /// Señal estructurada `rate_limit_error`.
+    /// Señal estructurada de límite de tasa o cuota.
     RateLimit,
+    /// Señal estructurada de facturación o cuenta suspendida.
+    Billing,
+    /// Señal estructurada de petición inválida o límite de petición/salida.
+    InvalidRequest,
+    /// Señal estructurada de modelo no disponible o error de modelo.
+    Model,
+    /// Señal estructurada de error de servidor o sobrecarga.
+    Server,
+    /// Señal estructurada de salida estructurada agotada.
+    StructuredOutput,
+    /// Señal estructurada de límite de turnos o presupuesto.
+    ExecutionLimit,
+    /// Señal estructurada de fallo de arranque de Claude Code.
+    Startup,
 }
 
 impl ProcessFailureCategory {
@@ -216,6 +232,13 @@ impl ProcessFailureCategory {
             Self::Authentication => "authentication",
             Self::Permission => "permission",
             Self::RateLimit => "rate_limit",
+            Self::Billing => "billing",
+            Self::InvalidRequest => "invalid_request",
+            Self::Model => "model",
+            Self::Server => "server",
+            Self::StructuredOutput => "structured_output",
+            Self::ExecutionLimit => "execution_limit",
+            Self::Startup => "startup",
         }
     }
 }
@@ -489,9 +512,45 @@ impl ClaudeRunner {
     }
 }
 
+#[derive(Default)]
+struct FailureClassification {
+    category: Option<ProcessFailureCategory>,
+    ambiguous: bool,
+}
+
+impl FailureClassification {
+    fn record(&mut self, found: ProcessFailureCategory) {
+        match self.category {
+            Some(existing) if existing != found => self.ambiguous = true,
+            None => self.category = Some(found),
+            Some(_) => {}
+        }
+    }
+
+    fn mark_ambiguous(&mut self) {
+        self.ambiguous = true;
+    }
+
+    fn merge(&mut self, other: Self) {
+        if other.ambiguous {
+            self.mark_ambiguous();
+        }
+        if let Some(found) = other.category {
+            self.record(found);
+        }
+    }
+
+    fn finish(self) -> Option<ProcessFailureCategory> {
+        if self.ambiguous {
+            None
+        } else {
+            self.category
+        }
+    }
+}
+
 fn classify_process_failure(stdout: &[u8]) -> Option<ProcessFailureCategory> {
-    let mut category: Option<ProcessFailureCategory> = None;
-    let mut ambiguous = false;
+    let mut classification = FailureClassification::default();
     for raw_line in stdout.split(|byte| *byte == b'\n') {
         let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         if line.is_empty() {
@@ -500,43 +559,206 @@ fn classify_process_failure(stdout: &[u8]) -> Option<ProcessFailureCategory> {
         let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
-        let is_error_event = match object.get("type").and_then(Value::as_str) {
-            Some("error") => true,
-            Some("result") => object.get("is_error").and_then(Value::as_bool) == Some(true),
-            _ => false,
-        };
-        if !is_error_event {
-            continue;
-        }
-        let observed = object
-            .get("error")
-            .and_then(Value::as_object)
-            .and_then(|error| error.get("type"))
-            .and_then(Value::as_str)
-            .and_then(known_failure_category);
-        match observed {
-            Some(found) => match category {
-                Some(existing) if existing != found => ambiguous = true,
-                None => category = Some(found),
-                Some(_) => {}
-            },
-            None => ambiguous = true,
+        match object.get("type").and_then(Value::as_str) {
+            Some("error") => classify_legacy_error_event(&object, &mut classification),
+            Some("assistant") => classify_assistant_event(&object, &mut classification),
+            Some("result") => classify_result_event(&object, &mut classification),
+            // `system/api_retry` (y cualquier otro evento de sistema) es un
+            // aviso transitorio o de ciclo de vida: no prueba la causa final.
+            _ => {}
         }
     }
-    if ambiguous {
-        None
-    } else {
-        category
+    classification.finish()
+}
+
+fn classify_legacy_error_event(
+    object: &Map<String, Value>,
+    classification: &mut FailureClassification,
+) {
+    let observed = object
+        .get("error")
+        .and_then(Value::as_object)
+        .and_then(|error| error.get("type"))
+        .and_then(Value::as_str)
+        .and_then(error_object_category);
+    match observed {
+        Some(found) => classification.record(found),
+        None => classification.mark_ambiguous(),
     }
 }
 
-fn known_failure_category(error_type: &str) -> Option<ProcessFailureCategory> {
+fn classify_assistant_event(
+    object: &Map<String, Value>,
+    classification: &mut FailureClassification,
+) {
+    match object.get("error") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(error)) => match official_error_category(error) {
+            Some(found) => classification.record(found),
+            None => classification.mark_ambiguous(),
+        },
+        Some(_) => classification.mark_ambiguous(),
+    }
+}
+
+fn classify_result_event(object: &Map<String, Value>, classification: &mut FailureClassification) {
+    if object.get("is_error").and_then(Value::as_bool) != Some(true) {
+        return;
+    }
+
+    let mut result = FailureClassification::default();
+
+    if let Some(error) = object.get("error") {
+        if !error.is_null() {
+            let observed = error
+                .as_object()
+                .and_then(|error| error.get("type"))
+                .and_then(Value::as_str)
+                .and_then(error_object_category);
+            match observed {
+                Some(found) => result.record(found),
+                None => result.mark_ambiguous(),
+            }
+        }
+    }
+
+    if let Some(subtype) = object.get("subtype") {
+        if !subtype.is_null() {
+            match subtype.as_str() {
+                Some("success" | "error_during_execution") => {}
+                Some("error_max_turns" | "error_max_budget_usd") => {
+                    result.record(ProcessFailureCategory::ExecutionLimit);
+                }
+                Some("error_max_structured_output_retries") => {
+                    result.record(ProcessFailureCategory::StructuredOutput);
+                }
+                Some(_) | None => result.mark_ambiguous(),
+            }
+        }
+    }
+
+    if let Some(reason) = object.get("terminal_reason") {
+        if !reason.is_null() {
+            match reason.as_str() {
+                Some("model_error") => result.record(ProcessFailureCategory::Model),
+                Some("prompt_too_long" | "image_error") => {
+                    result.record(ProcessFailureCategory::InvalidRequest);
+                }
+                Some("max_turns" | "budget_exhausted") => {
+                    result.record(ProcessFailureCategory::ExecutionLimit);
+                }
+                Some("structured_output_retry_exhausted") => {
+                    result.record(ProcessFailureCategory::StructuredOutput);
+                }
+                Some(
+                    "api_error"
+                    | "completed"
+                    | "tool_deferred"
+                    | "aborted_streaming"
+                    | "aborted_tools"
+                    | "hook_stopped"
+                    | "stop_hook_prevented"
+                    | "background_requested"
+                    | "blocking_limit"
+                    | "rapid_refill_breaker"
+                    | "malformed_tool_use_exhausted"
+                    | "tool_deferred_unavailable"
+                    | "turn_setup_failed",
+                ) => {}
+                Some(_) | None => result.mark_ambiguous(),
+            }
+        }
+    }
+
+    if let Some(status) = object.get("api_error_status") {
+        if !status.is_null() {
+            match status.as_i64().and_then(api_status_category) {
+                Some(found) => result.record(found),
+                None => result.mark_ambiguous(),
+            }
+        }
+    }
+
+    if let Some(reason) = object.get("startup_failure_reason") {
+        if !reason.is_null() {
+            match reason.as_str() {
+                Some(reason) if is_documented_startup_failure_reason(reason) => {
+                    result.record(ProcessFailureCategory::Startup);
+                }
+                _ => result.mark_ambiguous(),
+            }
+        }
+    }
+
+    classification.merge(result);
+}
+
+fn official_error_category(error: &str) -> Option<ProcessFailureCategory> {
+    match error {
+        "authentication_failed" | "cloud_credential_error" => {
+            Some(ProcessFailureCategory::Authentication)
+        }
+        "oauth_org_not_allowed" => Some(ProcessFailureCategory::Permission),
+        "account_on_hold" | "billing_error" => Some(ProcessFailureCategory::Billing),
+        "rate_limit" => Some(ProcessFailureCategory::RateLimit),
+        "invalid_request" | "max_output_tokens" => Some(ProcessFailureCategory::InvalidRequest),
+        "model_not_found" => Some(ProcessFailureCategory::Model),
+        "server_error" | "overloaded" => Some(ProcessFailureCategory::Server),
+        // `unknown` y cualquier valor fuera de la lista cerrada no clasifican.
+        _ => None,
+    }
+}
+
+fn error_object_category(error_type: &str) -> Option<ProcessFailureCategory> {
     match error_type {
         "authentication_error" => Some(ProcessFailureCategory::Authentication),
         "permission_error" => Some(ProcessFailureCategory::Permission),
         "rate_limit_error" => Some(ProcessFailureCategory::RateLimit),
+        other => official_error_category(other),
+    }
+}
+
+fn api_status_category(status: i64) -> Option<ProcessFailureCategory> {
+    match status {
+        400 | 413 | 422 => Some(ProcessFailureCategory::InvalidRequest),
+        401 => Some(ProcessFailureCategory::Authentication),
+        402 => Some(ProcessFailureCategory::Billing),
+        403 => Some(ProcessFailureCategory::Permission),
+        404 => Some(ProcessFailureCategory::Model),
+        429 => Some(ProcessFailureCategory::RateLimit),
+        500 | 502 | 503 | 504 | 529 => Some(ProcessFailureCategory::Server),
         _ => None,
     }
+}
+
+fn is_documented_startup_failure_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "org_pin_api_key_conflict"
+            | "provider_not_allowed"
+            | "org_verify_failed"
+            | "org_pin_mismatch"
+            | "managed_settings_invalid"
+            | "remote_settings_required_unavailable"
+            | "gateway_signin_required"
+            | "gateway_access_denied"
+            | "proxy_invalid"
+            | "temp_dir_unusable"
+            | "cwd_unavailable"
+            | "shell_tool_missing"
+            | "session_held_by_background"
+            | "worktree_resume_refused"
+            | "worktree_unverified"
+            | "cli_version_too_old"
+            | "bypass_root"
+            | "initialize_not_first"
+            | "initialize_fields_not_delivered"
+            | "org_config_required_unavailable"
+            | "org_config_refused"
+            | "sandbox_required_unavailable"
+            | "config_file_invalid"
+            | "sideload_flags_disabled"
+    )
 }
 
 /// Valida estáticamente un identificador de modelo opcional para Claude Code.
@@ -1084,6 +1306,17 @@ mod tests {
             serde_json::from_str(&args[schema_index + 1]).expect("esquema JSON válido");
         assert!(schema.get("$schema").is_none());
         assert_eq!(schema["additionalProperties"], json!(false));
+        assert!(!args[schema_index + 1].contains("maxItems"));
+        assert_eq!(schema["properties"]["findings"]["minItems"], json!(1));
+        assert_eq!(
+            schema["properties"]["findings"]["items"]["properties"]["evidence_ids"]["minItems"],
+            json!(1)
+        );
+        assert_eq!(schema["properties"]["summary"]["maxLength"], json!(4000));
+        assert_eq!(
+            schema["properties"]["limitations"]["items"]["maxLength"],
+            json!(500)
+        );
 
         let minimal = build_claude_args(None, None);
         assert!(!minimal.iter().any(|arg| arg == "--model"));
@@ -1327,6 +1560,45 @@ mod tests {
     }
 
     #[test]
+    fn claude_transport_schema_omits_unsupported_array_bounds_only() {
+        let schema: Value =
+            serde_json::from_str(CLAUDE_RESPONSE_JSON_SCHEMA).expect("esquema JSON válido");
+        assert!(!CLAUDE_RESPONSE_JSON_SCHEMA.contains("maxItems"));
+        assert_eq!(schema["additionalProperties"], json!(false));
+        assert_eq!(
+            schema["required"],
+            json!(["summary", "findings", "limitations"])
+        );
+        assert_eq!(schema["properties"]["findings"]["minItems"], json!(1));
+        assert!(schema["properties"]["findings"].get("maxItems").is_none());
+        assert_eq!(
+            schema["properties"]["findings"]["items"]["required"],
+            json!(["statement", "kind", "evidence_ids"])
+        );
+        assert_eq!(
+            schema["properties"]["findings"]["items"]["properties"]["evidence_ids"]["minItems"],
+            json!(1)
+        );
+        assert!(
+            schema["properties"]["findings"]["items"]["properties"]["evidence_ids"]
+                .get("maxItems")
+                .is_none()
+        );
+        assert!(schema["properties"]["limitations"]
+            .get("maxItems")
+            .is_none());
+        assert_eq!(schema["properties"]["summary"]["maxLength"], json!(4000));
+        assert_eq!(
+            schema["properties"]["findings"]["items"]["properties"]["statement"]["maxLength"],
+            json!(1000)
+        );
+        assert_eq!(
+            schema["properties"]["limitations"]["items"]["maxLength"],
+            json!(500)
+        );
+    }
+
+    #[test]
     fn failure_category_requires_unambiguous_structured_signal() {
         assert_eq!(
             classify_process_failure(
@@ -1367,6 +1639,188 @@ mod tests {
         assert_eq!(
             classify_process_failure(
                 b"{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\"}}\n{\"type\":\"error\",\"error\":{\"type\":\"other_error\"}}\n"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn failure_category_uses_documented_assistant_and_result_enums() {
+        for (error, expected) in [
+            (
+                "authentication_failed",
+                ProcessFailureCategory::Authentication,
+            ),
+            ("oauth_org_not_allowed", ProcessFailureCategory::Permission),
+            ("account_on_hold", ProcessFailureCategory::Billing),
+            ("billing_error", ProcessFailureCategory::Billing),
+            ("rate_limit", ProcessFailureCategory::RateLimit),
+            ("overloaded", ProcessFailureCategory::Server),
+            ("invalid_request", ProcessFailureCategory::InvalidRequest),
+            ("model_not_found", ProcessFailureCategory::Model),
+            ("server_error", ProcessFailureCategory::Server),
+            ("max_output_tokens", ProcessFailureCategory::InvalidRequest),
+            (
+                "cloud_credential_error",
+                ProcessFailureCategory::Authentication,
+            ),
+        ] {
+            let line = format!(
+                "{{\"type\":\"assistant\",\"error\":\"{error}\",\"message\":{{\"content\":\"texto libre\"}}}}\n"
+            );
+            assert_eq!(
+                classify_process_failure(line.as_bytes()),
+                Some(expected),
+                "assistant.error={error}"
+            );
+        }
+        assert_eq!(
+            classify_process_failure(b"{\"type\":\"assistant\",\"error\":\"unknown\"}\n"),
+            None
+        );
+        assert_eq!(
+            classify_process_failure(
+                b"{\"type\":\"assistant\",\"error\":\"authentication_error\"}\n"
+            ),
+            None
+        );
+
+        for (status, expected) in [
+            (400, ProcessFailureCategory::InvalidRequest),
+            (401, ProcessFailureCategory::Authentication),
+            (402, ProcessFailureCategory::Billing),
+            (403, ProcessFailureCategory::Permission),
+            (404, ProcessFailureCategory::Model),
+            (413, ProcessFailureCategory::InvalidRequest),
+            (422, ProcessFailureCategory::InvalidRequest),
+            (429, ProcessFailureCategory::RateLimit),
+            (500, ProcessFailureCategory::Server),
+            (502, ProcessFailureCategory::Server),
+            (503, ProcessFailureCategory::Server),
+            (504, ProcessFailureCategory::Server),
+            (529, ProcessFailureCategory::Server),
+        ] {
+            let line = format!(
+                "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"api_error_status\":{status}}}\n"
+            );
+            assert_eq!(
+                classify_process_failure(line.as_bytes()),
+                Some(expected),
+                "api_error_status={status}"
+            );
+        }
+
+        for (line, expected) in [
+            (
+                "{\"type\":\"result\",\"subtype\":\"error_max_structured_output_retries\",\"is_error\":true}\n",
+                Some(ProcessFailureCategory::StructuredOutput),
+            ),
+            (
+                "{\"type\":\"result\",\"subtype\":\"error_max_turns\",\"is_error\":true}\n",
+                Some(ProcessFailureCategory::ExecutionLimit),
+            ),
+            (
+                "{\"type\":\"result\",\"subtype\":\"error_max_budget_usd\",\"is_error\":true}\n",
+                Some(ProcessFailureCategory::ExecutionLimit),
+            ),
+            (
+                "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"terminal_reason\":\"model_error\"}\n",
+                Some(ProcessFailureCategory::Model),
+            ),
+            (
+                "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"terminal_reason\":\"prompt_too_long\"}\n",
+                Some(ProcessFailureCategory::InvalidRequest),
+            ),
+            (
+                "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"terminal_reason\":\"image_error\"}\n",
+                Some(ProcessFailureCategory::InvalidRequest),
+            ),
+            (
+                "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"terminal_reason\":\"structured_output_retry_exhausted\"}\n",
+                Some(ProcessFailureCategory::StructuredOutput),
+            ),
+            (
+                "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"terminal_reason\":\"max_turns\"}\n",
+                Some(ProcessFailureCategory::ExecutionLimit),
+            ),
+            (
+                "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"terminal_reason\":\"budget_exhausted\"}\n",
+                Some(ProcessFailureCategory::ExecutionLimit),
+            ),
+            (
+                "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"terminal_reason\":\"api_error\"}\n",
+                None,
+            ),
+            (
+                "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"terminal_reason\":\"api_error\",\"api_error_status\":401}\n",
+                Some(ProcessFailureCategory::Authentication),
+            ),
+            (
+                "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"startup_failure_reason\":\"shell_tool_missing\"}\n",
+                Some(ProcessFailureCategory::Startup),
+            ),
+            (
+                "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"startup_failure_reason\":\"cli_version_too_old\"}\n",
+                Some(ProcessFailureCategory::Startup),
+            ),
+            (
+                "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"startup_failure_reason\":\"config_file_invalid\"}\n",
+                Some(ProcessFailureCategory::Startup),
+            ),
+            (
+                "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"startup_failure_reason\":\"unknown_reason\"}\n",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                classify_process_failure(line.as_bytes()),
+                expected,
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn failure_category_ignores_transient_retries_and_unknown_conflicts() {
+        for line in [
+            "{\"type\":\"system\",\"subtype\":\"api_retry\",\"error\":\"authentication_failed\",\"error_status\":401}\n",
+            "{\"type\":\"system\",\"subtype\":\"api_retry\",\"error\":\"rate_limit\",\"error_status\":429}\n",
+            "{\"type\":\"system\",\"subtype\":\"api_retry\",\"error\":\"server_error\",\"error_status\":500}\n",
+        ] {
+            assert_eq!(classify_process_failure(line.as_bytes()), None, "{line}");
+        }
+        assert_eq!(
+            classify_process_failure(
+                b"{\"type\":\"system\",\"subtype\":\"api_retry\",\"error\":\"rate_limit\",\"error_status\":429}\n{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"api_error_status\":401}\n"
+            ),
+            Some(ProcessFailureCategory::Authentication)
+        );
+        assert_eq!(
+            classify_process_failure(
+                b"{\"type\":\"assistant\",\"error\":\"authentication_failed\"}\n{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"api_error_status\":429}\n"
+            ),
+            None
+        );
+        assert_eq!(
+            classify_process_failure(
+                b"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"api_error_status\":401,\"terminal_reason\":\"model_error\"}\n"
+            ),
+            None
+        );
+        for line in [
+            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"api_error_status\":418}\n",
+            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"api_error_status\":\"401\"}\n",
+            "{\"type\":\"result\",\"subtype\":\"unknown_subtype\",\"is_error\":true}\n",
+            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"terminal_reason\":\"unknown_reason\"}\n",
+            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"startup_failure_reason\":42}\n",
+            "{\"type\":\"assistant\",\"error\":\"rate_limit\"}\n{\"type\":\"assistant\",\"error\":\"other\"}\n",
+            "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"api_error_status\":401}\n",
+        ] {
+            assert_eq!(classify_process_failure(line.as_bytes()), None, "{line}");
+        }
+        assert_eq!(
+            classify_process_failure(
+                b"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"texto authentication_failed rate_limit\"}\n"
             ),
             None
         );

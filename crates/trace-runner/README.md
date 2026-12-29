@@ -220,17 +220,32 @@ La respuesta también se puede validar de forma independiente con
   `run`. `ClaudeRunFailure` expone `error()`/`into_error()` con el
   `RunnerError` existente y `process_failure() -> Option<ProcessFailureDiagnostic>`
   solo cuando falla el proceso principal. El diagnóstico contiene únicamente
-  `exit_code: Option<i32>` y `category: Option<ProcessFailureCategory>`
-  (`Authentication`, `Permission`, `RateLimit`); `category_code()` devuelve
-  `authentication`, `permission`, `rate_limit` o `unknown`. La categoría se
-  deriva solo de líneas NDJSON estructuradas de `stdout` con `type="error"` o
-  `type="result"` + `is_error=true` y un `error.type` exacto de la lista
-  (`authentication_error`, `permission_error`, `rate_limit_error`); cualquier
-  señal ausente, desconocida, malformada o en conflicto produce `unknown`. No
-  se inspecciona `stderr`, no se guarda ni expone la salida, no se infiere la
-  causa por duración ni por código de salida, y el contrato `process_failed`
-  de `ClaudeRunner::run`/`RunnerError` permanece intacto. El ejecutor del
-  backend conserva este diagnóstico en memoria solo para el smoke opt-in.
+  `exit_code: Option<i32>` y `category: Option<ProcessFailureCategory>`;
+  `category_code()` devuelve `authentication`, `permission`, `rate_limit`,
+  `billing`, `invalid_request`, `model`, `server`, `structured_output`,
+  `execution_limit`, `startup` o `unknown`. La categoría es un diagnóstico
+  estático acotado, no una prueba de la causa raíz, y se deriva solo de señales
+  estructuradas NDJSON de `stdout` con listas cerradas:
+  - `type="error"` o `type="result"` con `is_error=true` y `error.type` de la
+    lista histórica (`authentication_error`, `permission_error`,
+    `rate_limit_error`) o de las categorías oficiales documentadas;
+  - `assistant.error` de la lista oficial (`authentication_failed`,
+    `oauth_org_not_allowed`, `account_on_hold`, `billing_error`, `rate_limit`,
+    `overloaded`, `invalid_request`, `model_not_found`, `server_error`,
+    `max_output_tokens`, `cloud_credential_error`; `unknown` no clasifica);
+  - `result` con `is_error=true`: `subtype` de la lista oficial,
+    `api_error_status` de la lista cerrada de códigos HTTP admitidos,
+    `terminal_reason` de la lista oficial y `startup_failure_reason` de la
+    lista oficial de motivos de arranque.
+  - `system/api_retry` se ignora para la categoría final porque un reintento
+    transitorio no demuestra la causa del fallo; si solo aparece ese evento, la
+    categoría es `unknown`. Cualquier valor estructurado desconocido o
+    malformado y cualquier conflicto entre categorías reconocidas produce
+    `unknown`. No se inspecciona `stderr`, no se guarda ni expone la salida, no
+    se infiere la causa por duración ni por código de salida, y el contrato
+    `process_failed` de `ClaudeRunner::run`/`RunnerError` permanece intacto. El
+    ejecutor del backend conserva este diagnóstico en memoria solo para el
+    smoke opt-in.
 - `CLAUDE_REQUIRED_HELP_OPTIONS`, `CLAUDE_INHERITED_ENV_VARS`,
   `CLAUDE_RESPONSE_JSON_SCHEMA`, `VERIFIED_CLAUDE_CLI_VERSION`,
   `ClaudeIsolationCapability`, `ProcessFailureDiagnostic`,
@@ -245,7 +260,7 @@ Argumentos fijos (sin shell, sin `cmd.exe`/PowerShell):
 --input-format stream-json
 --output-format stream-json
 --verbose
---json-schema <esquema JSON fijo del adaptador>
+--json-schema <esquema JSON fijo del adaptador sin maxItems>
 --tools ""                         # ninguna herramienta integrada
 --restricted                      # sin ajustes de usuario/proyecto/locales, sin red/WebFetch
 --safe-mode                       # desactiva CLAUDE.md, skills, plugins, hooks, MCP, comandos, agentes...
@@ -261,6 +276,13 @@ Argumentos fijos (sin shell, sin `cmd.exe`/PowerShell):
 No se pasa `--bare` porque desactiva la autenticación OAuth/keychain existente
 del usuario. `--safe-mode` y `--restricted` sí conservan la autenticación
 normal del CLI.
+
+El esquema de transporte `CLAUDE_RESPONSE_JSON_SCHEMA` no incluye `maxItems`,
+porque la documentación oficial de salida estructurada no admite restricciones
+de array más allá de `minItems` 0/1. Los límites locales de 32 hallazgos, 8
+citas por hallazgo y 16 limitaciones siguen aplicándose de forma estricta en la
+validación posterior con `trace-analysis`; el esquema de Codex y el contexto
+aprobado no cambian.
 
 ### Autenticación y lista blanca de entorno
 

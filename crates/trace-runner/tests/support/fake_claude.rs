@@ -135,6 +135,42 @@ fn main() {
             write_success_stream("event:step-999999", "SECRET_STATEMENT_SINTETICO");
             process::exit(0);
         }
+        "unselected-citation" => {
+            write_success_stream("image:shot-despues", "SECRET_STATEMENT_SINTETICO");
+            process::exit(0);
+        }
+        "duplicate-citation" => {
+            write_success_stream_structured(
+                r#"{"summary":"Resumen sintético","findings":[{"statement":"Duplicada","kind":"observation","evidence_ids":["event:step-000001","event:step-000001"]}],"limitations":[]}"#,
+            );
+            process::exit(0);
+        }
+        "annotation-only-observation" => {
+            write_success_stream_structured(
+                r#"{"summary":"Resumen sintético","findings":[{"statement":"Solo anotación","kind":"observation","evidence_ids":["annotation:expected"]}],"limitations":[]}"#,
+            );
+            process::exit(0);
+        }
+        "too-many-findings" => {
+            let structured = build_limits_response_json(33, 1, 0);
+            write_success_stream_structured(&structured);
+            process::exit(0);
+        }
+        "too-many-citations" => {
+            let structured = build_limits_response_json(1, 9, 0);
+            write_success_stream_structured(&structured);
+            process::exit(0);
+        }
+        "too-many-limitations" => {
+            let structured = build_limits_response_json(1, 1, 17);
+            write_success_stream_structured(&structured);
+            process::exit(0);
+        }
+        "limits-valid-boundary" => {
+            let structured = build_limits_response_json(32, 8, 16);
+            write_success_stream_structured(&structured);
+            process::exit(0);
+        }
         "error-result" => {
             write_init_standard();
             write_stdout(
@@ -214,6 +250,55 @@ fn main() {
             let _ = std::io::stderr().flush();
             process::exit(19);
         }
+        "exit-assistant-auth-error" => {
+            write_stdout(
+                b"{\"type\":\"assistant\",\"error\":\"authentication_failed\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"SECRET_DIAG_ASSISTANT_AUTH\"}]}}\n",
+            );
+            let _ =
+                std::io::stderr().write_all(b"SECRET_DIAG_STDERR_IGNORA authentication_error\n");
+            let _ = std::io::stderr().flush();
+            process::exit(23);
+        }
+        "exit-result-auth-error" => {
+            write_stdout(
+                b"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"api_error_status\":401,\"terminal_reason\":\"api_error\",\"result\":\"SECRET_DIAG_RESULT_AUTH\"}\n",
+            );
+            let _ = std::io::stderr().write_all(b"SECRET_DIAG_STDERR_RESULT\n");
+            let _ = std::io::stderr().flush();
+            process::exit(23);
+        }
+        "exit-startup-shell-error" => {
+            write_stdout(
+                b"{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"startup_failure_reason\":\"shell_tool_missing\",\"errors\":[\"SECRET_DIAG_STARTUP_TEXT\"]}\n",
+            );
+            process::exit(23);
+        }
+        "exit-structured-output-error" => {
+            write_stdout(
+                b"{\"type\":\"result\",\"subtype\":\"error_max_structured_output_retries\",\"is_error\":true,\"errors\":[\"SECRET_DIAG_STRUCTURED_TEXT\"]}\n",
+            );
+            process::exit(23);
+        }
+        "exit-model-error" => {
+            write_stdout(
+                b"{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"terminal_reason\":\"model_error\",\"result\":\"SECRET_DIAG_MODEL_TEXT\"}\n",
+            );
+            process::exit(23);
+        }
+        "exit-retry-only" => {
+            write_stdout(
+                b"{\"type\":\"system\",\"subtype\":\"api_retry\",\"error\":\"rate_limit\",\"error_status\":429,\"attempt\":1}\n",
+            );
+            let _ = std::io::stderr().write_all(b"SECRET_DIAG_RETRY_STDERR\n");
+            let _ = std::io::stderr().flush();
+            process::exit(23);
+        }
+        "exit-conflict-error" => {
+            write_stdout(
+                b"{\"type\":\"assistant\",\"error\":\"rate_limit\",\"message\":{\"content\":[]}}\n{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"api_error_status\":401,\"result\":\"SECRET_DIAG_CONFLICT_TEXT\"}\n",
+            );
+            process::exit(23);
+        }
         "timeout" | "cancel" => {
             let _ = std::io::stdout().write_all(b"esperando\n");
             thread::sleep(Duration::from_secs(10));
@@ -282,6 +367,8 @@ fn validate_args(args: &[OsString]) {
         .to_string_lossy();
     assert!(schema.contains("\"additionalProperties\": false"));
     assert!(!schema.contains("draft/2020-12"));
+    assert!(!schema.contains("\"maxItems\""));
+    assert!(schema.contains("\"minItems\": 1"));
 
     for argument in args {
         let text = argument.to_string_lossy();
@@ -490,12 +577,16 @@ fn build_large_response_json(evidence_id: &str) -> String {
 }
 
 fn write_success_stream(evidence_id: &str, statement: &str) {
+    let structured = build_response_json(evidence_id, statement);
+    write_success_stream_structured(&structured);
+}
+
+fn write_success_stream_structured(structured: &str) {
     write_init_standard();
     write_stdout(b"{\"type\":\"system\",\"subtype\":\"ui_invalidate\"}\n");
-    let structured = build_response_json(evidence_id, statement);
     let assistant = format!(
         "{{\"type\":\"assistant\",\"message\":{{\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}]}}}}\n",
-        json_escape(&structured)
+        json_escape(structured)
     );
     write_stdout(assistant.as_bytes());
     write_stdout(
@@ -503,9 +594,49 @@ fn write_success_stream(evidence_id: &str, statement: &str) {
     );
     let result = format!(
         "{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{}\",\"structured_output\":{structured}}}\n",
-        json_escape(&structured)
+        json_escape(structured)
     );
     write_stdout(result.as_bytes());
+}
+
+fn build_limits_response_json(
+    findings_count: usize,
+    citations_per_finding: usize,
+    limitations_count: usize,
+) -> String {
+    let approved_ids = [
+        "event:step-000001",
+        "event:step-000002",
+        "event:step-000003",
+        "event:step-000004",
+        "event:step-000005",
+        "event:step-000006",
+        "image:shot-inicial",
+        "annotation:expected",
+        "annotation:observed",
+    ];
+    let findings: Vec<String> = (0..findings_count)
+        .map(|_| {
+            let citations: Vec<String> = approved_ids
+                .iter()
+                .cycle()
+                .take(citations_per_finding)
+                .map(|id| format!("\"{id}\""))
+                .collect();
+            format!(
+                "{{\"statement\":\"Hallazgo sintético\",\"kind\":\"observation\",\"evidence_ids\":[{}]}}",
+                citations.join(",")
+            )
+        })
+        .collect();
+    let limitations: Vec<String> = (0..limitations_count)
+        .map(|index| format!("\"Limitación sintética {index}\""))
+        .collect();
+    format!(
+        "{{\"summary\":\"Resumen sintético\",\"findings\":[{}],\"limitations\":[{}]}}",
+        findings.join(","),
+        limitations.join(",")
+    )
 }
 
 fn write_large_valid_stream(structured: &str) {
