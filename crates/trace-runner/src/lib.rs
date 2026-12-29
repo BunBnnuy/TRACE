@@ -80,8 +80,8 @@ pub mod limits;
 pub use approval::ApprovedAnalysis;
 pub use claude::{
     claude_isolation_capability, validate_claude_model, ClaudeEffort, ClaudeIsolationCapability,
-    ClaudeRunner, CLAUDE_INHERITED_ENV_VARS, CLAUDE_REQUIRED_HELP_OPTIONS,
-    CLAUDE_RESPONSE_JSON_SCHEMA,
+    ClaudeRunFailure, ClaudeRunner, ProcessFailureCategory, ProcessFailureDiagnostic,
+    CLAUDE_INHERITED_ENV_VARS, CLAUDE_REQUIRED_HELP_OPTIONS, CLAUDE_RESPONSE_JSON_SCHEMA,
 };
 pub use error::RunnerError;
 pub use executable::{ClaudeExecutable, CodexExecutable};

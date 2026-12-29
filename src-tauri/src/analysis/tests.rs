@@ -10,8 +10,8 @@ use std::time::Duration;
 use trace_analysis::{FindingKind, ModelResponse, ResponseFinding};
 use trace_cli::DiscoveryRequest;
 use trace_runner::{
-    ApprovedAnalysis, CancellationToken, ClaudeEffort, ClaudeExecutable, RunMetadata, RunOutcome,
-    RunnerError,
+    ApprovedAnalysis, CancellationToken, ClaudeEffort, ClaudeExecutable, ProcessFailureCategory,
+    ProcessFailureDiagnostic, RunMetadata, RunOutcome, RunnerError,
 };
 
 use super::logic::{
@@ -1219,6 +1219,36 @@ fn prepare_synthetic_claude_smoke() -> (
     (temp, manager, package, preview)
 }
 
+fn execute_confirmed_claude_smoke_with_diagnostic<F>(
+    manager: &AnalysisManager,
+    package: &ExportedPackageRef,
+    preview: &AnalysisPreviewView,
+    activation: Option<&str>,
+    confirmation: Option<&str>,
+    process_failure: &mut Option<ProcessFailureDiagnostic>,
+    resolve_executable: F,
+) -> Result<(AnalysisRunView, PublishedReportView), String>
+where
+    F: FnOnce() -> Result<ClaudeExecutable, String>,
+{
+    *process_failure = None;
+    let preview_sha256 = common::sha256_hex(preview.context_json.as_bytes());
+    real_claude_smoke_gate(activation, confirmation, &preview_sha256).map_err(str::to_owned)?;
+    let submission = run_submission(&preview.context_json);
+    validate_confirmed_submission(manager, package, &submission)?;
+    let executable = resolve_executable()?;
+    let executor = ClaudeProcessExecutor::new(executable);
+    let run = match run_analysis_core(manager, package, &submission, &executor) {
+        Ok(run) => run,
+        Err(error) => {
+            *process_failure = executor.process_failure_diagnostic();
+            return Err(error);
+        }
+    };
+    let published = save_report(manager, package)?;
+    Ok((run, published))
+}
+
 fn execute_confirmed_claude_smoke<F>(
     manager: &AnalysisManager,
     package: &ExportedPackageRef,
@@ -1230,15 +1260,29 @@ fn execute_confirmed_claude_smoke<F>(
 where
     F: FnOnce() -> Result<ClaudeExecutable, String>,
 {
-    let preview_sha256 = common::sha256_hex(preview.context_json.as_bytes());
-    real_claude_smoke_gate(activation, confirmation, &preview_sha256).map_err(str::to_owned)?;
-    let submission = run_submission(&preview.context_json);
-    validate_confirmed_submission(manager, package, &submission)?;
-    let executable = resolve_executable()?;
-    let executor = ClaudeProcessExecutor::new(executable);
-    let run = run_analysis_core(manager, package, &submission, &executor)?;
-    let published = save_report(manager, package)?;
-    Ok((run, published))
+    let mut process_failure = None;
+    execute_confirmed_claude_smoke_with_diagnostic(
+        manager,
+        package,
+        preview,
+        activation,
+        confirmation,
+        &mut process_failure,
+        resolve_executable,
+    )
+}
+
+fn format_smoke_failure(code: &str, process_failure: Option<ProcessFailureDiagnostic>) -> String {
+    match process_failure {
+        None => format!("smoke real rechazado: {code}"),
+        Some(diagnostic) => format!(
+            "smoke real rechazado: {code} exit_code={} category={}",
+            diagnostic
+                .exit_code
+                .map_or_else(|| "none".to_owned(), |code| code.to_string()),
+            diagnostic.category_code()
+        ),
+    }
 }
 
 #[test]
@@ -1465,6 +1509,106 @@ fn claude_real_smoke_offline_with_fake_process_prepares_confirms_and_publishes()
 }
 
 #[test]
+fn claude_real_smoke_exposes_safe_main_failure_diagnostic_without_leaks() {
+    let (temp, manager, package, preview) = prepare_synthetic_claude_smoke();
+    let preview_sha256 = common::sha256_hex(preview.context_json.as_bytes());
+    let before = tree_snapshot(&package.path);
+
+    let cases = [
+        (
+            "exit-auth-error",
+            23,
+            "authentication",
+            Some(ProcessFailureCategory::Authentication),
+            [
+                "SECRET_AUTH_STDOUT_SINTETICO",
+                "SECRET_AUTH_STDERR_SINTETICO",
+            ],
+        ),
+        (
+            "exit-unknown-error",
+            23,
+            "unknown",
+            None,
+            [
+                "SECRET_UNKNOWN_STDOUT_SINTETICO",
+                "SECRET_UNKNOWN_STDERR_SINTETICO",
+            ],
+        ),
+        (
+            "exit-malicious-diagnostic",
+            19,
+            "unknown",
+            None,
+            ["SECRET_MALICIOSO", "SECRET_MALICIOSO_STDERR"],
+        ),
+    ];
+    for (mode, exit_code, expected_category, category, secrets) in cases {
+        let (_exe_dir, executable) = simulated_claude(mode);
+        let exe_path = executable.path().to_path_buf();
+        let mut process_failure = None;
+        let error = execute_confirmed_claude_smoke_with_diagnostic(
+            &manager,
+            &package,
+            &preview,
+            Some(REAL_CLAUDE_SMOKE_ACTIVATION_VALUE),
+            Some(&preview_sha256),
+            &mut process_failure,
+            || Ok(executable.clone()),
+        )
+        .expect_err("fallo principal simulado");
+        assert_eq!(error, "process_failed");
+        let diagnostic = process_failure.expect("diagnóstico principal expuesto");
+        assert_eq!(diagnostic.exit_code, Some(exit_code));
+        assert_eq!(diagnostic.category, category);
+        assert_eq!(diagnostic.category_code(), expected_category);
+        let safe = format_smoke_failure(&error, Some(diagnostic));
+        assert_eq!(
+            safe,
+            format!(
+                "smoke real rechazado: process_failed exit_code={exit_code} category={expected_category}"
+            )
+        );
+        let exe_path_text = exe_path.to_string_lossy().into_owned();
+        let temp_text = temp.path().to_string_lossy().into_owned();
+        for forbidden in [
+            secrets[0],
+            secrets[1],
+            "IGNORA",
+            "ruta\\privada",
+            "--arg-secreto",
+            exe_path_text.as_str(),
+            temp_text.as_str(),
+        ] {
+            assert!(!safe.contains(forbidden), "{forbidden}");
+        }
+        assert!(sibling(&exe_path, "cwdtxt").exists());
+        assert_workspace_cleaned(&exe_path);
+    }
+    assert_eq!(
+        format_smoke_failure("process_failed", None),
+        "smoke real rechazado: process_failed"
+    );
+    assert_eq!(
+        save_report(&manager, &package).unwrap_err(),
+        ERROR_REPORT_MISSING
+    );
+    assert!(!package
+        .path
+        .parent()
+        .expect("padre")
+        .join(format!("trace-report-{SESSION_ID}"))
+        .exists());
+    assert_eq!(tree_snapshot(&package.path), before);
+}
+
+fn assert_workspace_cleaned(exe: &Path) {
+    if let Some(root) = workspace_root_from_log(exe) {
+        assert!(!root.exists(), "el entorno temporal debe eliminarse");
+    }
+}
+
+#[test]
 #[ignore = "invoca Claude Code real; requiere TRACE_CLAUDE_REAL_SMOKE=1 y TRACE_CLAUDE_REAL_SMOKE_CONFIRM_SHA256 exacto"]
 fn claude_real_smoke_analysis_requires_explicit_activation_and_confirmation() {
     let (_temp, manager, package, preview) = prepare_synthetic_claude_smoke();
@@ -1472,16 +1616,18 @@ fn claude_real_smoke_analysis_requires_explicit_activation_and_confirmation() {
     let activation = std::env::var(REAL_CLAUDE_SMOKE_ACTIVATION_ENV).ok();
     let confirmation = std::env::var(REAL_CLAUDE_SMOKE_CONFIRMATION_ENV).ok();
     let cli = CliDiscoveryManager::default();
+    let mut process_failure = None;
 
-    let (result, published) = execute_confirmed_claude_smoke(
+    let (result, published) = execute_confirmed_claude_smoke_with_diagnostic(
         &manager,
         &package,
         &preview,
         activation.as_deref(),
         confirmation.as_deref(),
+        &mut process_failure,
         || resolve_claude_executable(&manager, &cli).map_err(str::to_owned),
     )
-    .unwrap_or_else(|code| panic!("smoke real rechazado: {code}"));
+    .unwrap_or_else(|code| panic!("{}", format_smoke_failure(&code, process_failure)));
 
     assert!(result.report.available);
     assert_eq!(result.report.session_id, SESSION_ID);

@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use trace_analysis::{AnalysisRequest, IncidentPackage};
 use trace_runner::{
-    claude_isolation_capability, ClaudeEffort, ClaudeExecutable, ClaudeRunner, RunLimits,
-    RunnerError, CLAUDE_INHERITED_ENV_VARS, CLAUDE_REQUIRED_HELP_OPTIONS,
-    CLAUDE_RESPONSE_JSON_SCHEMA, MAX_STDOUT_BYTES_LIMIT, MAX_WALL_TIMEOUT,
-    VERIFIED_CLAUDE_CLI_VERSION,
+    claude_isolation_capability, ClaudeEffort, ClaudeExecutable, ClaudeRunner,
+    ProcessFailureCategory, ProcessFailureDiagnostic, RunLimits, RunnerError,
+    CLAUDE_INHERITED_ENV_VARS, CLAUDE_REQUIRED_HELP_OPTIONS, CLAUDE_RESPONSE_JSON_SCHEMA,
+    MAX_STDOUT_BYTES_LIMIT, MAX_WALL_TIMEOUT, VERIFIED_CLAUDE_CLI_VERSION,
 };
 
 use common::*;
@@ -416,6 +416,151 @@ fn claude_help_and_main_process_failures_are_safe_and_distinguishable() {
         assert!(!main_rendered.contains(forbidden), "{forbidden}");
     }
     assert_workspace_cleaned(&main_path);
+}
+
+#[test]
+fn claude_main_failure_diagnostic_is_bounded_static_and_safe() {
+    let (_temp, approved) = synthetic_approved(false);
+
+    let (_auth_dir, auth_executable) = simulated_claude("exit-auth-error");
+    let auth_path = auth_executable.path().to_path_buf();
+    let failure = ClaudeRunner::new(auth_executable)
+        .run_with_diagnostic(
+            &approved,
+            &RunLimits::default(),
+            &trace_runner::CancellationToken::new(),
+        )
+        .expect_err("fallo principal con señal de autenticación");
+    assert_eq!(
+        failure.error(),
+        &RunnerError::ProcessFailed {
+            exit_code: Some(23)
+        }
+    );
+    assert_eq!(failure.error().code(), "process_failed");
+    let diagnostic = failure
+        .process_failure()
+        .expect("diagnóstico del proceso principal");
+    assert_eq!(
+        diagnostic,
+        ProcessFailureDiagnostic {
+            exit_code: Some(23),
+            category: Some(ProcessFailureCategory::Authentication),
+        }
+    );
+    assert_eq!(diagnostic.category_code(), "authentication");
+    let auth_path_text = auth_path.to_string_lossy().into_owned();
+    let safe_text = format!("{failure} {failure:?} {diagnostic:?}");
+    for forbidden in [
+        "SECRET_AUTH_STDOUT_SINTETICO",
+        "SECRET_AUTH_STDERR_SINTETICO",
+        "IGNORA",
+        "ruta\\privada",
+        "--arg-secreto",
+        auth_path_text.as_str(),
+    ] {
+        assert!(!safe_text.contains(forbidden), "{forbidden}");
+    }
+    assert_workspace_cleaned(&auth_path);
+
+    let (_unknown_dir, unknown_executable) = simulated_claude("exit-unknown-error");
+    let unknown_path = unknown_executable.path().to_path_buf();
+    let failure = ClaudeRunner::new(unknown_executable)
+        .run_with_diagnostic(
+            &approved,
+            &RunLimits::default(),
+            &trace_runner::CancellationToken::new(),
+        )
+        .expect_err("fallo principal sin señal estructurada");
+    assert_eq!(
+        failure.error(),
+        &RunnerError::ProcessFailed {
+            exit_code: Some(23)
+        }
+    );
+    let diagnostic = failure
+        .process_failure()
+        .expect("diagnóstico del proceso principal");
+    assert_eq!(
+        diagnostic,
+        ProcessFailureDiagnostic {
+            exit_code: Some(23),
+            category: None,
+        }
+    );
+    assert_eq!(diagnostic.category_code(), "unknown");
+    let unknown_path_text = unknown_path.to_string_lossy().into_owned();
+    let safe_text = format!("{failure} {failure:?} {diagnostic:?}");
+    for forbidden in [
+        "SECRET_UNKNOWN_STDOUT_SINTETICO",
+        "SECRET_UNKNOWN_STDERR_SINTETICO",
+        "authentication_error",
+        "IGNORA",
+        "ruta\\privada",
+        "--arg-secreto",
+        unknown_path_text.as_str(),
+    ] {
+        assert!(!safe_text.contains(forbidden), "{forbidden}");
+    }
+    assert_workspace_cleaned(&unknown_path);
+
+    let (_malicious_dir, malicious_executable) = simulated_claude("exit-malicious-diagnostic");
+    let malicious_path = malicious_executable.path().to_path_buf();
+    let failure = ClaudeRunner::new(malicious_executable)
+        .run_with_diagnostic(
+            &approved,
+            &RunLimits::default(),
+            &trace_runner::CancellationToken::new(),
+        )
+        .expect_err("fallo principal con salida sensible y ambigua");
+    assert_eq!(
+        failure.error(),
+        &RunnerError::ProcessFailed {
+            exit_code: Some(19)
+        }
+    );
+    let diagnostic = failure
+        .process_failure()
+        .expect("diagnóstico del proceso principal");
+    assert_eq!(
+        diagnostic,
+        ProcessFailureDiagnostic {
+            exit_code: Some(19),
+            category: None,
+        }
+    );
+    assert_eq!(diagnostic.category_code(), "unknown");
+    let malicious_path_text = malicious_path.to_string_lossy().into_owned();
+    let safe_text = format!("{failure} {failure:?} {diagnostic:?}");
+    for forbidden in [
+        "SECRET_MALICIOSO",
+        "authentication_error",
+        "rate_limit_error",
+        "IGNORA",
+        "ruta\\privada",
+        "--arg-secreto",
+        malicious_path_text.as_str(),
+    ] {
+        assert!(!safe_text.contains(forbidden), "{forbidden}");
+    }
+    assert_workspace_cleaned(&malicious_path);
+
+    let (_legacy_dir, legacy_executable) = simulated_claude("exit-auth-error");
+    let legacy_path = legacy_executable.path().to_path_buf();
+    let legacy_error = run_with_timeout(
+        &ClaudeRunner::new(legacy_executable),
+        &approved,
+        Duration::from_secs(10),
+    )
+    .expect_err("fallo principal con API existente");
+    assert_eq!(
+        legacy_error,
+        RunnerError::ProcessFailed {
+            exit_code: Some(23)
+        }
+    );
+    assert_eq!(legacy_error.code(), "process_failed");
+    assert_workspace_cleaned(&legacy_path);
 }
 
 #[test]

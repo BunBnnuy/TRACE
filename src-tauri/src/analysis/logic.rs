@@ -17,6 +17,8 @@ use trace_analysis::{
 };
 use trace_cli::{CliTool, DiscoveryRequest, MAX_EXPLICIT_LOCATIONS};
 use trace_report::{build_report, AiReport, ProviderMetadata};
+#[cfg(test)]
+use trace_runner::ProcessFailureDiagnostic;
 use trace_runner::{
     validate_claude_model, ApprovedAnalysis, CancellationToken, ClaudeEffort, ClaudeExecutable,
     ClaudeRunner, RunLimits, RunOutcome, RunnerError,
@@ -463,11 +465,26 @@ pub(crate) trait AnalysisExecutor: Send + Sync {
 /// bloqueante del comando.
 pub(crate) struct ClaudeProcessExecutor {
     executable: ClaudeExecutable,
+    #[cfg(test)]
+    process_failure: Mutex<Option<ProcessFailureDiagnostic>>,
 }
 
 impl ClaudeProcessExecutor {
     pub(crate) fn new(executable: ClaudeExecutable) -> Self {
-        Self { executable }
+        Self {
+            executable,
+            #[cfg(test)]
+            process_failure: Mutex::new(None),
+        }
+    }
+
+    /// Diagnóstico seguro del último fallo del proceso principal, si existe.
+    #[cfg(test)]
+    pub(crate) fn process_failure_diagnostic(&self) -> Option<ProcessFailureDiagnostic> {
+        *self
+            .process_failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -487,7 +504,29 @@ impl AnalysisExecutor for ClaudeProcessExecutor {
             runner = runner.with_effort(effort);
         }
         let limits = RunLimits::default();
-        runner.run(&approved, &limits, cancel)
+        #[cfg(test)]
+        {
+            *self
+                .process_failure
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            match runner.run_with_diagnostic(&approved, &limits, cancel) {
+                Ok(outcome) => Ok(outcome),
+                Err(failure) => {
+                    if let Some(diagnostic) = failure.process_failure() {
+                        *self
+                            .process_failure
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(diagnostic);
+                    }
+                    Err(failure.into_error())
+                }
+            }
+        }
+        #[cfg(not(test))]
+        {
+            runner.run(&approved, &limits, cancel)
+        }
     }
 }
 

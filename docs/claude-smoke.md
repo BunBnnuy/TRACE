@@ -32,10 +32,19 @@ usuario, credenciales ni configuración real de TRACE o de Claude Code.
   archivos de credenciales ni modifica configuración de TRACE o del perfil de
   Claude. Como en producción, `ClaudeRunner` construye el proceso hijo con
   una lista blanca de variables de perfil/sistema para que el propio CLI use
-  su sesión estándar existente; no hereda `PATH`, `ANTHROPIC_*`,
-  `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CONFIG_DIR`, `OPENAI_API_KEY`, proxies ni
-  otras variables de proveedor. El entorno temporal de trabajo se elimina al
-  terminar.
+  su sesión estándar existente. En Windows hereda únicamente, si existen y no
+  están vacías: `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `HOMEDRIVE`,
+  `HOMEPATH`, `SystemRoot`, `WINDIR`, `SystemDrive`, `ComSpec`, `PATHEXT`,
+  `ProgramData`, `ProgramFiles`, `ProgramFiles(x86)`,
+  `NUMBER_OF_PROCESSORS`, `PROCESSOR_ARCHITECTURE`, `OS` y `USERNAME`; fija
+  `TEMP`/`TMP`/`TMPDIR`/`CLAUDE_CODE_TMPDIR` al temporal y
+  `NO_COLOR=1`, `TERM=dumb`, `LANG=C`, `LC_ALL=C`,
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_AUTOUPDATER=1`. No
+  hereda `PATH`, `ANTHROPIC_*`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CONFIG_DIR`,
+  `OPENAI_API_KEY`, proxies ni otras variables de proveedor. La comprobación
+  `--help` usa además un perfil temporal aislado y solo conserva del sistema
+  `SystemRoot`/`WINDIR`/`SystemDrive`. El entorno temporal de trabajo se
+  elimina al terminar.
 - **Sin ejecución real en la validación de este repositorio**: las pruebas
   offline usan el proceso nativo simulado `fake_claude`. La prueba real está
   marcada `#[ignore]` y no se ejecutó al implementar esta guía.
@@ -96,6 +105,13 @@ Si todo es correcto, imprime una línea
 hallazgos/citas, hash del contexto y tamaños del informe, sin imprimir el
 contenido de la respuesta del modelo. El test valida que la respuesta tenga
 citas válidas y que el informe publicado contenga `provider_id: claude_code`.
+
+Si el proceso principal termina con código distinto de cero, el mensaje seguro
+del smoke incluye `exit_code` (o `none`) y una categoría estática opcional
+(`authentication`, `permission`, `rate_limit` o `unknown`) derivada solo de
+señales NDJSON estructuradas inequívocas. No muestra ni guarda `stdout`,
+`stderr`, argumentos, rutas ni valores libres, y no deduce la causa por el
+código de salida ni por la duración.
 
 ## Contenido exacto que se envía a Claude Code
 
@@ -203,6 +219,10 @@ con el proceso simulado existente `fake_claude`:
   prepara la vista previa sintética, confirma el SHA exacto, ejecuta el
   proceso simulado y verifica la respuesta validada, el informe publicado y la
   limpieza temporal.
+- `claude_real_smoke_exposes_safe_main_failure_diagnostic_without_leaks`:
+  comprueba el diagnóstico seguro del fallo principal con `fake_claude`
+  (categorías conocidas, desconocidas y salida sensible/ambigua), preservando
+  `process_failed` y sin filtrar salida, rutas, argumentos ni secretos.
 - Las pruebas existentes
   `analysis_without_prepared_confirmation_is_denied_before_process` y
   `simulated_claude_process_end_to_end_generates_publishable_report` siguen

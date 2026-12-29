@@ -195,9 +195,26 @@ La respuesta también se puede validar de forma independiente con
   8. Devuelve `RunOutcome` (respuesta validada y metadatos) y elimina el
      temporal. Cualquier error, cancelación o plazo agotado también elimina el
      temporal.
+- `ClaudeRunner::run_with_diagnostic(&approved, &limits, &cancel) -> Result<RunOutcome, ClaudeRunFailure>`:
+  variante segura para diagnóstico que conserva el mismo flujo y errores que
+  `run`. `ClaudeRunFailure` expone `error()`/`into_error()` con el
+  `RunnerError` existente y `process_failure() -> Option<ProcessFailureDiagnostic>`
+  solo cuando falla el proceso principal. El diagnóstico contiene únicamente
+  `exit_code: Option<i32>` y `category: Option<ProcessFailureCategory>`
+  (`Authentication`, `Permission`, `RateLimit`); `category_code()` devuelve
+  `authentication`, `permission`, `rate_limit` o `unknown`. La categoría se
+  deriva solo de líneas NDJSON estructuradas de `stdout` con `type="error"` o
+  `type="result"` + `is_error=true` y un `error.type` exacto de la lista
+  (`authentication_error`, `permission_error`, `rate_limit_error`); cualquier
+  señal ausente, desconocida, malformada o en conflicto produce `unknown`. No
+  se inspecciona `stderr`, no se guarda ni expone la salida, no se infiere la
+  causa por duración ni por código de salida, y el contrato `process_failed`
+  de `ClaudeRunner::run`/`RunnerError` permanece intacto. El ejecutor del
+  backend conserva este diagnóstico en memoria solo para el smoke opt-in.
 - `CLAUDE_REQUIRED_HELP_OPTIONS`, `CLAUDE_INHERITED_ENV_VARS`,
   `CLAUDE_RESPONSE_JSON_SCHEMA`, `VERIFIED_CLAUDE_CLI_VERSION`,
-  `ClaudeIsolationCapability` y `claude_isolation_capability()` son públicos.
+  `ClaudeIsolationCapability`, `ProcessFailureDiagnostic`,
+  `ProcessFailureCategory` y `claude_isolation_capability()` son públicos.
 
 ### Perfil restringido de Claude Code
 
@@ -322,6 +339,9 @@ adaptadores y por la comprobación de ayuda:
   leen en hilos con contadores estrictos (`> max` dispara terminación). Solo se
   conserva `stdout` acotado cuando el adaptador lo pide (`capture_stdout`);
   `stderr` nunca se conserva y nada de salida aparece en errores o `Debug`.
+  En un fallo del proceso principal, el diagnóstico seguro solo deriva del
+  `stdout` ya acotado una categoría estática permitida si hay una señal NDJSON
+  inequívoca; no guarda ni expone el contenido.
 - Antes de `spawn` se ejecuta una comprobación de pre-lanzamiento (aquí la
   reverificación SHA-256); si falla no se lanza el proceso.
 - Plazo de pared por defecto 180 s, máximo 600 s; sondeo de cancelación cada
@@ -410,7 +430,9 @@ demostrable a cero herramientas, no se implementa adaptador.
   temporal de TRACE, pero TRACE no controla el estado interno que el CLI
   decida escribir en su perfil.
 - **Registros**: la biblioteca no escribe registros. Para registrar, use solo
-  `RunnerError::code()` y `RunMetadata`; nunca registre `context_json`,
+  `RunnerError::code()`, `RunMetadata` y, si aplica,
+  `ProcessFailureDiagnostic` (`exit_code` y código estático de categoría);
+  nunca registre `context_json`,
   imágenes, `response`, `stdout`/`stderr` ni mensajes de otras capas que
   puedan incluir contenido.
 
@@ -446,8 +468,9 @@ Cobertura:
   (`--output-format stream-json --verbose`);
 - flujo NDJSON de salida inválido, `is_error`, ausencia de
   `structured_output`, respuesta inválida, cita inventada, error de CLI,
-  exceso de `stdout`/`stderr`, respuesta sobredimensionada, timeout y
-  cancelación;
+  diagnóstico seguro del proceso principal (categorías conocidas, desconocidas
+  y salida sensible/maliciosa sin filtrar), exceso de `stdout`/`stderr`,
+  respuesta sobredimensionada, timeout y cancelación;
 - árbol de procesos: nieto con latido que deja de avanzar tras timeout,
   cancelación y también tras éxito; limpieza temporal en todos los casos;
 - opciones restringidas ausentes en `--help` (incluida `--verbose`) bloquean

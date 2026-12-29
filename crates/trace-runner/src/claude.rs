@@ -194,6 +194,113 @@ impl fmt::Display for ClaudeEffort {
     }
 }
 
+/// Categoría estática opcional de un fallo del proceso principal.
+///
+/// Solo se asigna cuando la salida estructurada del proceso contiene una señal
+/// inequívoca permitida; nunca se deriva de la duración, del código de salida
+/// ni de texto libre.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessFailureCategory {
+    /// Señal estructurada `authentication_error`.
+    Authentication,
+    /// Señal estructurada `permission_error`.
+    Permission,
+    /// Señal estructurada `rate_limit_error`.
+    RateLimit,
+}
+
+impl ProcessFailureCategory {
+    /// Código estático seguro para diagnósticos y registros.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Authentication => "authentication",
+            Self::Permission => "permission",
+            Self::RateLimit => "rate_limit",
+        }
+    }
+}
+
+/// Diagnóstico seguro de un fallo del proceso principal de Claude.
+///
+/// Contiene únicamente el código de salida opcional del proceso y, si la
+/// salida estructurada permitida lo determina sin ambigüedad, una categoría
+/// estática. Nunca contiene `stdout`, `stderr`, argumentos, rutas ni valores
+/// libres.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessFailureDiagnostic {
+    /// Código de salida del proceso hijo, si existe.
+    pub exit_code: Option<i32>,
+    /// Categoría estática; `None` si la señal falta, es desconocida o ambigua.
+    pub category: Option<ProcessFailureCategory>,
+}
+
+impl ProcessFailureDiagnostic {
+    /// Código estático de categoría (`unknown` si no hay señal inequívoca).
+    pub const fn category_code(&self) -> &'static str {
+        match self.category {
+            Some(category) => category.as_str(),
+            None => "unknown",
+        }
+    }
+}
+
+/// Fallo seguro de `ClaudeRunner::run_with_diagnostic`.
+///
+/// Conserva el error estático existente y añade, solo para el fallo del proceso
+/// principal, un diagnóstico acotado con código de salida y categoría estática
+/// opcional.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeRunFailure {
+    error: RunnerError,
+    process_failure: Option<ProcessFailureDiagnostic>,
+}
+
+impl ClaudeRunFailure {
+    fn from_error(error: RunnerError) -> Self {
+        Self {
+            error,
+            process_failure: None,
+        }
+    }
+
+    fn from_process_failure(exit_code: Option<i32>, stdout: &[u8]) -> Self {
+        Self {
+            error: RunnerError::ProcessFailed { exit_code },
+            process_failure: Some(ProcessFailureDiagnostic {
+                exit_code,
+                category: classify_process_failure(stdout),
+            }),
+        }
+    }
+
+    /// Error estático de `trace-runner`, con su contrato y código intactos.
+    pub fn error(&self) -> &RunnerError {
+        &self.error
+    }
+
+    /// Consume el fallo y devuelve únicamente el error estático existente.
+    pub fn into_error(self) -> RunnerError {
+        self.error
+    }
+
+    /// Diagnóstico seguro del proceso principal, si el fallo fue suyo.
+    pub fn process_failure(&self) -> Option<ProcessFailureDiagnostic> {
+        self.process_failure
+    }
+}
+
+impl fmt::Display for ClaudeRunFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for ClaudeRunFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
 /// Evaluación pública del modo restringido documentado de Claude Code CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClaudeIsolationCapability {
@@ -305,18 +412,38 @@ impl ClaudeRunner {
         limits: &RunLimits,
         cancel: &CancellationToken,
     ) -> Result<RunOutcome, RunnerError> {
-        limits.validate()?;
+        self.run_with_diagnostic(approved, limits, cancel)
+            .map_err(ClaudeRunFailure::into_error)
+    }
+
+    /// Ejecuta el análisis igual que [`ClaudeRunner::run`] y conserva un
+    /// diagnóstico seguro si el proceso principal termina con código distinto
+    /// de cero.
+    ///
+    /// El diagnóstico solo añade el código de salida y una categoría estática
+    /// opcional derivada de señales estructuradas permitidas en `stdout`; no
+    /// conserva ni expone la salida, argumentos, rutas ni valores libres. El
+    /// error subyacente y su contrato (`process_failed`, etc.) no cambian.
+    pub fn run_with_diagnostic(
+        &self,
+        approved: &ApprovedAnalysis,
+        limits: &RunLimits,
+        cancel: &CancellationToken,
+    ) -> Result<RunOutcome, ClaudeRunFailure> {
+        limits.validate().map_err(ClaudeRunFailure::from_error)?;
         if cancel.is_cancelled() {
-            return Err(RunnerError::ProcessCancelled);
+            return Err(ClaudeRunFailure::from_error(RunnerError::ProcessCancelled));
         }
         if let Some(model) = self.model.as_deref() {
-            validate_model(model)?;
+            validate_model(model).map_err(ClaudeRunFailure::from_error)?;
         }
 
-        let workspace = TempWorkspace::create()?;
-        verify_claude_help(&self.executable, &workspace, cancel)?;
+        let workspace = TempWorkspace::create().map_err(ClaudeRunFailure::from_error)?;
+        verify_claude_help(&self.executable, &workspace, cancel)
+            .map_err(ClaudeRunFailure::from_error)?;
 
-        let stdin = build_claude_stream_json_input(approved)?;
+        let stdin =
+            build_claude_stream_json_input(approved).map_err(ClaudeRunFailure::from_error)?;
         let args = build_claude_args(self.model.as_deref(), self.effort);
         let env = build_claude_env(|key| std::env::var_os(key), workspace.tmp());
         let spec = ProcessSpec {
@@ -331,15 +458,18 @@ impl ClaudeRunner {
             capture_stdout: true,
             cancel: cancel.clone(),
         };
-        let process = run_process_checked(spec, || self.executable.reverify_sha256())?;
+        let process = run_process_checked(spec, || self.executable.reverify_sha256())
+            .map_err(ClaudeRunFailure::from_error)?;
         if process.exit_code != Some(0) {
-            return Err(RunnerError::ProcessFailed {
-                exit_code: process.exit_code,
-            });
+            return Err(ClaudeRunFailure::from_process_failure(
+                process.exit_code,
+                &process.stdout,
+            ));
         }
 
         let (response, response_bytes) =
-            extract_claude_response(approved, &process.stdout, limits.max_response_bytes)?;
+            extract_claude_response(approved, &process.stdout, limits.max_response_bytes)
+                .map_err(ClaudeRunFailure::from_error)?;
         let citations = response
             .findings
             .iter()
@@ -356,6 +486,56 @@ impl ClaudeRunner {
         };
         drop(workspace);
         Ok(RunOutcome { response, metadata })
+    }
+}
+
+fn classify_process_failure(stdout: &[u8]) -> Option<ProcessFailureCategory> {
+    let mut category: Option<ProcessFailureCategory> = None;
+    let mut ambiguous = false;
+    for raw_line in stdout.split(|byte| *byte == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let is_error_event = match object.get("type").and_then(Value::as_str) {
+            Some("error") => true,
+            Some("result") => object.get("is_error").and_then(Value::as_bool) == Some(true),
+            _ => false,
+        };
+        if !is_error_event {
+            continue;
+        }
+        let observed = object
+            .get("error")
+            .and_then(Value::as_object)
+            .and_then(|error| error.get("type"))
+            .and_then(Value::as_str)
+            .and_then(known_failure_category);
+        match observed {
+            Some(found) => match category {
+                Some(existing) if existing != found => ambiguous = true,
+                None => category = Some(found),
+                Some(_) => {}
+            },
+            None => ambiguous = true,
+        }
+    }
+    if ambiguous {
+        None
+    } else {
+        category
+    }
+}
+
+fn known_failure_category(error_type: &str) -> Option<ProcessFailureCategory> {
+    match error_type {
+        "authentication_error" => Some(ProcessFailureCategory::Authentication),
+        "permission_error" => Some(ProcessFailureCategory::Permission),
+        "rate_limit_error" => Some(ProcessFailureCategory::RateLimit),
+        _ => None,
     }
 }
 
@@ -1144,6 +1324,52 @@ mod tests {
             "--permission-prompt-tool",
             "--permission-prompts"
         ));
+    }
+
+    #[test]
+    fn failure_category_requires_unambiguous_structured_signal() {
+        assert_eq!(
+            classify_process_failure(
+                b"{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"SECRET_FREE_TEXT\"}}\n"
+            ),
+            Some(ProcessFailureCategory::Authentication)
+        );
+        assert_eq!(
+            classify_process_failure(
+                b"{\"type\":\"result\",\"is_error\":true,\"error\":{\"type\":\"permission_error\"}}\r\n"
+            ),
+            Some(ProcessFailureCategory::Permission)
+        );
+        assert_eq!(
+            classify_process_failure(
+                b"{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}\n{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}\n"
+            ),
+            Some(ProcessFailureCategory::RateLimit)
+        );
+        assert_eq!(
+            classify_process_failure(
+                b"authentication_error\n{\"type\":\"assistant\",\"message\":{\"content\":\"authentication_error\"}}\n"
+            ),
+            None
+        );
+        assert_eq!(
+            classify_process_failure(
+                b"not-json authentication_error\n{\"type\":\"error\",\"error\":{\"type\":\"unknown_error\"}}\n"
+            ),
+            None
+        );
+        assert_eq!(
+            classify_process_failure(
+                b"{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\"}}\n{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}\n"
+            ),
+            None
+        );
+        assert_eq!(
+            classify_process_failure(
+                b"{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\"}}\n{\"type\":\"error\",\"error\":{\"type\":\"other_error\"}}\n"
+            ),
+            None
+        );
     }
 
     #[test]
