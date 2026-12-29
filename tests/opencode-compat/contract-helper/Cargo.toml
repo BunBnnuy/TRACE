@@ -1,0 +1,17 @@
+[package]
+name = "trace-opencode-contract-helper"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+png = "=0.18.1"
+serde_json = "1.0"
+sha2 = "=0.11.3"
+trace-analysis = { path = "../../../crates/trace-analysis" }
+trace-evidence = { path = "../../../crates/trace-evidence" }
+trace-incident = { path = "../../../crates/trace-incident" }
+trace-runner = { path = "../../../crates/trace-runner" }
+
+[lints.rust]
+unsafe_code = "forbid"
