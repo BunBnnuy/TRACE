@@ -796,14 +796,193 @@ async function testHotkeyConflictKeepsMarkButton(rootElement: HTMLElement): Prom
   }
 }
 
+async function testMarkButtonScrollAndHitTesting(rootElement: HTMLElement): Promise<void> {
+  const mock: AnyRecord = {
+    windows: WINDOWS,
+    interactionState: idleInteraction(),
+    replayState: idleReplayState(),
+    pngDataUrl: PNG_DATA_URL,
+  };
+  w.__TRACE_CALLS__ = [];
+  w.__TRACE_MOCK__ = mock;
+  const root = await mountApp(rootElement);
+  try {
+    await waitFor(() => document.querySelectorAll(".window-row").length === 2, "ventanas sintéticas para layout");
+    await selectWindow(WINDOWS[0].title);
+    mock.startReplay = async () => {
+      mock.replayState = activeReplay({
+        uiaEnabled: true,
+        label: "Bug sintetico replay",
+        postContextMs: 1000,
+        clicks: 4,
+      });
+      return clone(mock.replayState);
+    };
+    await clickButton("Activar captura retroactiva", replayCard());
+    await waitFor(
+      () => replayCard().textContent?.includes("Captura retroactiva grabando"),
+      "captura activa para probar scroll y hit testing",
+    );
+    const markButton = await waitFor(
+      () => buttonByText("Marcar bug", replayCard()),
+      "botón Marcar bug para probar scroll y hit testing",
+    );
+
+    const content = document.querySelector<HTMLElement>(".content");
+    const statusbar = document.querySelector<HTMLElement>(".statusbar");
+    const topbar = document.querySelector<HTMLElement>(".topbar");
+    assert(content && statusbar && topbar, "deben existir content, statusbar y topbar");
+    const contentOverflow = getComputedStyle(content).overflowY;
+    assert(
+      contentOverflow === "auto" || contentOverflow === "scroll",
+      `.content debe ser el contenedor de scroll, recibió overflow-y=${contentOverflow}`,
+    );
+    const statusPosition = getComputedStyle(statusbar).position;
+    assert(
+      statusPosition !== "fixed" && statusPosition !== "sticky" && statusPosition !== "absolute",
+      `la statusbar no debe superponerse al contenido; position=${statusPosition}`,
+    );
+
+    const topbarRect = topbar.getBoundingClientRect();
+    const contentRect = content.getBoundingClientRect();
+    const statusbarRect = statusbar.getBoundingClientRect();
+    assert(
+      contentRect.width > 0 && contentRect.height > 0,
+      `el viewport de contenido debe tener tamaño real: ${contentRect.width}x${contentRect.height}`,
+    );
+    assert(
+      contentRect.top >= topbarRect.bottom - 1,
+      `topbar y content no deben solaparse: topbar.bottom=${topbarRect.bottom}, content.top=${contentRect.top}`,
+    );
+    assert(
+      contentRect.bottom <= statusbarRect.top + 0.5,
+      `content y statusbar no deben solaparse: content.bottom=${contentRect.bottom}, statusbar.top=${statusbarRect.top}`,
+    );
+    assert(
+      content.scrollHeight > content.clientHeight,
+      `la vista activa debe requerir scroll normal: scrollHeight=${content.scrollHeight}, clientHeight=${content.clientHeight}`,
+    );
+
+    content.scrollTop = 0;
+    await tick(40);
+    let markRect = markButton.getBoundingClientRect();
+    assert(
+      markRect.width > 0 && markRect.height > 0,
+      `Marcar bug debe tener rect real: ${markRect.width}x${markRect.height}`,
+    );
+    assert(
+      markRect.bottom > contentRect.bottom,
+      `Marcar bug debe empezar fuera del viewport para reproducir el scroll de la ronda: bottom=${markRect.bottom}, content.bottom=${contentRect.bottom}`,
+    );
+
+    // Reproduce el estado de la ronda: solo la franja superior del botón queda
+    // dentro del viewport de scroll; el centro geométrico cae bajo la statusbar.
+    const partialVisiblePx = 9;
+    content.scrollTop = Math.max(
+      0,
+      content.scrollTop + markRect.top - (contentRect.bottom - partialVisiblePx),
+    );
+    await tick(40);
+    markRect = markButton.getBoundingClientRect();
+    assert(
+      markRect.top < contentRect.bottom - 0.5 && markRect.bottom > contentRect.bottom + 0.5,
+      `el botón debe quedar recortado parcialmente: top=${markRect.top}, bottom=${markRect.bottom}, content.bottom=${contentRect.bottom}`,
+    );
+    assert(
+      markRect.bottom > statusbarRect.top,
+      `el rect del botón recortado se extiende sobre la franja de statusbar: bottom=${markRect.bottom}, statusbar.top=${statusbarRect.top}`,
+    );
+    const clippedCenter = {
+      x: markRect.left + markRect.width / 2,
+      y: markRect.top + markRect.height / 2,
+    };
+    const clippedHit = document.elementFromPoint(clippedCenter.x, clippedCenter.y);
+    assert(
+      clippedHit !== null && !markButton.contains(clippedHit),
+      "con el botón parcialmente recortado, su centro no debe ser golpeable (recorte normal del scroll)",
+    );
+
+    // El scroll normal debe poder dejar el botón completamente dentro del
+    // viewport de contenido y por encima de la statusbar.
+    content.scrollTop = Math.min(
+      content.scrollHeight - content.clientHeight,
+      content.scrollTop + Math.ceil(markRect.bottom - (contentRect.bottom - 16)),
+    );
+    await tick(40);
+    markRect = markButton.getBoundingClientRect();
+    assert(
+      markRect.top >= contentRect.top - 0.5 && markRect.bottom <= contentRect.bottom + 0.5,
+      `Marcar bug debe quedar completamente visible tras scroll: top=${markRect.top}, bottom=${markRect.bottom}, content=${contentRect.top}-${contentRect.bottom}`,
+    );
+    assert(
+      markRect.bottom <= statusbarRect.top + 0.5,
+      `Marcar bug no debe quedar bajo la statusbar tras scroll: bottom=${markRect.bottom}, statusbar.top=${statusbarRect.top}`,
+    );
+
+    markButton.focus();
+    await tick(20);
+    assert(document.activeElement === markButton, "Marcar bug debe poder recibir foco");
+    markRect = markButton.getBoundingClientRect();
+    assert(
+      markRect.top >= contentRect.top - 0.5 && markRect.bottom <= contentRect.bottom + 0.5,
+      "el foco no debe sacar a Marcar bug del viewport visible",
+    );
+
+    const hitPoints = [
+      { x: markRect.left + markRect.width / 2, y: markRect.top + markRect.height / 2 },
+      { x: markRect.left + 4, y: markRect.top + 4 },
+      { x: markRect.right - 4, y: markRect.bottom - 4 },
+    ];
+    for (const point of hitPoints) {
+      const hit = document.elementFromPoint(point.x, point.y);
+      assert(
+        hit !== null && markButton.contains(hit),
+        `hit testing debe alcanzar Marcar bug en (${point.x}, ${point.y})`,
+      );
+    }
+
+    let markedByHit = false;
+    mock.markReplay = async () => {
+      markedByHit = true;
+      mock.replayState = mergeReplay(mock.replayState, {
+        pending: pendingView({ label: "Bug sintetico replay", postContextMs: 1000 }),
+      });
+      return clone(mock.replayState);
+    };
+    const centerPoint = hitPoints[0];
+    const centerHit = document.elementFromPoint(centerPoint.x, centerPoint.y);
+    assert(centerHit instanceof HTMLElement && markButton.contains(centerHit), "hit testing del centro");
+    centerHit.click();
+    await waitFor(
+      () => markedByHit && callsOf("mark_replay_bug").length === 1,
+      "Marcar bug debe activarse mediante el elemento realmente golpeado",
+    );
+  } finally {
+    await unmount(root, rootElement);
+  }
+}
+
 async function run(): Promise<void> {
   const rootElement = document.getElementById("root");
   if (!rootElement) throw new Error("No existe #root");
+
+  const viewportMatch = window.location.search.match(/[?&]viewport=(\d+)x(\d+)/);
+  if (viewportMatch) {
+    const expectedWidth = Number(viewportMatch[1]);
+    const expectedHeight = Number(viewportMatch[2]);
+    if (window.innerWidth !== expectedWidth || window.innerHeight !== expectedHeight) {
+      throw new Error(
+        `Viewport headless inesperado: ${window.innerWidth}x${window.innerHeight}; esperado ${expectedWidth}x${expectedHeight}`,
+      );
+    }
+  }
+
   const tests: Array<[string, (root: HTMLElement) => Promise<void>]> = [
     ["inicio, marcado, cancelación del selector, guardado y revisión", testStartMarkCancelSaveAndReview],
     ["pausa, reanudación, opciones, cambio de objetivo y descarte", testPauseResumeOptionsTargetChangeAndDiscard],
     ["exclusión mutua y cierre externo del objetivo", testMutualExclusionAndExternalTargetClosed],
     ["conflicto de atajo sin bloquear el botón de marcado", testHotkeyConflictKeepsMarkButton],
+    ["scroll normal y hit testing de Marcar bug en ventana de ronda y mínima", testMarkButtonScrollAndHitTesting],
   ];
   for (const [name, test] of tests) {
     try {
