@@ -46,6 +46,23 @@ git diff --check -- tests/opencode-compat
 git diff --cached --check -- tests/opencode-compat
 ```
 
+### Compuerta para el binario real (solo preflight)
+
+El host Windows actual **no puede garantizar red exclusivamente loopback sin
+cambiar firewall/red/sistema**, así que el binario real OpenCode 2.6.7 **no se
+arrancó**. La compuerta opt-in comprueba plataforma Linux, usuario no root,
+interfaz única `lo`, ausencia de rutas por defecto/no-loopback, flags explícitos
+y pin SHA-256 del binario; por defecto bloquea con salida 78 y no lee ni ejecuta
+el binario:
+
+```powershell
+node tests\opencode-compat\check-real-opencode-isolation.mjs
+```
+
+La guía reproducible para un contenedor/namespace Linux desechable con solo
+loopback (no ejecutada en este host) está en
+[`REAL-OPENCODE-ISOLATED.md`](REAL-OPENCODE-ISOLATED.md).
+
 ## Casos cubiertos
 
 1. **Fixture real y aprobación:** construye un paquete sintético, selecciona
@@ -75,7 +92,11 @@ git diff --cached --check -- tests/opencode-compat
    variantes del entorno aislado (DB persistente, falta de
    `OPENCODE_DISABLE_PROJECT_CONFIG`, ruta fuera del temporal, config inválida),
    URLs no loopback (sin intentar conexión) y autenticación Basic incorrecta.
-6. **Limpieza:** el workspace sigue vacío, no quedan sesiones en el mock y el
+6. **Compuerta de aislamiento real:** evaluación pura de flags, plataforma,
+   UID, interfaces, rutas `/proc/net/{route,ipv6_route}`, pin SHA-256 del
+   binario y ejecución bloqueada del script con un binario centinela que nunca
+   se ejecuta.
+7. **Limpieza:** el workspace sigue vacío, no quedan sesiones en el mock y el
    directorio temporal se elimina.
 
 ## Límites explícitos
@@ -84,7 +105,11 @@ git diff --cached --check -- tests/opencode-compat
   no se comprobó el contrato exacto de respuestas/eventos del servidor real ni
   el filtrado efectivo de herramientas. El mock sigue el informe y el código
   público auditado, pero una prueba verde no sustituye la prueba de integración
-  real con un binario fijado y verificado.
+  real con un binario fijado y verificado. La compuerta y la guía opt-in para
+  un entorno Linux desechable con solo loopback están en
+  `real-isolation.mjs`, `check-real-opencode-isolation.mjs` y
+  `REAL-OPENCODE-ISOLATED.md`; en este host Windows el binario real queda
+  bloqueado antes de arrancar.
 - **Autenticación sin resolver.** Las credenciales guardadas de OpenCode viven
   en su SQLite; una base `:memory:` no las contiene. La POC no lee ni simula
   credenciales reales y no valida una solución de autenticación.
@@ -108,5 +133,8 @@ git diff --cached --check -- tests/opencode-compat
 - `mock-opencode.mjs`, `mock-provider.mjs`: servidores loopback simulados.
 - `poc-client.mjs`, `png-utils.mjs`, `constants.mjs`: cliente HTTP, validaciones
   de la POC y puertas de entorno/loopback.
+- `real-isolation.mjs`, `check-real-opencode-isolation.mjs`,
+  `REAL-OPENCODE-ISOLATED.md`: compuerta opt-in por defecto bloqueada y guía
+  para un entorno Linux desechable aislado (no ejecutada en este host).
 - `contract-helper/`: binario Rust offline que usa los crates reales de TRACE;
   `Cargo.lock` fija las dependencias locales/cacheadas.

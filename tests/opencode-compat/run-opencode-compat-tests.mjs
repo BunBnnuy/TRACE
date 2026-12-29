@@ -24,6 +24,13 @@ import {
   validateResponseWithRealTrace,
 } from "./poc-client.mjs";
 import { encodePngDataUrl, sha256Hex } from "./png-utils.mjs";
+import {
+  REAL_ISOLATION_EXIT_BLOCKED,
+  evaluateStaticIsolationPreflight,
+  parseProcNetIpv6Route,
+  parseProcNetRoute,
+  verifyPinnedBinary,
+} from "./real-isolation.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, "..", "..");
@@ -467,6 +474,150 @@ try {
       assert.equal(provider.requests.length, 0);
       assert.equal(opencode.state.providerCalls, 0);
     }, fixture);
+  });
+
+  await test("compuerta de aislamiento real: evaluación pura y pin de binario", async () => {
+    const loopbackInterfaces = {
+      lo: [{ address: "127.0.0.1", family: "IPv4", internal: true }],
+    };
+    const base = {
+      env: { TRACE_OPENCODE_REAL_OPT_IN: "1", TRACE_OPENCODE_ISOLATED_ENV: "1" },
+      platform: "linux",
+      uid: 1000,
+      interfaces: loopbackInterfaces,
+      routes: [],
+    };
+    const allowed = evaluateStaticIsolationPreflight(base);
+    assert.equal(allowed.allowed, true);
+    assert.equal(allowed.code, "isolation_preflight_ok");
+    assert.equal(evaluateStaticIsolationPreflight({ ...base, env: {} }).code, "real_binary_opt_in_required");
+    assert.equal(
+      evaluateStaticIsolationPreflight({ ...base, env: { TRACE_OPENCODE_REAL_OPT_IN: "1" } }).code,
+      "isolated_environment_ack_required",
+    );
+    assert.equal(
+      evaluateStaticIsolationPreflight({ ...base, platform: "win32" }).code,
+      "isolation_unverified_platform",
+    );
+    assert.equal(evaluateStaticIsolationPreflight({ ...base, uid: 0 }).code, "non_root_user_required");
+    assert.equal(
+      evaluateStaticIsolationPreflight({
+        ...base,
+        interfaces: {
+          ...loopbackInterfaces,
+          eth0: [{ address: "192.0.2.10", family: "IPv4", internal: false }],
+        },
+      }).code,
+      "non_loopback_interface_present",
+    );
+    assert.equal(
+      evaluateStaticIsolationPreflight({ ...base, routes: null }).code,
+      "network_routes_unverifiable",
+    );
+    assert.equal(
+      evaluateStaticIsolationPreflight({
+        ...base,
+        routes: [{ family: 4, iface: "lo", default: true }],
+      }).code,
+      "default_route_present",
+    );
+    assert.equal(
+      evaluateStaticIsolationPreflight({
+        ...base,
+        routes: [{ family: 4, iface: "eth0", default: false }],
+      }).code,
+      "non_loopback_route_present",
+    );
+
+    const ipv4Routes = parseProcNetRoute(
+      "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n" +
+        "eth0 00000000 0101A8C0 0003 0 0 0 00000000 0 0 0\n" +
+        "lo 0000007F 00000000 0001 0 0 0 000000FF 0 0 0\n",
+    );
+    assert.equal(ipv4Routes.length, 2);
+    assert.equal(ipv4Routes[0].default, true);
+    assert.equal(ipv4Routes[0].iface, "eth0");
+    assert.equal(ipv4Routes[1].default, false);
+    const ipv6Routes = parseProcNetIpv6Route(
+      "00000000000000000000000000000000 00 00000000000000000000000000000000 00 " +
+        "00000000000000000000000000000000 00000100 00000000 00000000 00000001 lo\n",
+    );
+    assert.equal(ipv6Routes.length, 1);
+    assert.equal(ipv6Routes[0].default, true);
+    assert.equal(ipv6Routes[0].iface, "lo");
+
+    const syntheticBinary = path.join(tempRoot, "synthetic-opencode-pin");
+    fs.writeFileSync(syntheticBinary, "poc-synthetic-binary-only");
+    if (process.platform !== "win32") fs.chmodSync(syntheticBinary, 0o755);
+    const digest = sha256Hex(Buffer.from("poc-synthetic-binary-only", "utf8"));
+    assert.equal(
+      verifyPinnedBinary({ binaryPath: syntheticBinary, expectedSha256: digest }).ok,
+      true,
+    );
+    assert.equal(
+      verifyPinnedBinary({ binaryPath: syntheticBinary, expectedSha256: "0".repeat(64) }).code,
+      "real_binary_hash_mismatch",
+    );
+    assert.equal(
+      verifyPinnedBinary({ binaryPath: "relative/path", expectedSha256: digest }).code,
+      "real_binary_path_required",
+    );
+  });
+
+  await test("compuerta de aislamiento real: script bloquea por defecto sin ejecutar centinela", async () => {
+    const marker = path.join(tempRoot, "sentinel-ran.marker");
+    const sentinel =
+      process.platform === "win32"
+        ? path.join(tempRoot, "sentinel-opencode.cmd")
+        : path.join(tempRoot, "sentinel-opencode");
+    if (process.platform === "win32") {
+      fs.writeFileSync(sentinel, `@echo off\r\necho ran > "${marker}"\r\n`);
+    } else {
+      fs.writeFileSync(sentinel, `#!/bin/sh\ntouch "${marker}"\n`);
+      fs.chmodSync(sentinel, 0o755);
+    }
+    const script = path.join(scriptDir, "check-real-opencode-isolation.mjs");
+    const baseEnv = {
+      SystemRoot: process.env.SystemRoot ?? "",
+      WINDIR: process.env.WINDIR ?? "",
+      SystemDrive: process.env.SystemDrive ?? "",
+      TEMP: tmpDir,
+      TMP: tmpDir,
+      TMPDIR: tmpDir,
+    };
+    const noFlags = spawnSync(process.execPath, [script], {
+      encoding: "utf8",
+      windowsHide: true,
+      env: baseEnv,
+    });
+    assert.equal(noFlags.status, REAL_ISOLATION_EXIT_BLOCKED);
+    assert.match(`${noFlags.stdout ?? ""}${noFlags.stderr ?? ""}`, /real_binary_opt_in_required/);
+    assert.equal(fs.existsSync(marker), false);
+
+    const optIn = spawnSync(process.execPath, [script], {
+      encoding: "utf8",
+      windowsHide: true,
+      env: {
+        ...baseEnv,
+        TRACE_OPENCODE_REAL_OPT_IN: "1",
+        TRACE_OPENCODE_ISOLATED_ENV: "1",
+        TRACE_OPENCODE_REAL_BIN: sentinel,
+        TRACE_OPENCODE_REAL_SHA256: sha256Hex(fs.readFileSync(sentinel)),
+      },
+    });
+    assert.equal(fs.existsSync(marker), false);
+    if (process.platform === "win32") {
+      assert.equal(optIn.status, REAL_ISOLATION_EXIT_BLOCKED);
+      assert.match(`${optIn.stdout ?? ""}${optIn.stderr ?? ""}`, /isolation_unverified_platform/);
+    } else if (process.platform === "linux") {
+      assert.ok(
+        optIn.status === REAL_ISOLATION_EXIT_BLOCKED || optIn.status === 0,
+        `estado inesperado de la compuerta: ${optIn.status}`,
+      );
+      assert.match(`${optIn.stdout ?? ""}${optIn.stderr ?? ""}`, /BLOQUEADO|PREFLIGHT_OK/);
+    } else {
+      assert.equal(optIn.status, REAL_ISOLATION_EXIT_BLOCKED);
+    }
   });
 
   await test("limpieza: workspace vacío y sesiones del simulador cerradas", async () => {
