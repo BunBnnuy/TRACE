@@ -69,6 +69,26 @@ pub enum RunnerError {
     },
     /// Los metadatos de la imagen no coinciden con el contexto aprobado.
     ApprovedInputMismatch,
+    /// Una imagen supera el máximo inline admitido por OpenCode.
+    OpenCodeImageTooLarge {
+        /// Máximo en bytes.
+        max: usize,
+    },
+    /// Los bytes agregados de las imágenes superan el máximo inline de OpenCode.
+    OpenCodeImagesTotalTooLarge {
+        /// Máximo en bytes.
+        max: usize,
+    },
+    /// El cuerpo JSON de la petición OpenCode supera el máximo permitido.
+    OpenCodeRequestTooLarge {
+        /// Máximo en bytes.
+        max: usize,
+    },
+    /// Los datos de entrada del contrato OpenCode no son válidos.
+    OpenCodeContractInvalid {
+        /// Motivo estático del rechazo.
+        reason: &'static str,
+    },
     /// Error seguro procedente de `trace-analysis`.
     Analysis(AnalysisError),
     /// No se pudo crear el entorno temporal mínimo.
@@ -144,6 +164,10 @@ impl RunnerError {
                 "selected_image_reverification_failed"
             }
             Self::ApprovedInputMismatch => "approved_input_mismatch",
+            Self::OpenCodeImageTooLarge { .. } => "opencode_image_too_large",
+            Self::OpenCodeImagesTotalTooLarge { .. } => "opencode_images_total_too_large",
+            Self::OpenCodeRequestTooLarge { .. } => "opencode_request_too_large",
+            Self::OpenCodeContractInvalid { .. } => "opencode_contract_invalid",
             Self::Analysis(error) => error.code(),
             Self::TempWorkspaceFailed => "temp_workspace_failed",
             Self::TempIo { .. } => "temp_io_error",
@@ -219,6 +243,18 @@ impl fmt::Display for RunnerError {
             }
             Self::ApprovedInputMismatch => {
                 f.write_str("la imagen seleccionada no coincide con el contexto aprobado")
+            }
+            Self::OpenCodeImageTooLarge { max } => {
+                write!(f, "la imagen supera el máximo inline de OpenCode de {max} bytes")
+            }
+            Self::OpenCodeImagesTotalTooLarge { max } => {
+                write!(f, "las imágenes superan el máximo inline agregado de OpenCode de {max} bytes")
+            }
+            Self::OpenCodeRequestTooLarge { max } => {
+                write!(f, "la petición OpenCode supera el máximo de {max} bytes")
+            }
+            Self::OpenCodeContractInvalid { reason } => {
+                write!(f, "contrato de petición OpenCode inválido: {reason}")
             }
             Self::Analysis(error) => write!(f, "validación de trace-analysis fallida: {error}"),
             Self::TempWorkspaceFailed => {

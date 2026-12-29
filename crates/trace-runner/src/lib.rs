@@ -34,9 +34,14 @@
 //!    `codex features list` / `codex debug prompt-input` muestra herramientas
 //!    restantes aun desactivando las funciones indicadas. Devuelve siempre
 //!    [`RunnerError::RestrictedModeUnavailable`] antes de crear temporales o
-//!    lanzar procesos. OpenCode tampoco tiene un modo CLI documentado sin
-//!    herramientas y no se implementa adaptador.
-//! 5. El conducto de proceso es código de producción reutilizable entre
+//!    lanzar procesos.
+//! 5. **OpenCode 2.6.7: contrato HTTP offline, sin adaptador ni proveedor
+//!    habilitado.** [`OpenCodeHttpContract`] construye únicamente los cuerpos
+//!    JSON validados por el arnés (configuración sin herramientas, sesión y
+//!    prompt con PNG inline acotado) a partir de [`ApprovedAnalysis`]. No hay
+//!    transporte HTTP, proceso, ejecución real ni disponibilidad de proveedor
+//!    en producción hasta resolver el aislamiento.
+//! 6. El conducto de proceso es código de producción reutilizable entre
 //!    adaptadores: sin shell, con `CREATE_NO_WINDOW` y job object de Windows
 //!    (`win32job`, API segura) que termina el árbol de procesos al cancelar,
 //!    agotar el plazo, exceder límites o finalizar; con límites acotados de
@@ -70,6 +75,7 @@ mod approval;
 mod claude;
 mod error;
 mod executable;
+mod opencode;
 mod plan;
 mod process;
 mod runner;
@@ -86,6 +92,12 @@ pub use claude::{
 pub use error::RunnerError;
 pub use executable::{ClaudeExecutable, CodexExecutable};
 pub use limits::*;
+pub use opencode::{
+    OpenCodeHttpContract, OpenCodeModel, OpenCodeRequestOptions, OPENCODE_AGENT_ID,
+    OPENCODE_AGENT_SYSTEM_PROMPT, OPENCODE_ANALYSIS_PROMPT, OPENCODE_HTTP_MAX_ATTACHMENT_BYTES,
+    OPENCODE_HTTP_MAX_PROMPT_BYTES, OPENCODE_HTTP_MAX_TOTAL_IMAGE_BYTES,
+    OPENCODE_MEDIA_MAX_BASE64_BYTES, OPENCODE_MEDIA_MAX_DIMENSION, VERIFIED_OPENCODE_HTTP_VERSION,
+};
 pub use plan::{
     codex_isolation_capability, IsolationCapability, BLOCKED_REASON, RESPONSE_JSON_SCHEMA,
 };

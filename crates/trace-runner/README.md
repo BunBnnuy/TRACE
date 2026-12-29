@@ -16,8 +16,11 @@ Estado de los proveedores:
   conocidas no deja cero herramientas (véase [Codex y OpenCode](#codex-y-opencode)).
   `CodexRunner::run` devuelve siempre `RunnerError::RestrictedModeUnavailable`
   antes de crear temporales o procesos.
-- **OpenCode 2.6.7: sin adaptador.** No se encontró un modo CLI documentado que
-  garantice cero herramientas; se documenta la conclusión y no se implementa.
+- **OpenCode 2.6.7: contrato HTTP offline, sin adaptador ni transporte.** Se
+  implementa `OpenCodeHttpContract` para construir la configuración y los
+  cuerpos JSON validados por el arnés aislado, con PNG inline acotado y sin
+  herramientas. El proveedor sigue bloqueado en producción y no existe cliente
+  HTTP, ejecución ni habilitación hasta resolver el aislamiento.
 
 - Solo biblioteca: no incluye binario, CLI, Tauri, hooks de escritorio ni
   registros. La ejecución real solo ocurre cuando el llamador invoca
@@ -62,8 +65,10 @@ leyeron credenciales.
 - `codex-cli 0.180.0`: `--version`, `features list`,
   `debug prompt-input --help` y una ejecución local de
   `debug prompt-input --disable shell_tool --disable view_image --disable apps --disable plugins --disable hooks --disable computer_use --disable browser_use --disable code_mode_host` en un directorio temporal vacío. No llamó a ningún modelo.
-- `opencode v2.6.7`: `--version`, `--help`, `run --help` y documentación
-  pública oficial de herramientas/permisos/agentes. No se implementa adaptador.
+- `opencode v2.6.7`: `--version`, `--help`, `run --help`, documentación pública
+  oficial de herramientas/permisos/agentes y validación aislada del contrato
+  HTTP en contenedor `--network none` contra proveedor simulado (sin modelo ni
+  credenciales). No se implementa adaptador ni transporte.
 
 ## Flujo de uso
 
@@ -309,9 +314,12 @@ configuración de agente. La comprobación de `--help` usa además un
   `process_spawn_failed`, `process_wait_failed`, `process_timed_out`,
   `process_cancelled`, `process_output_limit_exceeded`, `help_process_failed`,
   `process_failed`, `response_too_large`, `response_missing`,
-  `response_not_regular`, `response_read_failed`, `response_envelope_invalid`
-  y los códigos estáticos
-  de `AnalysisError`.
+  `response_not_regular`, `response_read_failed`, `response_envelope_invalid`,
+  `opencode_image_too_large`, `opencode_images_total_too_large`,
+  `opencode_request_too_large`, `opencode_contract_invalid` y los códigos
+  estáticos de `AnalysisError`. Los errores de contrato OpenCode solo contienen
+  códigos, límites o motivos estáticos; nunca contexto, imágenes, Base64, rutas
+  ni modelos recibidos.
 - Razones estáticas de `response_envelope_invalid`: `empty_stdout`,
   `invalid_line`, `event_not_object`, `missing_event_type`, `duplicate_init`,
   `init_tools_invalid`, `init_tool_not_allowed`,
@@ -374,7 +382,7 @@ opción documentada que impida leer rutas absolutas del proyecto/secretos;
 cero herramientas de archivos/comandos/red/escritorio y **Codex sigue
 bloqueado**.
 
-### OpenCode 2.6.7 — sin adaptador
+### OpenCode 2.6.7 — contrato HTTP offline (sin adaptador)
 
 `opencode run --help` no ofrece ninguna opción de herramientas/desactivación
 global ni un modo de configuración estricto. La documentación pública oficial
@@ -382,7 +390,40 @@ de OpenCode V2 describe reglas de permisos (`deny`) por agente/acción y
 plugins/MCP, pero no un modo CLI documentado que elimine todas las herramientas
 integradas, MCP, plugins y acciones personalizadas ni que aísle la
 configuración del usuario/proyecto. Como no puede restringirse de forma
-demostrable a cero herramientas, no se implementa adaptador.
+demostrable a cero herramientas, **no se implementa adaptador ni se habilita el
+proveedor**.
+
+Sí existe un contrato offline (`src/opencode.rs`) que traslada la construcción
+de la petición HTTP 2.6.7 validada en el arnés aislado:
+
+- `OpenCodeModel::new(provider_id, model_id)` valida una referencia segura.
+- `OpenCodeRequestOptions::new(model, provider_base_url, workspace_directory)`
+  exige URL loopback `http://127.0.0.1:<puerto>/v1` (sin proveedor real todavía)
+  y un directorio de trabajo absoluto sin controles.
+- `OpenCodeHttpContract::build(&approved, &options)` devuelve
+  `config_json()` para `OPENCODE_CONFIG_CONTENT`, `session_create_json()` para
+  `POST /api/session` y `prompt_json()` para `POST /api/session/:id/prompt`.
+- La configuración fija agente `trace-analysis` con `permissions` deny `*`,
+  `policies` deny para `tool.use`, `mcp.use`, `plugin.use`, `skill.use` y
+  `websearch.use`, `plugins: []`, `mcp.servers: {}` y
+  `media.image.auto_resize: false`; el proveedor local se declara sin
+  credenciales y con paquete `@opencode/ai/providers/openai-compatible`.
+- El prompt lleva el contexto aprobado y etiquetas `IMAGEN ADJUNTA N` con
+  `evidence_id`/SHA-256; cada PNG viaja íntegro como
+  `data:image/png;base64,...` con `source.type = "inline"`, sin rutas ni
+  archivos temporales y sin redimensionar. No se envía ninguna herramienta ni
+  esquema de salida nativo.
+- Límites duros antes de codificar: 20 MiB por imagen
+  (`OPENCODE_HTTP_MAX_ATTACHMENT_BYTES`), 64 MiB agregados
+  (`OPENCODE_HTTP_MAX_TOTAL_IMAGE_BYTES`), 45 MiB Base64 por imagen y 96 MiB de
+  cuerpo JSON (`OPENCODE_HTTP_MAX_PROMPT_BYTES`). Se reverifican identidad,
+  SHA-256, cabecera y dimensiones PNG, y se calcula el tamaño exacto del cuerpo
+  con Base64 antes de asignarlo. Cualquier exceso devuelve un error estático
+  (`opencode_image_too_large`, `opencode_images_total_too_large`,
+  `opencode_request_too_large`, etc.) sin codificar las imágenes.
+- `Debug` del contrato solo muestra contadores/longitudes, nunca contenido.
+- Sin transporte, proceso, socket ni red: no existe ruta de ejecución real ni
+  cambio en la disponibilidad del proveedor `opencode` en el backend.
 
 ## Seguridad, privacidad y limitaciones
 
@@ -484,7 +525,8 @@ Cobertura:
   errores/`Debug`, `Debug` sin rutas;
 - Codex: bloqueo siempre, motivo actualizado con evidencia `features list` /
   `debug prompt-input`, perfil simulado de pruebas;
-- OpenCode: conclusión documentada sin adaptador;
+- OpenCode: contrato offline con paridad de configuración, sesión, prompt,
+  PNG inline, límites y errores negativos; sin adaptador ni transporte;
 - validación de citas/campos mediante `trace-analysis` y límites públicos.
 
 ## Archivos del crate
@@ -492,6 +534,7 @@ Cobertura:
 | Ruta | Descripción |
 | --- | --- |
 | `src/lib.rs` | Documentación y reexportaciones públicas |
+| `src/opencode.rs` | Contrato HTTP offline OpenCode 2.6.7 (sin transporte) |
 | `src/limits.rs` | Versiones verificadas, constantes y `RunLimits` |
 | `src/error.rs` | `RunnerError` con códigos estáticos |
 | `src/executable.rs` | Selección/verificación nativa y SHA-256 de Claude/Codex |
@@ -503,6 +546,7 @@ Cobertura:
 | `src/workspace.rs` | Entorno temporal mínimo de producción |
 | `tests/common/mod.rs` | Exportación sintética real y compilación de procesos simulados |
 | `tests/claude_contract.rs` | Pruebas públicas/end-to-end del adaptador Claude |
+| `tests/opencode_contract.rs` | Paridad y negativos offline del contrato HTTP OpenCode |
 | `tests/runner_contract.rs` | Pruebas de contrato de aprobación, Codex bloqueado y límites |
 | `tests/support/fake_claude.rs` | Proceso nativo sintético para Claude |
 | `tests/support/fake_codex.rs` | Proceso nativo sintético para el perfil Codex bloqueado |

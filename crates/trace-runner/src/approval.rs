@@ -314,7 +314,7 @@ fn verify_png_decodes(bytes: &[u8], width: u32, height: u32) -> Result<(), Runne
     Ok(())
 }
 
-fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+pub(crate) fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 24 || bytes[..8] != PNG_SIGNATURE {
         return None;
     }
@@ -331,7 +331,7 @@ fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((width, height))
 }
 
-fn valid_sha256(value: &str) -> bool {
+pub(crate) fn valid_sha256(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -349,7 +349,7 @@ fn valid_public_identifier(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
