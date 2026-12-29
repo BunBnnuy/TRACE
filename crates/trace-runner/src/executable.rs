@@ -70,6 +70,57 @@ impl CodexExecutable {
     }
 }
 
+/// Ejecutable nativo verificado para el supervisor experimental de OpenCode.
+///
+/// La selección no ejecuta nada. El supervisor bloqueado en producción solo
+/// puede usar esta referencia en pruebas internas con un proceso sintético;
+/// nunca busca `opencode` en `PATH` ni acepta scripts o enlaces.
+#[derive(Clone)]
+pub struct OpenCodeExecutable {
+    inner: VerifiedNative,
+}
+
+impl fmt::Debug for OpenCodeExecutable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenCodeExecutable")
+            .field("bytes", &self.inner.bytes)
+            .field("sha256", &self.inner.sha256)
+            .finish()
+    }
+}
+
+impl OpenCodeExecutable {
+    /// Selecciona y verifica un ejecutable nativo por ruta absoluta explícita.
+    ///
+    /// Rechaza rutas relativas, directorios, enlaces simbólicos, puntos de
+    /// reanálisis y archivos sin cabecera nativa PE/ELF/Mach-O.
+    pub fn select(path: &Path) -> Result<Self, RunnerError> {
+        Ok(Self {
+            inner: select_native(path)?,
+        })
+    }
+
+    /// Ruta absoluta canonicalizada del ejecutable seleccionado.
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    /// Tamaño en bytes leído durante la verificación.
+    pub fn bytes(&self) -> u64 {
+        self.inner.bytes
+    }
+
+    /// SHA-256 hexadecimal de los bytes verificados.
+    pub fn sha256(&self) -> &str {
+        &self.inner.sha256
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reverify_sha256(&self) -> Result<(), RunnerError> {
+        reverify_native(&self.inner)
+    }
+}
+
 /// Ejecutable nativo verificado y seleccionado explícitamente por el llamador
 /// para el adaptador restringido de Claude Code CLI.
 ///

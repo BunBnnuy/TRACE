@@ -33,7 +33,7 @@ impl CancellationToken {
 }
 
 #[cfg(test)]
-pub(crate) use execution::run_process;
+pub(crate) use execution::{run_process, ManagedExit, ManagedProcess};
 pub(crate) use execution::{run_process_checked, ProcessSpec};
 
 mod execution {
@@ -147,6 +147,142 @@ mod execution {
         fn terminate(&mut self) {}
     }
 
+    fn spawn_assigned<F>(
+        mut command: Command,
+        before_spawn: F,
+    ) -> Result<(ChildGuard, ProcessTree), RunnerError>
+    where
+        F: FnOnce() -> Result<(), RunnerError>,
+    {
+        let mut tree = ProcessTree::create()?;
+        before_spawn()?;
+        let child = command
+            .spawn()
+            .map_err(|_| RunnerError::ProcessSpawnFailed)?;
+        let mut guard = ChildGuard(Some(child));
+        if let Err(error) = tree.assign(guard.child_mut()) {
+            tree.terminate();
+            guard.kill_and_wait();
+            return Err(error);
+        }
+        Ok((guard, tree))
+    }
+
+    #[cfg(test)]
+    pub(crate) enum ManagedExit {
+        Running,
+        Exited,
+    }
+
+    #[cfg(test)]
+    pub(crate) struct ManagedProcess {
+        child: Option<ChildGuard>,
+        tree: Option<ProcessTree>,
+    }
+
+    #[cfg(test)]
+    impl ManagedProcess {
+        pub(crate) fn spawn<F>(
+            program: &std::path::Path,
+            args: &[OsString],
+            cwd: &std::path::Path,
+            env: &[(OsString, OsString)],
+            before_spawn: F,
+        ) -> Result<Self, RunnerError>
+        where
+            F: FnOnce() -> Result<(), RunnerError>,
+        {
+            let mut command = Command::new(program);
+            command
+                .args(args)
+                .current_dir(cwd)
+                .env_clear()
+                .envs(env.iter().map(|(key, value)| (key, value)))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+            let (guard, tree) = spawn_assigned(command, before_spawn)?;
+            Ok(Self {
+                child: Some(guard),
+                tree: Some(tree),
+            })
+        }
+
+        pub(crate) fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+            self.child.as_mut()?.child_mut().stdout.take()
+        }
+
+        pub(crate) fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
+            self.child.as_mut()?.child_mut().stderr.take()
+        }
+
+        pub(crate) fn try_wait(&mut self) -> Result<ManagedExit, RunnerError> {
+            let guard = self.child.as_mut().ok_or(RunnerError::ProcessWaitFailed)?;
+            match guard.child_mut().try_wait() {
+                Ok(Some(_)) => Ok(ManagedExit::Exited),
+                Ok(None) => Ok(ManagedExit::Running),
+                Err(_) => Err(RunnerError::ProcessWaitFailed),
+            }
+        }
+
+        pub(crate) fn terminate_and_wait(
+            &mut self,
+            timeout: Duration,
+        ) -> Result<Option<i32>, RunnerError> {
+            if let Some(mut tree) = self.tree.take() {
+                tree.terminate();
+            }
+            if let Some(guard) = self.child.as_mut() {
+                let deadline = Instant::now()
+                    .checked_add(timeout)
+                    .unwrap_or_else(|| Instant::now() + timeout);
+                loop {
+                    match guard.child_mut().try_wait() {
+                        Ok(Some(status)) => {
+                            self.child.take();
+                            return Ok(status.code());
+                        }
+                        Ok(None) => {
+                            if Instant::now() >= deadline {
+                                self.kill_now();
+                                return Err(RunnerError::ProcessWaitFailed);
+                            }
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            thread::sleep(POLL_INTERVAL.min(remaining));
+                        }
+                        Err(_) => {
+                            self.kill_now();
+                            return Err(RunnerError::ProcessWaitFailed);
+                        }
+                    }
+                }
+            }
+            Ok(None)
+        }
+
+        fn kill_now(&mut self) {
+            if let Some(mut tree) = self.tree.take() {
+                tree.terminate();
+            }
+            if let Some(mut guard) = self.child.take() {
+                guard.kill_and_wait();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for ManagedProcess {
+        fn drop(&mut self) {
+            self.kill_now();
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn run_process(spec: ProcessSpec) -> Result<ProcessResult, RunnerError> {
         run_process_checked(spec, || Ok(()))
@@ -179,17 +315,7 @@ mod execution {
             command.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let mut tree = ProcessTree::create()?;
-        before_spawn()?;
-        let child = command
-            .spawn()
-            .map_err(|_| RunnerError::ProcessSpawnFailed)?;
-        let mut guard = ChildGuard(Some(child));
-        if let Err(error) = tree.assign(guard.child_mut()) {
-            tree.terminate();
-            guard.kill_and_wait();
-            return Err(error);
-        }
+        let (mut guard, mut tree) = spawn_assigned(command, before_spawn)?;
 
         let stdin = guard
             .child_mut()

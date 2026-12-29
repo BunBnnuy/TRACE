@@ -590,7 +590,7 @@ fn ensure_allowed_keys(
     Ok(())
 }
 
-fn parse_strict_json(body: &[u8], max_bytes: usize) -> Result<Value, RunnerError> {
+pub(crate) fn parse_strict_json(body: &[u8], max_bytes: usize) -> Result<Value, RunnerError> {
     if body.len() > max_bytes {
         return Err(RunnerError::ResponseTooLarge { max: max_bytes });
     }

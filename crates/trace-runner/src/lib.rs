@@ -50,7 +50,16 @@
 //!    `http://127.0.0.1:<puerto>`, autenticación local de prueba explícita,
 //!    sin TLS, proxy ni redirecciones, plazos/límites y limpieza de sesión
 //!    incluso en error, timeout o cancelación. El backend sigue sin invocar
-//!    este flujo ni habilitar `opencode` en producción.
+//!    este flujo ni habilitar `opencode` en producción. [`OpenCodeServeSupervisor`]
+//!    es un supervisor experimental del proceso `opencode serve`
+//!    **deshabilitado en producción**: su ruta pública devuelve siempre
+//!    [`RunnerError::RestrictedModeUnavailable`] antes de crear temporales o
+//!    procesos. Las pruebas internas con un proceso hijo nativo sintético
+//!    simulan `serve` en loopback reutilizando el Job Object y el entorno
+//!    temporal, con argumentos documentados
+//!    `serve --hostname 127.0.0.1 --port 0`, preflight autenticado
+//!    `/api/info` (versión 2.6.7 y URLs loopback del mismo puerto) antes de
+//!    enviar datos, plazos de inicio/cierre, cancelación y limpieza del árbol.
 //! 6. El conducto de proceso es código de producción reutilizable entre
 //!    adaptadores: sin shell, con `CREATE_NO_WINDOW` y job object de Windows
 //!    (`win32job`, API segura) que termina el árbol de procesos al cancelar,
@@ -75,8 +84,10 @@
 //!   OpenCode inválidas usan `opencode_response_invalid` con motivos estáticos;
 //!   el flujo local usa `opencode_flow_invalid`, `opencode_flow_timeout`,
 //!   `opencode_flow_cancelled`, `opencode_flow_transport_failed` y
-//!   `opencode_flow_cleanup_failed`; los excesos usan `response_too_large` y la
-//!   validación delegada en `trace-analysis` conserva sus códigos estáticos.
+//!   `opencode_flow_cleanup_failed`; el supervisor experimental usa
+//!   `opencode_supervisor_invalid` con motivos estáticos; los excesos usan
+//!   `response_too_large` y la validación delegada en `trace-analysis`
+//!   conserva sus códigos estáticos.
 //!   La contraseña local de prueba y la cabecera `Authorization` nunca
 //!   aparecen en errores o `Debug`.
 //! - [`RunOutcome`] implementa `Debug` mostrando solo [`RunMetadata`].
@@ -95,6 +106,7 @@ mod executable;
 mod opencode;
 mod opencode_flow;
 mod opencode_response;
+mod opencode_supervisor;
 mod plan;
 mod process;
 mod runner;
@@ -109,7 +121,7 @@ pub use claude::{
     CLAUDE_INHERITED_ENV_VARS, CLAUDE_REQUIRED_HELP_OPTIONS, CLAUDE_RESPONSE_JSON_SCHEMA,
 };
 pub use error::RunnerError;
-pub use executable::{ClaudeExecutable, CodexExecutable};
+pub use executable::{ClaudeExecutable, CodexExecutable, OpenCodeExecutable};
 pub use limits::*;
 pub use opencode::{
     OpenCodeHttpContract, OpenCodeModel, OpenCodeRequestOptions, OPENCODE_AGENT_ID,
@@ -130,6 +142,15 @@ pub use opencode_response::{
     OpenCodeTurn, OpenCodeValidatedResponse, OPENCODE_HTTP_MAX_ASSISTANT_PARTS,
     OPENCODE_HTTP_MAX_ASSISTANT_TEXT_BYTES, OPENCODE_HTTP_MAX_MESSAGES_RESPONSE_BYTES,
     OPENCODE_HTTP_MAX_PROMPT_RESPONSE_BYTES, OPENCODE_HTTP_MAX_SESSION_RESPONSE_BYTES,
+};
+pub use opencode_supervisor::{
+    opencode_supervisor_capability, OpenCodeServeSupervisor, OpenCodeSupervisorCapability,
+    OpenCodeSupervisorLimits, OpenCodeSupervisorMetadata, OpenCodeSupervisorOutcome,
+    OPENCODE_SERVE_ARGS, OPENCODE_SUPERVISOR_BLOCKED_REASON,
+    OPENCODE_SUPERVISOR_DEFAULT_SHUTDOWN_TIMEOUT, OPENCODE_SUPERVISOR_DEFAULT_STARTUP_TIMEOUT,
+    OPENCODE_SUPERVISOR_MAX_INFO_RESPONSE_BYTES, OPENCODE_SUPERVISOR_MAX_SHUTDOWN_TIMEOUT,
+    OPENCODE_SUPERVISOR_MAX_STARTUP_TIMEOUT, OPENCODE_SUPERVISOR_MAX_STDERR_BYTES,
+    OPENCODE_SUPERVISOR_MAX_STDOUT_BYTES, OPENCODE_SUPERVISOR_MIN_TIMEOUT,
 };
 pub use plan::{
     codex_isolation_capability, IsolationCapability, BLOCKED_REASON, RESPONSE_JSON_SCHEMA,

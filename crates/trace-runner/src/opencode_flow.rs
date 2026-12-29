@@ -92,7 +92,7 @@ impl OpenCodeLocalEndpoint {
         self.port
     }
 
-    fn url_for(&self, path: &str) -> Result<String, RunnerError> {
+    pub(crate) fn url_for(&self, path: &str) -> Result<String, RunnerError> {
         if !valid_api_path(path) {
             return Err(flow_invalid("destination"));
         }
@@ -141,7 +141,7 @@ impl OpenCodeLocalAuth {
         })
     }
 
-    fn authorization_header(&self) -> &str {
+    pub(crate) fn authorization_header(&self) -> &str {
         &self.authorization
     }
 }
@@ -219,7 +219,7 @@ impl fmt::Debug for OpenCodeHttpRequest {
 }
 
 impl OpenCodeHttpRequest {
-    fn new(
+    pub(crate) fn new(
         method: &'static str,
         url: String,
         authorization: String,

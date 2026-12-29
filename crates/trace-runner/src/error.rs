@@ -107,6 +107,11 @@ pub enum RunnerError {
     OpenCodeFlowCancelled,
     /// No se pudo limpiar (borrar) la sesión local de OpenCode.
     OpenCodeFlowCleanupFailed,
+    /// El supervisor experimental de OpenCode rechazó el proceso o su identidad.
+    OpenCodeSupervisorInvalid {
+        /// Motivo estático del rechazo, sin contenido de la salida ni secretos.
+        reason: &'static str,
+    },
     /// Error seguro procedente de `trace-analysis`.
     Analysis(AnalysisError),
     /// No se pudo crear el entorno temporal mínimo.
@@ -192,6 +197,7 @@ impl RunnerError {
             Self::OpenCodeFlowTimedOut => "opencode_flow_timeout",
             Self::OpenCodeFlowCancelled => "opencode_flow_cancelled",
             Self::OpenCodeFlowCleanupFailed => "opencode_flow_cleanup_failed",
+            Self::OpenCodeSupervisorInvalid { .. } => "opencode_supervisor_invalid",
             Self::Analysis(error) => error.code(),
             Self::TempWorkspaceFailed => "temp_workspace_failed",
             Self::TempIo { .. } => "temp_io_error",
@@ -295,6 +301,9 @@ impl fmt::Display for RunnerError {
             Self::OpenCodeFlowCancelled => f.write_str("el flujo OpenCode fue cancelado"),
             Self::OpenCodeFlowCleanupFailed => {
                 f.write_str("no se pudo limpiar la sesión local de OpenCode")
+            }
+            Self::OpenCodeSupervisorInvalid { reason } => {
+                write!(f, "supervisor experimental de OpenCode inválido: {reason}")
             }
             Self::Analysis(error) => write!(f, "validación de trace-analysis fallida: {error}"),
             Self::TempWorkspaceFailed => {

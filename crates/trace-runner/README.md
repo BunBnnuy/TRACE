@@ -16,17 +16,19 @@ Estado de los proveedores:
   conocidas no deja cero herramientas (véase [Codex y OpenCode](#codex-y-opencode)).
   `CodexRunner::run` devuelve siempre `RunnerError::RestrictedModeUnavailable`
   antes de crear temporales o procesos.
-- **OpenCode 2.6.7: contrato, respuestas y flujo local de prueba en loopback,
-  sin adaptador ni proveedor habilitado.** Se implementa `OpenCodeHttpContract`
-  para construir la configuración y los cuerpos JSON validados por el arnés
-  aislado, con PNG inline acotado y sin herramientas, la interpretación estricta
-  de respuestas (`parse_session_response`, `parse_prompt_response`,
-  `interpret_messages_response`) que valida respuesta y citas con
-  `ApprovedAnalysis`, y `OpenCodeSessionFlow` sobre `reqwest` bloqueante con
-  destinos exclusivamente `http://127.0.0.1:<puerto>`, autenticación local de
-  prueba, sin TLS/proxy/redirecciones y con limpieza de sesión. El proveedor
-  sigue bloqueado en producción: el backend no invoca este flujo ni se
-  habilitan credenciales reales, procesos OpenCode, Docker o red externa.
+- **OpenCode 2.6.7: contrato, respuestas, flujo local de prueba en loopback y
+  supervisor experimental deshabilitado en producción.** Se implementa
+  `OpenCodeHttpContract` para construir la configuración y los cuerpos JSON
+  validados por el arnés aislado, con PNG inline acotado y sin herramientas, la
+  interpretación estricta de respuestas (`parse_session_response`,
+  `parse_prompt_response`, `interpret_messages_response`) que valida respuesta
+  y citas con `ApprovedAnalysis`, `OpenCodeSessionFlow` sobre `reqwest`
+  bloqueante con destinos exclusivamente `http://127.0.0.1:<puerto>`,
+  autenticación local de prueba, sin TLS/proxy/redirecciones y con limpieza de
+  sesión, y `OpenCodeServeSupervisor` experimental para el ciclo de vida de un
+  proceso `serve` **solo en pruebas con un hijo nativo sintético**. El
+  proveedor sigue bloqueado en producción: el backend no invoca este flujo ni
+  se habilitan credenciales reales, procesos OpenCode, Docker o red externa.
 
 - Solo biblioteca: no incluye binario, CLI, Tauri, hooks de escritorio ni
   registros. La ejecución real solo ocurre cuando el llamador invoca
@@ -325,11 +327,12 @@ configuración de agente. La comprobación de `--help` usa además un
   `opencode_request_too_large`, `opencode_contract_invalid`,
   `opencode_response_invalid`, `opencode_flow_invalid`,
   `opencode_flow_transport_failed`, `opencode_flow_timeout`,
-  `opencode_flow_cancelled`, `opencode_flow_cleanup_failed` y los códigos
-  estáticos de `AnalysisError`. Los errores de contrato, respuesta y flujo
-  OpenCode solo contienen códigos, límites o motivos estáticos; nunca contexto,
-  imágenes, Base64, rutas, IDs de sesión/mensaje, texto de respuesta,
-  credenciales, cabeceras ni proveedores/modelos recibidos.
+  `opencode_flow_cancelled`, `opencode_flow_cleanup_failed`,
+  `opencode_supervisor_invalid` y los códigos estáticos de `AnalysisError`. Los
+  errores de contrato, respuesta, flujo y supervisor OpenCode solo contienen
+  códigos, límites o motivos estáticos; nunca contexto, imágenes, Base64,
+  rutas, IDs de sesión/mensaje, texto de respuesta, credenciales, cabeceras,
+  salida del proceso ni proveedores/modelos recibidos.
 - Razones estáticas de `response_envelope_invalid`: `empty_stdout`,
   `invalid_line`, `event_not_object`, `missing_event_type`, `duplicate_init`,
   `init_tools_invalid`, `init_tool_not_allowed`,
@@ -578,6 +581,74 @@ bloqueante con `default-features = false` y feature `blocking`):
   resuelve autenticación persistente, configuración administrada/Console,
   aislamiento de proveedor real ni transporte de producción.
 
+Supervisor experimental del proceso (`src/opencode_supervisor.rs`,
+deshabilitado en producción):
+
+- `OpenCodeServeSupervisor::run` devuelve siempre
+  `RunnerError::RestrictedModeUnavailable` antes de usar la entrada, crear
+  temporales, lanzar procesos o abrir sockets. `OpenCodeExecutable::select`
+  reutiliza la verificación nativa/SHA-256 de ejecutables, pero el supervisor
+  no se conecta al backend, a la UI ni al proveedor en producción. La capacidad
+  `opencode_supervisor_capability()` expone `experimental: true`,
+  `production_enabled: false`, motivo estático y argumentos verificados.
+- Los argumentos fijos son únicamente los documentados en
+  `logs/opencode-public.md`, `tests/opencode-compat/REAL-OPENCODE-ISOLATED.md` y
+  `tests/opencode-compat/run-real-opencode-container.mjs`:
+  `OPENCODE_SERVE_ARGS = ["serve", "--hostname", "127.0.0.1", "--port", "0"]`.
+  No se inventan flags adicionales ni se afirma aislamiento real de red,
+  configuración administrada, credenciales o sesiones de OpenCode 2.6.7.
+- En las pruebas internas (`#[cfg(test)]`), el pipeline reutiliza
+  `TempWorkspace` y el `ManagedProcess` con Job Object del conducto de procesos:
+  - Entorno hijo construido desde cero (`env_clear`): HOME/USERPROFILE,
+    APPDATA/LOCALAPPDATA, XDG_*, TEMP/TMP/TMPDIR y `OPENCODE_CONFIG_DIR`
+    temporales; `OPENCODE_DB=:memory:`; `OPENCODE_CONFIG_CONTENT` del contrato;
+    `OPENCODE_DISABLE_PROJECT_CONFIG/CLAUDE_CODE/MODELS_FETCH/AUTOUPDATE=1`;
+    `OPENCODE_PASSWORD` local generada en memoria; `PATH` a directorio vacío;
+    `NO_COLOR/TERM/LANG/LC_ALL` fijos. Solo se copian del sistema
+    `SystemRoot`/`WINDIR`/`SystemDrive` si existen; nunca se heredan proxies,
+    API keys, `HOME` real ni variables `OPENCODE_*` ajenas.
+  - Tras `ManagedProcess::spawn` (con reverificación SHA-256 del ejecutable
+    inmediatamente antes), se lee `stdout` acotado (64 KiB) hasta obtener una
+    única URL estricta `http://127.0.0.1:<puerto>`; se rechazan URLs externas,
+    `https`, puertos inválidos o ambiguos y salida excesiva. Se comprueba que el
+    hijo sigue vivo y, antes de enviar contexto/datos, se realiza un preflight
+    autenticado `GET /api/info`: exige 200, JSON estricto sin duplicados,
+    `version == "2.6.7"` y `urls` no vacío con todas las URLs loopback
+    idénticas al endpoint y puerto descubiertos. Un 401 produce
+    `opencode_supervisor_invalid` (`unauthorized`); versión/URLs/identidad
+    inválidas se rechazan antes de crear sesión o prompt.
+  - `OpenCodeSupervisorLimits`: `startup_timeout` por defecto 10 s
+    (100 ms..=60 s), `shutdown_timeout` por defecto 3 s (100 ms..=30 s) y
+    `flow_limits` del flujo local. El plazo de inicio cubre lanzamiento, URL y
+    preflight `/api/info`; la cancelación se atiende durante espera de inicio y
+    en el flujo. `stderr` se drena acotado (64 KiB) sin conservarse; los
+    excesos usan `process_output_limit_exceeded`, los plazos
+    `process_timed_out` y la cancelación `process_cancelled`.
+  - Cierre y limpieza: el Job Object se cierra al terminar, matando al hijo y
+    descendientes; se unen los hilos de lectura, se recoge el código de salida
+    si existe y se elimina el `TempWorkspace` incluso ante error, timeout,
+    cancelación, fallo de identidad o error del flujo. `OpenCodeSupervisorOutcome`
+    expone `flow()` validado y `metadata()` con tiempos de inicio/flujo/cierre/
+    total, bytes contados y código de salida; `Debug` nunca muestra respuesta,
+    IDs, contraseña, URL, cuerpos ni salida.
+  - Pruebas offline con proceso hijo nativo sintético
+    (`tests/support/fake_opencode_serve.rs`) compilado con `rustc`: éxito
+    completo con flujo real, árbol con nieto latiendo (Job Object), alteración
+    del ejecutable antes de `spawn`, `/api/info` con versión/URLs/JSON
+    duplicado/auth incorrecta/puerto externo/URL inválida/cierre temprano/timeout
+    de inicio y de `/api/info`, exceso de stdout/stderr, cancelación en arranque
+    y en `wait`, error de validación de citas y construcción de entorno sin
+    secretos.
+- Límites del supervisor: no ejecuta OpenCode real ni Docker/modelos/red
+  externa; no hay verificación OS-level de PID dueño del puerto (la identidad se
+  sostiene por la tubería `stdout` del hijo, su SHA-256 reverificado, el proceso
+  vivo y el preflight autenticado `/api/info` con el mismo puerto loopback); no
+  se ha validado en Windows el aislamiento real de configuración
+  administrada/Console, credenciales persistentes, firewall/red ni el
+  comportamiento del binario oficial. La contraseña local se deriva en memoria
+  con SHA-256 de tiempo/pid/contador (no es un CSPRNG); por eso el supervisor
+  permanece deshabilitado en producción.
+
 ## Seguridad, privacidad y limitaciones
 
 - **Contexto aprobado**: `ApprovedAnalysis` garantiza coherencia entre
@@ -645,6 +716,7 @@ cd crates/trace-runner
 cargo fmt --all -- --check
 rustfmt --edition 2021 --check tests/support/fake_codex.rs
 rustfmt --edition 2021 --check tests/support/fake_claude.rs
+rustfmt --edition 2021 --check tests/support/fake_opencode_serve.rs
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 $env:RUSTDOCFLAGS='-D warnings'; cargo doc --locked --no-deps
@@ -693,6 +765,12 @@ Cobertura:
   de respuesta, timeout por petición y total, cancelación con limpieza,
   errores de validación/transporte con `DELETE` garantizado, timeout/fallo de
   limpieza y precedencia de error primario, sin proveedor real;
+- OpenCode supervisor experimental deshabilitado en producción: API pública
+  bloqueada sin efectos, argumentos documentados exactos, entorno temporal sin
+  secretos, preflight de URL/`/api/info` autenticado antes de datos, hijo nativo
+  sintético con flujo real, árbol Job Object, alteración de ejecutable,
+  timeouts/cancelación/excesos y fallos de identidad con limpieza de proceso y
+  workspace;
 - validación de citas/campos mediante `trace-analysis` y límites públicos.
 
 ## Archivos del crate
@@ -703,9 +781,10 @@ Cobertura:
 | `src/opencode.rs` | Contrato HTTP offline OpenCode 2.6.7 (sin transporte) |
 | `src/opencode_response.rs` | Interpretación estricta offline de respuestas HTTP OpenCode |
 | `src/opencode_flow.rs` | Flujo local loopback de sesión OpenCode con `reqwest` bloqueante y limpieza |
+| `src/opencode_supervisor.rs` | Supervisor experimental bloqueado en producción; pipeline de proceso sintético en pruebas |
 | `src/limits.rs` | Versiones verificadas, constantes y `RunLimits` |
 | `src/error.rs` | `RunnerError` con códigos estáticos |
-| `src/executable.rs` | Selección/verificación nativa y SHA-256 de Claude/Codex |
+| `src/executable.rs` | Selección/verificación nativa y SHA-256 de Claude/Codex/OpenCode |
 | `src/approval.rs` | `ApprovedAnalysis`, reverificación PNG y validación de respuestas |
 | `src/claude.rs` | Adaptador restringido real de Claude Code CLI |
 | `src/plan.rs` | Capacidad/motivo de bloqueo de Codex, esquema y perfil simulado |
@@ -717,7 +796,9 @@ Cobertura:
 | `tests/opencode_contract.rs` | Paridad y negativos offline del contrato HTTP OpenCode |
 | `tests/opencode_response.rs` | Pruebas positivas/negativas de respuestas HTTP OpenCode |
 | `tests/opencode_flow.rs` | Pruebas del flujo local loopback con servidor HTTP simulado |
+| `tests/opencode_supervisor_contract.rs` | Contrato público del supervisor experimental bloqueado |
 | `tests/runner_contract.rs` | Pruebas de contrato de aprobación, Codex bloqueado y límites |
 | `tests/support/fake_claude.rs` | Proceso nativo sintético para Claude |
 | `tests/support/fake_codex.rs` | Proceso nativo sintético para el perfil Codex bloqueado |
+| `tests/support/fake_opencode_serve.rs` | Proceso nativo sintético que simula `serve` en loopback para el supervisor |
 | `.gitignore` | Ignora `/target/` |
