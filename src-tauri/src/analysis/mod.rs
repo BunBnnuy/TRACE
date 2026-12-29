@@ -9,6 +9,8 @@
 
 pub(crate) mod logic;
 #[cfg(test)]
+mod opencode_tests;
+#[cfg(test)]
 mod tests;
 
 pub(crate) use logic::{

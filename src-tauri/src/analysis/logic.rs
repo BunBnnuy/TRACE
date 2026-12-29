@@ -21,7 +21,7 @@ use trace_report::{build_report, AiReport, ProviderMetadata};
 use trace_runner::ProcessFailureDiagnostic;
 use trace_runner::{
     validate_claude_model, ApprovedAnalysis, CancellationToken, ClaudeEffort, ClaudeExecutable,
-    ClaudeRunner, RunLimits, RunOutcome, RunnerError,
+    ClaudeRunner, RunLimits, RunnerError,
 };
 
 use crate::cli_discovery::CliDiscoveryManager;
@@ -450,15 +450,25 @@ fn clone_preview(preview: &ModelInputPreview) -> ModelInputPreview {
     }
 }
 
+/// Resultado acotado de un ejecutor de análisis con su atribución real.
+pub(crate) struct AnalysisExecution {
+    pub(crate) response: ModelResponse,
+    pub(crate) provider_id: &'static str,
+    pub(crate) model: Option<String>,
+}
+
 /// Ejecutor inyectable del análisis aprobado.
 pub(crate) trait AnalysisExecutor: Send + Sync {
+    /// Proveedor estático que el ejecutor implementa y declara en el informe.
+    fn provider_id(&self) -> &'static str;
+
     fn execute(
         &self,
         approved: ApprovedAnalysis,
         model: Option<&str>,
         effort: Option<ClaudeEffort>,
         cancel: &CancellationToken,
-    ) -> Result<RunOutcome, RunnerError>;
+    ) -> Result<AnalysisExecution, RunnerError>;
 }
 
 /// Ejecutor de producción: construye `ClaudeRunner` y llama a `run` en el hilo
@@ -489,13 +499,17 @@ impl ClaudeProcessExecutor {
 }
 
 impl AnalysisExecutor for ClaudeProcessExecutor {
+    fn provider_id(&self) -> &'static str {
+        PROVIDER_CLAUDE
+    }
+
     fn execute(
         &self,
         approved: ApprovedAnalysis,
         model: Option<&str>,
         effort: Option<ClaudeEffort>,
         cancel: &CancellationToken,
-    ) -> Result<RunOutcome, RunnerError> {
+    ) -> Result<AnalysisExecution, RunnerError> {
         let mut runner = ClaudeRunner::new(self.executable.clone());
         if let Some(model) = model {
             runner = runner.with_model(model)?;
@@ -504,29 +518,37 @@ impl AnalysisExecutor for ClaudeProcessExecutor {
             runner = runner.with_effort(effort);
         }
         let limits = RunLimits::default();
-        #[cfg(test)]
-        {
-            *self
-                .process_failure
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-            match runner.run_with_diagnostic(&approved, &limits, cancel) {
-                Ok(outcome) => Ok(outcome),
-                Err(failure) => {
-                    if let Some(diagnostic) = failure.process_failure() {
-                        *self
-                            .process_failure
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(diagnostic);
+        let outcome = {
+            #[cfg(test)]
+            {
+                *self
+                    .process_failure
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                match runner.run_with_diagnostic(&approved, &limits, cancel) {
+                    Ok(outcome) => Ok(outcome),
+                    Err(failure) => {
+                        if let Some(diagnostic) = failure.process_failure() {
+                            *self
+                                .process_failure
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                Some(diagnostic);
+                        }
+                        Err(failure.into_error())
                     }
-                    Err(failure.into_error())
                 }
             }
-        }
-        #[cfg(not(test))]
-        {
-            runner.run(&approved, &limits, cancel)
-        }
+            #[cfg(not(test))]
+            {
+                runner.run(&approved, &limits, cancel)
+            }
+        }?;
+        Ok(AnalysisExecution {
+            response: outcome.response,
+            provider_id: PROVIDER_CLAUDE,
+            model: model.map(str::to_owned),
+        })
     }
 }
 
@@ -611,21 +633,36 @@ impl Drop for RunCleanup<'_> {
 fn validate_run_fields(
     package: &ExportedPackageRef,
     submission: &RunAnalysisSubmission,
+    expected_provider: &'static str,
 ) -> Result<Option<ClaudeEffort>, String> {
     if submission.session_id != package.session_id {
         return Err(ERROR_SESSION_MISMATCH.to_owned());
     }
-    if submission.provider_id != PROVIDER_CLAUDE {
+    if submission.provider_id != expected_provider {
         return Err(ERROR_PROVIDER_UNAVAILABLE.to_owned());
     }
-    if let Some(model) = submission.model.as_deref() {
-        validate_claude_model(model).map_err(|error| error.code().to_owned())?;
-    }
-    match submission.effort.as_deref() {
-        Some(value) => ClaudeEffort::parse(value)
-            .map(Some)
-            .map_err(|error| error.code().to_owned()),
-        None => Ok(None),
+    match expected_provider {
+        PROVIDER_CLAUDE => {
+            if let Some(model) = submission.model.as_deref() {
+                validate_claude_model(model).map_err(|error| error.code().to_owned())?;
+            }
+            match submission.effort.as_deref() {
+                Some(value) => ClaudeEffort::parse(value)
+                    .map(Some)
+                    .map_err(|error| error.code().to_owned()),
+                None => Ok(None),
+            }
+        }
+        PROVIDER_OPENCODE => {
+            if submission.model.is_some() {
+                return Err("invalid_model".to_owned());
+            }
+            if submission.effort.is_some() {
+                return Err("invalid_effort".to_owned());
+            }
+            Ok(None)
+        }
+        _ => Err(ERROR_PROVIDER_UNAVAILABLE.to_owned()),
     }
 }
 
@@ -636,7 +673,18 @@ pub(crate) fn validate_confirmed_submission(
     package: &ExportedPackageRef,
     submission: &RunAnalysisSubmission,
 ) -> Result<(), String> {
-    validate_run_fields(package, submission)?;
+    validate_confirmed_submission_for_provider(manager, package, submission, PROVIDER_CLAUDE)
+}
+
+/// Variante interna que permite a las pruebas del backend usar el ejecutor
+/// local de un proveedor sin abrir el comando de producción a otros proveedores.
+pub(crate) fn validate_confirmed_submission_for_provider(
+    manager: &AnalysisManager,
+    package: &ExportedPackageRef,
+    submission: &RunAnalysisSubmission,
+    expected_provider: &'static str,
+) -> Result<(), String> {
+    validate_run_fields(package, submission, expected_provider)?;
     let guard = manager.lock();
     if guard.active.is_some() {
         return Err(ERROR_BUSY.to_owned());
@@ -662,7 +710,8 @@ pub(crate) fn run_analysis_core(
     submission: &RunAnalysisSubmission,
     executor: &dyn AnalysisExecutor,
 ) -> Result<AnalysisRunView, String> {
-    let effort = validate_run_fields(package, submission)?;
+    let expected_provider = executor.provider_id();
+    let effort = validate_run_fields(package, submission, expected_provider)?;
 
     let (run_id, cancel, preview) =
         manager.begin_verified_run(package, &submission.request, &submission.context_json)?;
@@ -670,14 +719,18 @@ pub(crate) fn run_analysis_core(
 
     let report_preview = clone_preview(&preview);
     let approved = ApprovedAnalysis::approve(preview).map_err(|error| error.code().to_owned())?;
-    let outcome = executor
+    let execution = executor
         .execute(approved, submission.model.as_deref(), effort, &cancel)
         .map_err(|error| error.code().to_owned())?;
+    if execution.provider_id != expected_provider || execution.provider_id != submission.provider_id
+    {
+        return Err(ERROR_PROVIDER_UNAVAILABLE.to_owned());
+    }
 
     let response_json =
-        serde_json::to_string(&outcome.response).map_err(|_| "serialization_error".to_owned())?;
-    let mut provider = ProviderMetadata::new(PROVIDER_CLAUDE);
-    if let Some(model) = submission.model.as_deref() {
+        serde_json::to_string(&execution.response).map_err(|_| "serialization_error".to_owned())?;
+    let mut provider = ProviderMetadata::new(execution.provider_id);
+    if let Some(model) = execution.model.as_deref() {
         provider = provider.with_model(model);
     }
     let report = build_report(&report_preview, &response_json, &provider)
@@ -695,7 +748,7 @@ pub(crate) fn run_analysis_core(
     };
     let _ = manager.store_report(package, report);
     Ok(AnalysisRunView {
-        response: outcome.response,
+        response: execution.response,
         report: report_info,
     })
 }

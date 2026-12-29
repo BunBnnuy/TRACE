@@ -11,25 +11,25 @@ use trace_analysis::{FindingKind, ModelResponse, ResponseFinding};
 use trace_cli::DiscoveryRequest;
 use trace_runner::{
     ApprovedAnalysis, CancellationToken, ClaudeEffort, ClaudeExecutable, ProcessFailureCategory,
-    ProcessFailureDiagnostic, RunMetadata, RunOutcome, RunnerError,
+    ProcessFailureDiagnostic, RunnerError,
 };
 
 use super::logic::{
     claude_availability_with_request, open_package_view, prepare_preview,
     provider_views_with_availability, resolve_claude_executable,
     resolve_claude_executable_with_request, run_analysis_core, save_report,
-    validate_confirmed_submission, AnalysisExecutor, AnalysisManager, AnalysisPreviewView,
-    AnalysisRunView, ClaudeProcessExecutor, PrepareAnalysisSubmission, PublishedReportView,
-    RunAnalysisSubmission, ERROR_BUSY, ERROR_CONTEXT_MISMATCH, ERROR_PREVIEW_MISSING,
-    ERROR_PROVIDER_UNAVAILABLE, ERROR_REPORT_MISSING, ERROR_SESSION_MISMATCH,
-    REASON_CLAUDE_NOT_DETECTED, REASON_CODEX_BLOCKED, REASON_NATIVE_NOT_FOUND,
-    REASON_OPENCODE_UNSUPPORTED,
+    validate_confirmed_submission, AnalysisExecution, AnalysisExecutor, AnalysisManager,
+    AnalysisPreviewView, AnalysisRunView, ClaudeProcessExecutor, PrepareAnalysisSubmission,
+    PublishedReportView, RunAnalysisSubmission, ERROR_BUSY, ERROR_CONTEXT_MISMATCH,
+    ERROR_PREVIEW_MISSING, ERROR_PROVIDER_UNAVAILABLE, ERROR_REPORT_MISSING,
+    ERROR_SESSION_MISMATCH, PROVIDER_CLAUDE, REASON_CLAUDE_NOT_DETECTED, REASON_CODEX_BLOCKED,
+    REASON_NATIVE_NOT_FOUND, REASON_OPENCODE_UNSUPPORTED,
 };
 use crate::cli_discovery::CliDiscoveryManager;
 use crate::incident::logic::{ExportedPackageRef, ExportedPackageSelection, IncidentManager};
 
 #[path = "../../../crates/trace-analysis/tests/common/mod.rs"]
-mod common;
+pub(crate) mod common;
 
 const SESSION_ID: &str = "TRACE-SINTETICA-02";
 
@@ -91,18 +91,11 @@ fn valid_response(evidence_id: &str) -> ModelResponse {
     }
 }
 
-fn run_outcome(response: ModelResponse) -> RunOutcome {
-    RunOutcome {
+fn run_outcome(response: ModelResponse) -> AnalysisExecution {
+    AnalysisExecution {
         response,
-        metadata: RunMetadata {
-            exit_code: Some(0),
-            elapsed_ms: 12,
-            stdout_bytes: 128,
-            stderr_bytes: 0,
-            response_bytes: 64,
-            selected_images: 1,
-            citations: 1,
-        },
+        provider_id: PROVIDER_CLAUDE,
+        model: None,
     }
 }
 
@@ -125,17 +118,25 @@ impl ImmediateExecutor {
 }
 
 impl AnalysisExecutor for ImmediateExecutor {
+    fn provider_id(&self) -> &'static str {
+        PROVIDER_CLAUDE
+    }
+
     fn execute(
         &self,
         _approved: ApprovedAnalysis,
         model: Option<&str>,
         effort: Option<ClaudeEffort>,
         _cancel: &CancellationToken,
-    ) -> Result<RunOutcome, RunnerError> {
+    ) -> Result<AnalysisExecution, RunnerError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         *self.seen_model.lock().unwrap() = model.map(str::to_owned);
         *self.seen_effort.lock().unwrap() = effort;
-        Ok(run_outcome(self.response.clone()))
+        Ok(AnalysisExecution {
+            response: self.response.clone(),
+            provider_id: PROVIDER_CLAUDE,
+            model: model.map(str::to_owned),
+        })
     }
 }
 
@@ -144,13 +145,17 @@ struct ErrorExecutor {
 }
 
 impl AnalysisExecutor for ErrorExecutor {
+    fn provider_id(&self) -> &'static str {
+        PROVIDER_CLAUDE
+    }
+
     fn execute(
         &self,
         _approved: ApprovedAnalysis,
         _model: Option<&str>,
         _effort: Option<ClaudeEffort>,
         _cancel: &CancellationToken,
-    ) -> Result<RunOutcome, RunnerError> {
+    ) -> Result<AnalysisExecution, RunnerError> {
         Err(self.error.clone())
     }
 }
@@ -162,13 +167,17 @@ struct BlockingExecutor {
 }
 
 impl AnalysisExecutor for BlockingExecutor {
+    fn provider_id(&self) -> &'static str {
+        PROVIDER_CLAUDE
+    }
+
     fn execute(
         &self,
         _approved: ApprovedAnalysis,
         _model: Option<&str>,
         _effort: Option<ClaudeEffort>,
         _cancel: &CancellationToken,
-    ) -> Result<RunOutcome, RunnerError> {
+    ) -> Result<AnalysisExecution, RunnerError> {
         if let Some(sender) = self.started.lock().unwrap().take() {
             let _ = sender.send(());
         }
@@ -186,13 +195,17 @@ struct CancelExecutor {
 }
 
 impl AnalysisExecutor for CancelExecutor {
+    fn provider_id(&self) -> &'static str {
+        PROVIDER_CLAUDE
+    }
+
     fn execute(
         &self,
         _approved: ApprovedAnalysis,
         _model: Option<&str>,
         _effort: Option<ClaudeEffort>,
         cancel: &CancellationToken,
-    ) -> Result<RunOutcome, RunnerError> {
+    ) -> Result<AnalysisExecution, RunnerError> {
         if let Some(sender) = self.started.lock().unwrap().take() {
             let _ = sender.send(());
         }
