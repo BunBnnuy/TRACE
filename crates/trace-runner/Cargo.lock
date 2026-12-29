@@ -854,10 +854,14 @@ name = "trace-runner"
 version = "0.1.0"
 dependencies = [
  "getrandom",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "png",
  "reqwest",
  "serde_json",
  "sha2",
+ "tokio",
  "trace-analysis",
  "trace-evidence",
  "trace-incident",

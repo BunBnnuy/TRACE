@@ -18,6 +18,10 @@ trace-win-net = { path = "../trace-win-net" }
 win32job = "=2.1.0"
 
 [dev-dependencies]
+http-body-util = "=0.1.5"
+hyper = { version = "=1.13.1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio"] }
+tokio = { version = "=1.55.1", default-features = false, features = ["net", "rt", "time"] }
 trace-evidence = { path = "../trace-evidence" }
 trace-incident = { path = "../trace-incident" }
 

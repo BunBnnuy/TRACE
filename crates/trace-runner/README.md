@@ -28,9 +28,10 @@ Estado de los proveedores:
   sesión, y `OpenCodeServeSupervisor` experimental para el ciclo de vida de un
   proceso `serve` **solo en pruebas con un hijo nativo sintético**. El
   supervisor experimental genera la contraseña efímera con el CSPRNG del
-  sistema y verifica en Windows la propiedad del listener TCP loopback por PID
-  del hijo vivo antes de enviar autenticación o datos, revalidándola en cada
-  petición; aun así permanece deshabilitado en producción. El proveedor sigue
+  sistema, verifica en Windows la propiedad del listener TCP loopback por PID
+  del hijo vivo y, antes de escribir cabeceras o evidencias, comprueba que la
+  conexión TCP ya establecida pertenece a ese hijo mediante tupla local/remota
+  y PID vivo; aun así permanece deshabilitado en producción. El proveedor sigue
   bloqueado: el backend no invoca este flujo ni se habilitan credenciales
   reales, procesos OpenCode, Docker o red externa.
 
@@ -634,9 +635,27 @@ deshabilitado en producción):
     `listener_owner` (puerto ausente, no loopback o PID ajeno) y
     `listener_identity` (proceso no vivo, error de API, tabla inválida o
     plataforma sin verificación). Se comprueba tras parsear la URL y antes de
-    `/api/info`, y un transporte envolvente revalida antes y después de cada
-    envío del preflight y de cada petición del flujo (`reqwest` sin pool
-    persistente, por lo que cada envío abre conexión nueva).
+    `/api/info`, y un transporte envolvente revalida el listener antes y después
+    de cada envío del preflight y de cada petición del flujo.
+  - Verificación previa a escritura de la conexión establecida (solo
+    `#[cfg(test)]` en `src/opencode_connection.rs`): el conector TCP conecta a
+    `127.0.0.1:<puerto>` y, antes de entregar el socket a `hyper` o escribir
+    cabeceras/cuerpos, obtiene la tupla local/remota real y exige en Windows
+    (`GetExtendedTcpTable` con `TCP_TABLE_OWNER_PID_ALL`) que la fila inversa
+    del extremo servidor (`local = peer`, `remote = local`, ambos `127.0.0.1`)
+    esté en `ESTABLISHED` y pertenezca al PID del hijo vivo, comprobado antes y
+    después de la tabla. Los motivos estáticos son `connection_owner` (PID
+    ajeno, tupla ausente/ambigua o estado incorrecto) y `connection_identity`
+    (proceso no vivo, error de API/tabla, plataforma sin verificación o
+    argumentos inválidos). El framing HTTP/1 usa `hyper` 1.13.1,
+    `http-body-util` 0.1.5, `hyper-util` 0.1.22 y `tokio` 1.55.1 (versiones ya
+    presentes en el lock de `reqwest`, declaradas como `dev-dependencies` para
+    este módulo de pruebas), sin parser HTTP artesanal: conexión nueva por
+    envío, sin proxy/TLS/redirecciones/pool, cuerpo de respuesta acotado con
+    `Limited` a `max_response_bytes`, plazo total derivado de
+    `request.timeout`, y cancelación comprobada antes de conectar y tras la
+    verificación; el flujo conserva sus plazos y `DELETE` de limpieza. Si la
+    verificación falla, el socket se cierra sin escribir ni un byte.
   - Tras `ManagedProcess::spawn` (con reverificación SHA-256 del ejecutable
     inmediatamente antes), se lee `stdout` acotado (64 KiB) hasta obtener una
     única URL estricta `http://127.0.0.1:<puerto>`; se rechazan URLs externas,
@@ -671,29 +690,38 @@ deshabilitado en producción):
     exceso de stdout/stderr, cancelación en arranque y en `wait`, error de
     validación de citas, construcción de entorno sin secretos, fallo inyectado
     del CSPRNG antes de workspace/spawn y contraseñas CSPRNG de 64 hexadecimales
-    independientes. El crate `trace-win-net` prueba el parser de tabla
-    (wildcard, no loopback, PID ajeno, filas ambiguas, puerto ausente, estados
-    y longitudes inválidas) y un listener real loopback/wildcard mediante la API
-    de Windows. En `trace-runner` se añaden: mapeo estático de todos los
-    errores de propiedad, prueba unitaria del transporte que exige
-    verificación previa y posterior a cada envío, y regresiones sintéticas con
-    un proceso nieto distinto como dueño del listener `127.0.0.1` y wildcard,
-    además de un intercambio de listener tras el preflight: el supervisor falla
-    en cerrado (`listener_owner`/`listener_wildcard`) y la traza acotada del
-    proceso ajeno permanece vacía, sin recibir credenciales, rutas `/api/` ni
-    evidencias.
+    independientes. El crate `trace-win-net` prueba los parsers de listener y
+    conexión (wildcard, no loopback, PID ajeno, tupla inversa, estado
+    `ESTABLISHED`, filas ambiguas, puerto/conexión ausente y tablas inválidas),
+    un listener real loopback/wildcard y una conexión loopback real ya
+    establecida mediante la API de Windows. En `trace-runner` se añaden:
+    mapeo estático de todos los errores de propiedad de listener y conexión,
+    prueba unitaria del envoltorio que exige verificación previa y posterior a
+    cada envío, regresiones sintéticas con un proceso nieto distinto como dueño
+    del listener `127.0.0.1` y wildcard, intercambio de listener tras el
+    preflight, y una prueba de conexión establecida de otro proceso con un
+    proceso auxiliar sintético vivo: el conector devuelve `connection_owner`
+    antes de escribir y el servidor local recibe cero bytes (ninguna cabecera,
+    credencial ni evidencia). El intercambio de listener falla en cerrado
+    (`listener_owner`/`listener_wildcard`) y la traza acotada del proceso ajeno
+    permanece vacía, sin recibir credenciales, rutas `/api/` ni evidencias.
 - Límites del supervisor: no ejecuta OpenCode real ni Docker/modelos/red
-  externa; la verificación de propiedad es una instantánea de
-  `GetExtendedTcpTable` y persiste una ventana TOCTOU residual entre la
-  comprobación y el `connect`, y durante una petición ya iniciada. Revalidar
-  antes y después de cada conexión y fallar en cerrado acota esa ventana, pero
-  no proporciona aislamiento de red del sistema operativo ni impide por sí sola
-  una sustitución en la carrera; el PID se ancla al handle vivo del hijo y al
-  Job Object, pero la tabla no es una garantía criptográfica de extremo a
-  extremo. Tampoco se ha validado en Windows el aislamiento real de
-  configuración administrada/Console, credenciales persistentes, firewall/red
-  ni el comportamiento del binario oficial. Por todo ello el supervisor
-  permanece deshabilitado en producción.
+  externa. Las consultas a `GetExtendedTcpTable` son instantáneas: la
+  comprobación del listener y su revalidación antes/después de cada envío, más
+  la verificación de la conexión TCP establecida antes de la primera escritura,
+  reducen la carrera de sustitución de puerto; si otro proceso aceptara la
+  conexión en la ventana entre listener y `connect`, la tupla inversa/PID no
+  coincidiría y el socket se cerraría sin escribir autenticación ni datos.
+  Queda la ventana mínima entre la consulta de la conexión establecida y la
+  primera escritura, sobre un socket ya unido a un par concreto: si el hijo
+  muere, el socket se cierra y la escritura falla. Esto no es aislamiento de
+  red del sistema operativo ni protege frente a duplicación/manipulación de
+  handles por procesos con privilegios equivalentes; el PID se ancla al handle
+  vivo del hijo y al Job Object, pero la tabla no es una garantía criptográfica
+  de extremo a extremo. Tampoco se ha validado en Windows el aislamiento real
+  de configuración administrada/Console, credenciales persistentes,
+  firewall/red ni el comportamiento del binario oficial. Por todo ello el
+  supervisor permanece deshabilitado en producción.
 
 ## Seguridad, privacidad y limitaciones
 

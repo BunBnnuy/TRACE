@@ -31,12 +31,29 @@
 //! `listener_identity`. La comprobación se repite antes y después de cada
 //! envío HTTP del preflight y del flujo.
 //!
-//! La consulta de tabla es una fotografía: queda una ventana TOCTOU residual
-//! entre la comprobación y el `connect`, y otra durante una petición ya
-//! iniciada. La revalidación y el fallo cerrado acotan esa ventana, pero no
-//! constituyen aislamiento de red del sistema operativo ni garantizan que un
-//! proceso ajeno no pudiera ocupar el puerto en esa carrera; por eso el
-//! supervisor sigue deshabilitado en producción.
+//! Además, el transporte experimental de `opencode_connection.rs` conecta por
+//! TCP a `127.0.0.1:<puerto>` y, una vez establecida la conexión y antes de
+//! entregar el socket a `hyper` o escribir cabeceras/cuerpos, verifica en la
+//! tabla TCP (`TCP_TABLE_OWNER_PID_ALL`) que la tupla inversa del extremo
+//! servidor (`local = peer`, `remote = local`, ambos `127.0.0.1` con puertos
+//! exactos) está en `ESTABLISHED`, pertenece al PID del hijo vivo y sigue
+//! viva tras consultar. Un fallo devuelve `connection_owner` o
+//! `connection_identity` y cierra el socket sin escribir autenticación ni
+//! evidencias. `hyper` 1.13.1 y `tokio` (ya en el grafo de `reqwest`) hacen el
+//! framing HTTP/1 sin parser artesanal, con una conexión nueva por petición,
+//! sin proxy, TLS, redirecciones ni pool persistente; el módulo es solo
+//! `#[cfg(test)]` y no habilita producción.
+//!
+//! La consulta de tabla es una fotografía. La verificación de la conexión
+//! establecida reduce la carrera de sustitución de puerto entre la comprobación
+//! del listener y el `connect`: si otro proceso aceptó la conexión, su tupla
+//! inversa/PID no coincide y no se escribe ningún byte. Queda la ventana mínima
+//! entre la consulta de la conexión establecida y la primera escritura, sobre
+//! un socket ya unido a un par concreto (si el hijo muere, el socket se cierra
+//! y la escritura falla). Sigue sin ser aislamiento de red del sistema
+//! operativo ni protege frente a duplicación/manipulación de handles por
+//! procesos con privilegios equivalentes; por eso el supervisor continúa
+//! deshabilitado en producción.
 //!
 //! No se inventan flags adicionales de CLI ni se heredan credenciales,
 //! perfiles, proxies o variables de entorno ajenas.
@@ -257,13 +274,17 @@ mod pipeline {
     use std::ffi::OsString;
     use std::fs;
     use std::io::Read;
+    use std::net::SocketAddrV4;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver};
     use std::sync::Arc;
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
 
-    use trace_win_net::{verify_ipv4_loopback_listener_owner, ListenerOwnershipError};
+    use trace_win_net::{
+        verify_ipv4_loopback_connection_peer_owner, verify_ipv4_loopback_listener_owner,
+        ConnectionOwnershipError, ListenerOwnershipError,
+    };
 
     use super::{
         OpenCodeExecutable, OpenCodeSupervisorLimits, OpenCodeSupervisorMetadata,
@@ -274,9 +295,10 @@ mod pipeline {
     use crate::approval::ApprovedAnalysis;
     use crate::error::RunnerError;
     use crate::opencode::{OpenCodeHttpContract, OpenCodeRequestOptions};
+    use crate::opencode_connection::PreWriteVerifiedTransport;
     use crate::opencode_flow::{
         OpenCodeHttpRequest, OpenCodeHttpResponse, OpenCodeHttpTransport, OpenCodeLocalAuth,
-        OpenCodeLocalEndpoint, OpenCodeLoopbackTransport, OpenCodeSessionFlow,
+        OpenCodeLocalEndpoint, OpenCodeSessionFlow,
     };
     use crate::opencode_response::parse_strict_json;
     use crate::process::{CancellationToken, ManagedExit, ManagedProcess};
@@ -372,7 +394,7 @@ mod pipeline {
 
         let flow = OpenCodeSessionFlow::new(endpoint, auth, limits.flow_limits.clone())?;
         let mut flow_transport = VerifiedLoopbackTransport::new(
-            OpenCodeLoopbackTransport::new()?,
+            PreWriteVerifiedTransport::new(port, server_pid, verify_peer_connection)?,
             port,
             server_pid,
             verify_listener_owner,
@@ -453,6 +475,31 @@ mod pipeline {
             | ListenerOwnershipError::InvalidTable
             | ListenerOwnershipError::UnsupportedPlatform
             | ListenerOwnershipError::InvalidArguments => supervisor_invalid("listener_identity"),
+        }
+    }
+
+    pub(super) fn verify_peer_connection(
+        client_local: SocketAddrV4,
+        client_peer: SocketAddrV4,
+        pid: u32,
+    ) -> Result<(), RunnerError> {
+        verify_ipv4_loopback_connection_peer_owner(client_local, client_peer, pid)
+            .map_err(connection_ownership_error)
+    }
+
+    pub(super) fn connection_ownership_error(error: ConnectionOwnershipError) -> RunnerError {
+        match error {
+            ConnectionOwnershipError::ForeignProcess
+            | ConnectionOwnershipError::ConnectionNotFound
+            | ConnectionOwnershipError::AmbiguousConnections
+            | ConnectionOwnershipError::InvalidState => supervisor_invalid("connection_owner"),
+            ConnectionOwnershipError::ProcessNotAlive
+            | ConnectionOwnershipError::ApiFailure(_)
+            | ConnectionOwnershipError::InvalidTable
+            | ConnectionOwnershipError::UnsupportedPlatform
+            | ConnectionOwnershipError::InvalidArguments => {
+                supervisor_invalid("connection_identity")
+            }
         }
     }
 
@@ -685,8 +732,7 @@ mod pipeline {
                 OPENCODE_SUPERVISOR_MAX_INFO_RESPONSE_BYTES,
             );
             let mut transport = VerifiedLoopbackTransport::new(
-                OpenCodeLoopbackTransport::new()
-                    .map_err(|_| supervisor_invalid("server_identity"))?,
+                PreWriteVerifiedTransport::new(endpoint.port(), pid, verify_peer_connection)?,
                 endpoint.port(),
                 pid,
                 verify_listener_owner,
@@ -1060,22 +1106,36 @@ mod tests {
     use std::collections::HashMap;
     use std::ffi::OsString;
     use std::fs;
+    use std::io::Read;
+    use std::net::TcpListener;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
 
     use trace_analysis::{AnalysisRequest, IncidentPackage};
 
     use super::pipeline::{
-        build_opencode_env, execute_simulated_with_executable,
+        build_opencode_env, connection_ownership_error, execute_simulated_with_executable,
         execute_simulated_with_executable_and_rng, generate_password, generate_password_with,
-        listener_ownership_error, parse_ready_line,
+        listener_ownership_error, parse_ready_line, verify_peer_connection,
     };
     use super::*;
     use crate::opencode::OpenCodeModel;
+    use crate::opencode_connection::PreWriteVerifiedTransport;
+    use crate::opencode_flow::{OpenCodeHttpRequest, OpenCodeHttpTransport};
     use crate::runner::common;
     use crate::workspace::TempWorkspace;
+
+    struct SyntheticHelper(std::process::Child);
+
+    impl Drop for SyntheticHelper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
 
     const PASSWORD_FOR_ENV_TEST: &str = "local-test-password-0123456789";
 
@@ -1954,6 +2014,134 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn connection_ownership_errors_map_to_static_reasons_without_details() {
+        use trace_win_net::ConnectionOwnershipError;
+        let cases = [
+            (ConnectionOwnershipError::ForeignProcess, "connection_owner"),
+            (
+                ConnectionOwnershipError::ConnectionNotFound,
+                "connection_owner",
+            ),
+            (
+                ConnectionOwnershipError::AmbiguousConnections,
+                "connection_owner",
+            ),
+            (ConnectionOwnershipError::InvalidState, "connection_owner"),
+            (
+                ConnectionOwnershipError::ProcessNotAlive,
+                "connection_identity",
+            ),
+            (
+                ConnectionOwnershipError::ApiFailure(5),
+                "connection_identity",
+            ),
+            (
+                ConnectionOwnershipError::InvalidTable,
+                "connection_identity",
+            ),
+            (
+                ConnectionOwnershipError::UnsupportedPlatform,
+                "connection_identity",
+            ),
+            (
+                ConnectionOwnershipError::InvalidArguments,
+                "connection_identity",
+            ),
+        ];
+        for (problem, reason) in cases {
+            let mapped = connection_ownership_error(problem);
+            assert_eq!(
+                mapped,
+                RunnerError::OpenCodeSupervisorInvalid { reason },
+                "problema {problem:?}"
+            );
+            let rendered = format!("{mapped} {mapped:?}");
+            for forbidden in ["ApiFailure", "5", "http://", "Basic "] {
+                assert!(
+                    !rendered.contains(forbidden),
+                    "error mapeado filtró {forbidden}: {rendered}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn foreign_connection_owner_is_rejected_before_any_header_or_evidence_is_written() {
+        let (_helper_dir, helper_exe) = simulated_opencode("connection-helper");
+        let helper_path = helper_exe.path().to_path_buf();
+        let heartbeat = sidecar_path(&helper_path, ".helper-heartbeat");
+        let mut command = Command::new(&helper_path);
+        command
+            .arg("--grandchild-heartbeat")
+            .arg(&heartbeat)
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        for key in ["SystemRoot", "WINDIR", "SystemDrive"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        let helper = SyntheticHelper(command.spawn().expect("helper sintético vivo"));
+        assert!(
+            wait_for_path(&heartbeat, Duration::from_secs(2)),
+            "el proceso sintético auxiliar debe estar vivo"
+        );
+        let expected_pid = helper.0.id();
+        assert_ne!(expected_pid, std::process::id());
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener loopback propio");
+        let port = listener.local_addr().expect("puerto local").port();
+        let (done_tx, done_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("aceptar conexión del transporte");
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(read) => received.extend_from_slice(&chunk[..read]),
+                    Err(_) => break,
+                }
+            }
+            let _ = done_tx.send(());
+            received
+        });
+        let mut transport =
+            PreWriteVerifiedTransport::new(port, expected_pid, verify_peer_connection)
+                .expect("transporte con verificación previa a escritura");
+        let request = OpenCodeHttpRequest::new(
+            "POST",
+            format!("http://127.0.0.1:{port}/api/session"),
+            "Basic synthetic-credential-not-for-foreign-process".to_owned(),
+            Some(br#"{"evidence":"shot-inicial","entry":"entry-10-aaaaaaaaaaaaaaaa"}"#.to_vec()),
+            Duration::from_secs(2),
+            4096,
+        );
+        let error = transport
+            .send(request, &CancellationToken::new())
+            .expect_err("una conexión establecida de otro proceso debe rechazarse");
+        assert_eq!(
+            error,
+            RunnerError::OpenCodeSupervisorInvalid {
+                reason: "connection_owner"
+            }
+        );
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("el servidor local debe aceptar la conexión TCP");
+        let received = server.join().expect("hilo servidor local");
+        assert!(
+            received.is_empty(),
+            "se escribieron {} bytes antes de verificar la conexión",
+            received.len()
+        );
+        let _ = helper;
     }
 
     #[test]

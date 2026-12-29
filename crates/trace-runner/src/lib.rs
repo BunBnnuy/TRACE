@@ -69,9 +69,16 @@
 //!    `#![forbid(unsafe_code)]`) que el puerto es un único listener TCP IPv4
 //!    `127.0.0.1` del PID del hijo vivo, rechazando wildcard, direcciones no
 //!    loopback, ambigüedad, puerto ausente, PID ajeno, proceso no vivo, error
-//!    de API o tabla inválida. Es una comprobación por instantánea y persiste
-//!    una carrera TOCTOU residual entre comprobación y conexión; no es
-//!    aislamiento de red y el supervisor sigue bloqueado en producción.
+//!    de API o tabla inválida. Además, el transporte experimental propio
+//!    (`opencode_connection.rs`) verifica la conexión TCP ya establecida antes
+//!    de escribir cabeceras o cuerpos: exige que la tupla inversa del extremo
+//!    servidor en `127.0.0.1` esté `ESTABLISHED` y pertenezca al PID del hijo
+//!    vivo, usando `hyper` 1.13.1/`tokio` para HTTP/1 sin parser artesanal
+//!    (una conexión nueva por petición, límites, timeout y cancelación). Un
+//!    fallo produce `connection_owner` o `connection_identity` y no escribe
+//!    bytes. Reduce la carrera de sustitución de puerto, pero la tabla es una
+//!    instantánea y no constituye aislamiento de red del sistema operativo; el
+//!    supervisor sigue bloqueado en producción.
 //! 6. El conducto de proceso es código de producción reutilizable entre
 //!    adaptadores: sin shell, con `CREATE_NO_WINDOW` y job object de Windows
 //!    (`win32job`, API segura) que termina el árbol de procesos al cancelar,
@@ -117,6 +124,8 @@ mod claude;
 mod error;
 mod executable;
 mod opencode;
+#[cfg(test)]
+mod opencode_connection;
 mod opencode_flow;
 mod opencode_response;
 mod opencode_supervisor;

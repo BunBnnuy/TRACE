@@ -257,6 +257,11 @@ impl OpenCodeHttpRequest {
         &self.body
     }
 
+    #[cfg(test)]
+    pub(crate) fn into_body(self) -> Vec<u8> {
+        self.body
+    }
+
     /// Cabeceras de la petición (incluida `authorization` de prueba).
     pub fn headers(&self) -> impl Iterator<Item = (&'static str, &str)> + '_ {
         std::iter::once(("authorization", self.authorization.as_str()))
